@@ -1,0 +1,1073 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { TagCardView, TagCardData, TagCardFix } from "tag-card.slint";
+import { CardButton } from "controls.slint";
+import { LayoutRules, ColumnWidths, TagColumn } from "layout-rules.slint";
+import { ColumnBorder } from "column-border.slint";
+
+export { TagCardData, TagCardFix }
+
+// What a tag table row is: an element, a sequence, an item, the info card
+// of the selected row, listed right after it, or the line and buttons under
+// a value being edited, listed right after its row.
+export enum TagRowKind { element, sequence, item, card, editor }
+
+// How a Value cell is drawn: the value, *(empty)* or *—* in muted italics,
+// or a summary of a large value.
+export enum TagValueKind { plain, empty, summary, dash }
+
+// One row on screen, as Rust lists them (`src/tag_table.rs`).
+export struct TagTableRow {
+    // The row's place in the list, passed back on a click.
+    index: int,
+    kind: TagRowKind,
+    // 0 for a top-level element, 1 for its items, 2 for their elements.
+    depth: int,
+    // `(gggg,eeee)`; empty for an item.
+    tag: string,
+    // The dictionary name, or `Item N`.
+    name: string,
+    // The keyword, or `Item N`.
+    keyword: string,
+    // A private element's Private Creator.
+    creator: string,
+    vr: string,
+    vm: string,
+    length: string,
+    value: string,
+    value-kind: TagValueKind,
+    has-caret: bool,
+    open: bool,
+    // For an item, `Item N of (gggg,eeee)`.
+    item-label: string,
+    // Whether the row is selected.
+    selected: bool,
+    // Whether the element has a pending edit (4.3), and its value as on
+    // disk: the row reads *old → new*.
+    pending: bool,
+    old-value: string,
+    // The pending value was written against a warning (8.4): drawn in `err`.
+    overridden: bool,
+    // A pending command deleted the element (4.1): the row reads *old →
+    // (deleted)*, and cannot be selected.
+    deleted: bool,
+    // The value is being edited in place: the table draws its field over
+    // the Value cell (see `TagTable`), starting from `edit-text`; the row is
+    // `blocked` while the value cannot be stored.
+    editing: bool,
+    edit-text: string,
+    // For the editor entry, the value is blocked; for the edited row, too.
+    blocked: bool,
+    // For the editor entry, its text is the edit's warning (8.6, the
+    // Transfer Syntax UID); for the edited row, too. Blocked wins.
+    warning: bool,
+    // For the editor entry: *Write invalid value anyway…* is offered.
+    can-override: bool,
+    // For the editor entry: the file's character set cannot hold the value
+    // (8.5), and *Switch file to UTF-8 (ISO_IR 192)…* is offered.
+    can-switch-charset: bool,
+    // The row's context menu: Edit Value and Delete Element are enabled.
+    can-edit: bool,
+    can-delete: bool,
+    // A compliance warning (13.2): the short label at the right of the Value
+    // cell, such as *VR* or *Missing*, and the full rules with their
+    // sources, its tooltip. Empty without one.
+    issue-label: string,
+    issue-tooltip: string,
+    // A required attribute the file lacks, listed where it would be: it
+    // reads *(missing)*.
+    missing: bool,
+}
+
+// Where the columns start (Workspace page, Tag table): the same on every
+// row, the header and the field of a value being edited, whatever their
+// texts. The widths of *Tag · Name* (in a top-level row), VR, VM and Length
+// are the table's `fitted` widths, which the user sets by dragging the
+// borders between the headings (src/columns.rs); Value takes what is left.
+// An indented row's indent comes out of its own *Tag · Name*.
+global Columns {
+    out property <length> pad: 8px;
+    out property <length> gap: 8px;
+    // The indent of one level, and the caret's width in front of a name.
+    out property <length> indent: 18px;
+    out property <length> caret: 14px;
+
+    // Where a top-level row's *Tag · Name* starts.
+    public pure function start() -> length {
+        Columns.pad + Columns.caret
+    }
+    // What the five columns share in a row `width` wide.
+    public pure function available(width: length) -> length {
+        width - Columns.start() - Columns.pad - 4 * Columns.gap
+    }
+    // The width of *Tag · Name* in a row at `depth`: its indent comes out
+    // of it.
+    public pure function name-width(cols: ColumnWidths, depth: int) -> length {
+        cols.name - depth * Columns.indent
+    }
+    // Where *Value* starts on every row.
+    public pure function value-x(cols: ColumnWidths) -> length {
+        Columns.start() + cols.name + cols.vr + cols.vm + cols.length + 4 * Columns.gap
+    }
+}
+
+// A warning triangle in `warn`, drawn as a path.
+component WarnTriangle inherits Path {
+    width: 10px;
+    height: 9px;
+    viewbox-width: 10;
+    viewbox-height: 9;
+    fill: Tokens.warn;
+    commands: "M 5 0 L 10 9 L 0 9 Z M 4.4 3 L 5.6 3 L 5.4 6 L 4.6 6 Z M 4.5 7 L 5.5 7 L 5.5 8 L 4.5 8 Z";
+    fill-rule: evenodd;
+    accessible-role: none;
+}
+
+// A cell of mono text, cut with an ellipsis.
+component Cell inherits Text {
+    color: Tokens.fg;
+    font-family: Tokens.mono-font;
+    font-size: Tokens.small-size;
+    vertical-alignment: center;
+    overflow: elide;
+    min-width: 0;
+    accessible-role: none;
+}
+
+// One row: 28 px high, 12 px mono, a `line3` line under it, indented 18 px
+// per level. A sequence or item has a caret, ▾ open, ▸ closed. Item rows
+// are `muted`; *(empty)* and *—* are in muted italics. A click selects the
+// row (`accentbg`); a click on the caret only opens or closes it. A row
+// with a pending edit is `warnbg`, unless selected, and its value reads the
+// old value, an arrow and the new value in `warn`, or in `err` when it was
+// written against a warning. A deleted element's row is `warnbg` and reads
+// *old → (deleted)*, *(deleted)* in `warn` italics. A row whose element
+// breaks a compliance rule shows a triangle and a short label in `warn` at
+// the right of its Value cell, the full rule as the tooltip; a required
+// attribute the file lacks reads *(missing)* in muted italics (13.2).
+//
+// While its value is edited (Editing page), the row is `accentbg`, or
+// `errbg` while the value cannot be stored, or `warnbg` while the edit
+// carries a warning (the Transfer Syntax UID), and its Value cell is left
+// for the table's field. A double-click on the Value cell raises
+// `value-double-clicked`; elsewhere it opens the card. A right-click opens
+// the context menu, Edit Value and Delete Element.
+component TagRowView inherits Rectangle {
+    in property <TagTableRow> data;
+    in property <bool> show-keywords;
+
+    callback caret-clicked();
+    callback clicked();
+    callback double-clicked();
+    callback value-double-clicked();
+    callback context-edit();
+    callback context-delete();
+    // The pointer moved onto or off the compliance warning.
+    callback issue-hovered(bool);
+
+    // The columns' widths, from the table.
+    in property <ColumnWidths> columns;
+
+    property <bool> is-item: root.data.kind == TagRowKind.item;
+    property <string> label: root.show-keywords ? root.data.keyword : root.data.name;
+    property <length> indent: Columns.pad + root.data.depth * Columns.indent;
+    // *Tag · Name*'s width, by the rule every row, the header and the
+    // table's field follow (see `Columns`), so the columns after it line up.
+    property <length> name-width: Columns.name-width(root.columns, root.data.depth);
+    property <bool> plain: root.data.editing || (!root.data.deleted && !root.data.pending);
+
+    height: 28px;
+    background: root.data.editing ? (root.data.blocked ? Tokens.errbg : root.data.warning ? Tokens.warnbg : Tokens.accentbg)
+        : root.data.selected ? Tokens.accentbg
+        : root.data.pending || root.data.deleted ? Tokens.warnbg : transparent;
+    accessible-role: list-item;
+    accessible-label: (root.is-item ? root.data.item-label : root.data.tag + " " + root.label)
+        + (root.data.deleted ? ", pending, deleted"
+        : root.data.pending ? (root.data.overridden ? ", pending, invalid value" : ", pending") : "");
+    // A compliance warning is read out as the row's description, its label
+    // first, so the row keeps its name while warnings come and go.
+    accessible-description: root.data.issue-label != ""
+        ? root.data.issue-label + ": " + root.data.issue-tooltip
+        : root.data.creator;
+    accessible-value: root.data.deleted || root.data.pending ? root.data.old-value + " → " + root.data.value : root.data.value;
+    accessible-item-selectable: !root.data.deleted;
+    accessible-item-selected: root.data.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    // Right-click: the row's context menu, for elements that are there.
+    ContextMenuArea {
+        enabled: !root.data.deleted && !root.is-item;
+
+        Menu {
+            MenuItem {
+                title: "Edit Value";
+                enabled: root.data.can-edit;
+                activated => {
+                    root.context-edit();
+                }
+            }
+
+            MenuItem {
+                title: "Delete Element";
+                enabled: root.data.can-delete;
+                activated => {
+                    root.context-delete();
+                }
+            }
+        }
+
+        // Under the caret's own touch area, so a click on the caret only
+        // opens or closes.
+        touch := TouchArea {
+            clicked => {
+                root.clicked();
+            }
+            double-clicked => {
+                if self.mouse-x >= length-cell.x + length-cell.width + Columns.gap {
+                    root.value-double-clicked();
+                } else {
+                    root.double-clicked();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.indent + Columns.caret;
+        padding-right: Columns.pad;
+        spacing: Columns.gap;
+
+        // Tag · Name: the tag in `muted2`, the name or keyword in sans, and
+        // a private element's creator in small muted text. Its width is
+        // the same split on every row, never the row's own text, so VR, VM,
+        // Length and Value start where the header's do.
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            min-width: root.name-width;
+            max-width: root.name-width;
+            spacing: 6px;
+
+            if !root.is-item: Cell {
+                text: root.data.tag;
+                color: Tokens.muted2;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            Cell {
+                text: root.label;
+                color: root.is-item ? Tokens.muted : Tokens.fg;
+                font-family: Tokens.sans-font;
+                horizontal-stretch: 1;
+            }
+
+            if root.data.creator != "": Cell {
+                text: root.data.creator;
+                color: Tokens.muted;
+                font-family: Tokens.sans-font;
+                font-size: 11px;
+                horizontal-stretch: 0;
+                max-width: 96px;
+            }
+        }
+
+        Cell {
+            width: root.columns.vr;
+            text: root.data.vr;
+        }
+
+        Cell {
+            width: root.columns.vm;
+            text: root.data.vm;
+        }
+
+        length-cell := Cell {
+            width: root.columns.length;
+            text: root.data.length;
+            color: root.data.length == "—" ? Tokens.muted : Tokens.fg;
+        }
+
+        // The value, or nothing under the field while it is edited, so
+        // the columns stay where they are.
+        if root.plain: Cell {
+            horizontal-stretch: 1;
+            text: root.data.editing ? "" : root.data.value;
+            color: root.data.value-kind == TagValueKind.empty || root.data.value-kind == TagValueKind.dash || root.data.value-kind == TagValueKind.summary ? Tokens.muted : Tokens.fg;
+            font-italic: root.data.value-kind == TagValueKind.empty || root.data.value-kind == TagValueKind.dash;
+        }
+
+        // A pending edit or deletion: *old → new*, the new value in
+        // `warn`, or `err` when written against a warning; *(deleted)* in
+        // `warn` italics.
+        if !root.data.editing && (root.data.pending || root.data.deleted): HorizontalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+
+            Cell {
+                text: root.data.old-value + " → ";
+                horizontal-stretch: 0;
+                max-width: self.preferred-width;
+            }
+
+            Cell {
+                text: root.data.value;
+                color: root.data.overridden ? Tokens.err : Tokens.warn;
+                font-italic: root.data.deleted;
+                horizontal-stretch: 1;
+            }
+        }
+
+        // A compliance warning, at the right of the Value cell: a triangle
+        // and its short label in `warn`. The value is cut before it, so the
+        // label always shows; hovering it shows the full rule.
+        if root.data.issue-label != "" && !root.data.editing: Rectangle {
+            horizontal-stretch: 0;
+            min-width: warning.preferred-width;
+            max-width: warning.preferred-width;
+
+            warning := HorizontalLayout {
+                spacing: 4px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    WarnTriangle { }
+                }
+
+                Text {
+                    text: root.data.issue-label;
+                    color: Tokens.warn;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                changed has-hover => {
+                    root.issue-hovered(self.has-hover);
+                }
+                clicked => {
+                    root.clicked();
+                }
+                double-clicked => {
+                    root.double-clicked();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+
+    // The caret, in the indent before the name, over nothing else: a click
+    // on it only opens or closes the sequence or item. Drawn as paths, as
+    // IBM Plex has no such glyphs.
+    if root.data.has-caret: Rectangle {
+        x: root.indent;
+        width: Columns.caret;
+        height: root.height;
+        accessible-role: button;
+        accessible-label: (root.data.open ? "Collapse " : "Expand ") + root.self-label;
+        accessible-action-default => {
+            root.caret-clicked();
+        }
+
+        Path {
+            width: 8px;
+            height: 8px;
+            viewbox-width: 8;
+            viewbox-height: 8;
+            fill: Tokens.muted;
+            commands: root.data.open ? "M 0.5 2 L 7.5 2 L 4 6.5 Z" : "M 2 0.5 L 6.5 4 L 2 7.5 Z";
+        }
+
+        TouchArea {
+            clicked => {
+                root.caret-clicked();
+            }
+        }
+    }
+
+    // What the caret's label names: the tag and name, or the item.
+    property <string> self-label: root.is-item ? root.data.item-label : root.data.tag + " " + root.data.name;
+}
+
+// A button under a blocked value, 26 px high, 4 px radius: *Cancel*, with a
+// `line2` border on `raised`; *Write invalid value anyway…*, with an `err`
+// border and text and no fill; or *Switch file to UTF-8 (ISO_IR 192)…*, with
+// an `accent` border and text on `accentbg`.
+component EditorButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> danger: false;
+    in property <bool> accent: false;
+
+    callback clicked();
+
+    min-width: label.preferred-width + 20px;
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.danger ? Tokens.err : root.accent ? Tokens.accent : Tokens.line2;
+    background: root.danger ? (touch.has-hover ? Tokens.errbg : transparent) : root.accent ? Tokens.accentbg : Tokens.raised;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.danger ? Tokens.err : root.accent ? Tokens.accent : Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The entry under a value being edited, aligned under the Value column, or
+// further left when the column is narrower than the buttons need: while
+// the value can be stored, the hint (11 px, `muted`), or for an edit with a
+// warning (the Transfer Syntax UID, 8.6), the warning (12 px, `warn`, on
+// `warnbg`); while it cannot, the reason (12 px, `err`) and *Cancel*, with
+// *Write invalid value anyway…* when the value may be written as typed, or
+// *Switch file to UTF-8 (ISO_IR 192)…* when the file's character set
+// cannot hold it.
+component TagEditorView inherits Rectangle {
+    in property <TagTableRow> data;
+
+    callback cancel();
+    callback force();
+    callback switch-charset();
+
+    // The columns' widths, from the table.
+    in property <ColumnWidths> columns;
+
+    // Where the Value column starts, as every row lays it out (see
+    // `Columns`).
+    property <length> value-x: Columns.value-x(root.columns);
+    property <length> content-x: max(Columns.pad, min(root.value-x, root.width - Columns.pad - 340px));
+
+    background: root.data.blocked ? Tokens.errbg : root.data.warning ? Tokens.warnbg : Tokens.accentbg;
+    accessible-role: groupbox;
+    accessible-label: "Value editor";
+
+    VerticalLayout {
+        padding-left: root.content-x;
+        padding-right: Columns.pad;
+        padding-top: 4px;
+        padding-bottom: 8px;
+        spacing: 6px;
+
+        Text {
+            text: root.data.value;
+            color: root.data.blocked ? Tokens.err : root.data.warning ? Tokens.warn : Tokens.muted;
+            font-size: root.data.blocked || root.data.warning ? Tokens.small-size : Tokens.heading-size;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+
+        if root.data.blocked: HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+
+            EditorButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancel();
+                }
+            }
+
+            if root.data.can-override: EditorButton {
+                text: "Write invalid value anyway…";
+                danger: true;
+                clicked => {
+                    root.force();
+                }
+            }
+
+            if root.data.can-switch-charset: EditorButton {
+                text: "Switch file to UTF-8 (ISO_IR 192)…";
+                accent: true;
+                clicked => {
+                    root.switch-charset();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+// One entry of the list: a row, the info card under the selected row, or
+// the editor under the value being edited.
+component TagListEntry inherits VerticalLayout {
+    in property <TagTableRow> data;
+    in property <bool> show-keywords;
+    in property <TagCardData> card;
+    in property <bool> can-open-links;
+    in property <ColumnWidths> columns;
+
+    callback caret-clicked();
+    callback clicked();
+    callback double-clicked();
+    callback open-link(string);
+    callback fix(int);
+    callback fix-all(int);
+    callback value-double-clicked();
+    callback value-cancel();
+    callback value-force();
+    callback switch-charset();
+    callback context-edit();
+    callback context-delete();
+    callback issue-hovered(bool);
+
+    if root.data.kind != TagRowKind.card && root.data.kind != TagRowKind.editor: TagRowView {
+        data: root.data;
+        show-keywords: root.show-keywords;
+        columns: root.columns;
+        caret-clicked => {
+            root.caret-clicked();
+        }
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+        value-double-clicked => {
+            root.value-double-clicked();
+        }
+        context-edit => {
+            root.context-edit();
+        }
+        context-delete => {
+            root.context-delete();
+        }
+        issue-hovered(hovered) => {
+            root.issue-hovered(hovered);
+        }
+    }
+
+    if root.data.kind == TagRowKind.editor: TagEditorView {
+        data: root.data;
+        columns: root.columns;
+        cancel => {
+            root.value-cancel();
+        }
+        force => {
+            root.value-force();
+        }
+        switch-charset => {
+            root.switch-charset();
+        }
+    }
+
+    if root.data.kind == TagRowKind.card: TagCardView {
+        data: root.card;
+        indent: Columns.pad + root.data.depth * Columns.indent;
+        can-open-links: root.can-open-links;
+        open-link(url) => {
+            root.open-link(url);
+        }
+        fix(entry) => {
+            root.fix(entry);
+        }
+        fix-all(entry) => {
+            root.fix-all(entry);
+        }
+    }
+}
+
+// The tag table (Workspace page, Tag table; requirements 3.1 to 3.5): the
+// shown file's elements, the selected one's value editable in place (4.1;
+// Editing page). The header row stays in place while the
+// rows scroll. Rust lists the rows on screen; the list is virtualized, so
+// only the rows in view are built.
+export component TagTable inherits Rectangle {
+    in property <[TagTableRow]> rows;
+    // Show keywords in place of dictionary names.
+    in property <bool> show-keywords;
+    // The info card's content, drawn at the row of kind `card` (3.8).
+    in property <TagCardData> card;
+    // Whether the card's links can be opened.
+    in property <bool> can-open-links: true;
+    // The depth of the deepest element or sequence row listed, so the
+    // columns leave every row's tag whole (see `mins`).
+    in property <int> deepest;
+    // The columns' preferred widths, as the user left them: a border's
+    // drag, keys or double-click set them, and `columns-changed` reports
+    // that it ended.
+    in-out property <ColumnWidths> column-prefs;
+    callback columns-changed();
+
+    // A sequence's or item's caret was clicked: open or close it.
+    callback caret-clicked(int);
+    // A row was clicked, or double-clicked: select it, and open or close
+    // its card.
+    callback row-clicked(int);
+    callback row-double-clicked(int);
+    // A link on the card was clicked.
+    callback open-link(string);
+    // A warning's Fix, or its "Fix all of this kind", on the card was
+    // pressed: the warning's entry (13.2).
+    callback fix(int);
+    callback fix-all(int);
+    // Editing a value in place: a double-click on row `index`'s Value cell;
+    // each keystroke in the field; Enter; Esc or *Cancel*; *Write invalid
+    // value anyway…*; and the row's context menu.
+    callback row-value-double-clicked(int);
+    callback value-edited(string);
+    callback value-enter();
+    callback value-cancel();
+    callback value-force();
+    // *Switch file to UTF-8 (ISO_IR 192)…* under a character-set block.
+    callback switch-charset();
+    callback row-context-edit(int);
+    callback row-context-delete(int);
+    // The value being edited: its row's index in `rows`, or -1, the text
+    // the edit starts from, whether the value is blocked, whether the edit
+    // carries a warning (the Transfer Syntax UID, 8.6), and the field's
+    // accessible name. Every entry above the edited row is a 28 px row:
+    // starting an edit closes the card.
+    in property <int> editing-index: -1;
+    in property <string> edit-text;
+    in property <bool> edit-blocked;
+    in property <bool> edit-warning;
+    in property <string> edit-label;
+
+    // A compliance warning's tooltip, while its label is hovered, and where
+    // it shows; -1px while none is.
+    property <string> tip-text;
+    property <length> tip-y: -1px;
+
+    // The edit starts: the field takes the value and the focus, its text
+    // selected.
+    changed editing-index => {
+        if root.editing-index >= 0 {
+            field.text = root.edit-text;
+            field.focus();
+            field.select-all();
+        }
+    }
+
+    // Gives the field of the value being edited the focus again, after a
+    // dialog over it closes.
+    public function focus-field() {
+        if root.editing-index >= 0 {
+            field.focus();
+        }
+    }
+
+    // Scrolls back to the first row, when another file is shown.
+    public function scroll-to-top() {
+        list.content-y = 0;
+    }
+
+    // Scrolls so row `index` is at the top, or as near as the list allows.
+    // Rows are 28 px; no info card is open when this is used.
+    public function scroll-to-row(index: int) {
+        list.content-y = -max(0px, min(index * 28px, list.content-height - list.visible-height));
+    }
+
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Tag table";
+
+    // A tag as the rows draw it, and the headings, measured, not shown.
+    tag-width := Text {
+        visible: false;
+        text: "(0000,0000)";
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        accessible-role: none;
+    }
+
+    name-heading := Text {
+        visible: false;
+        text: "TAG · NAME";
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    keyword-heading := Text {
+        visible: false;
+        text: "TAG · KEYWORD";
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    vr-heading := Text {
+        visible: false;
+        text: "VR";
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    vm-heading := Text {
+        visible: false;
+        text: "VM";
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    length-heading := Text {
+        visible: false;
+        text: "LENGTH";
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    // The smallest width of each column: its heading, and for *Tag · Name*
+    // the wider of its two headings, so switching names and keywords moves
+    // nothing, and no less than the tag of the deepest element row listed
+    // needs (with room for a creator's spacing), so every row's tag shows
+    // whole.
+    property <ColumnWidths> mins: {
+        name: max(name-heading.preferred-width, keyword-heading.preferred-width,
+            root.deepest * Columns.indent + tag-width.preferred-width + 12px),
+        vr: vr-heading.preferred-width,
+        vm: vm-heading.preferred-width,
+        length: length-heading.preferred-width,
+    };
+    // What the five columns share, and the widths they are drawn at.
+    property <length> available: Columns.available(list.visible-width);
+    property <ColumnWidths> fitted: LayoutRules.fit-columns(root.available, root.column-prefs, root.mins);
+
+    // Sets `column`'s preferred width.
+    function set-column(column: TagColumn, width: length) {
+        if column == TagColumn.name {
+            root.column-prefs.name = width;
+        } else if column == TagColumn.vr {
+            root.column-prefs.vr = width;
+        } else if column == TagColumn.vm {
+            root.column-prefs.vm = width;
+        } else {
+            root.column-prefs.length = width;
+        }
+    }
+
+    // `column`'s border moved by `dx`, from the widths drawn.
+    function drag-column(column: TagColumn, dx: length) {
+        root.set-column(column, LayoutRules.drag-column(column, dx, root.available, root.fitted, root.mins));
+    }
+
+    // `column`'s border was double-clicked: its default width.
+    function reset-column(column: TagColumn) {
+        let defaults = LayoutRules.default-columns();
+        root.set-column(column,
+            column == TagColumn.name ? defaults.name
+            : column == TagColumn.vr ? defaults.vr
+            : column == TagColumn.vm ? defaults.vm
+            : defaults.length);
+        root.columns-changed();
+    }
+
+    VerticalLayout {
+        // The header row: 11 px, in capitals, `muted`. Its columns start
+        // where the rows' do: each takes the width a top-level row gives it.
+        // Placed, not laid out by the table, as the widths come from the
+        // table's own. A border over the gap after each heading but Value's
+        // can be dragged to set that column's width.
+        Rectangle {
+            height: 28px;
+            accessible-role: none;
+
+            HorizontalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                padding-left: Columns.pad + Columns.caret;
+                padding-right: Columns.pad;
+                spacing: Columns.gap;
+
+                header-name := Text {
+                    horizontal-stretch: 0;
+                    width: Columns.name-width(root.fitted, 0);
+                    text: root.show-keywords ? "TAG · KEYWORD" : "TAG · NAME";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: root.show-keywords ? "Tag · Keyword" : "Tag · Name";
+                }
+
+                Text {
+                    width: root.fitted.vr;
+                    text: "VR";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-label: "VR";
+                }
+
+                Text {
+                    width: root.fitted.vm;
+                    text: "VM";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-label: "VM";
+                }
+
+                Text {
+                    width: root.fitted.length;
+                    text: "LENGTH";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-label: "Length";
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    text: "VALUE";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-label: "Value";
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+
+            // The borders, each centred on the gap after its column.
+            ColumnBorder {
+                x: Columns.start() + root.fitted.name + Columns.gap / 2 - self.width / 2;
+                height: parent.height;
+                accessible-label: "Resize the Tag · Name column";
+                moved(dx) => {
+                    root.drag-column(TagColumn.name, dx);
+                }
+                released => {
+                    root.columns-changed();
+                }
+                reset => {
+                    root.reset-column(TagColumn.name);
+                }
+            }
+
+            ColumnBorder {
+                x: Columns.start() + root.fitted.name + root.fitted.vr + Columns.gap * 1.5 - self.width / 2;
+                height: parent.height;
+                accessible-label: "Resize the VR column";
+                moved(dx) => {
+                    root.drag-column(TagColumn.vr, dx);
+                }
+                released => {
+                    root.columns-changed();
+                }
+                reset => {
+                    root.reset-column(TagColumn.vr);
+                }
+            }
+
+            ColumnBorder {
+                x: Columns.start() + root.fitted.name + root.fitted.vr + root.fitted.vm + Columns.gap * 2.5 - self.width / 2;
+                height: parent.height;
+                accessible-label: "Resize the VM column";
+                moved(dx) => {
+                    root.drag-column(TagColumn.vm, dx);
+                }
+                released => {
+                    root.columns-changed();
+                }
+                reset => {
+                    root.reset-column(TagColumn.vm);
+                }
+            }
+
+            ColumnBorder {
+                x: Columns.value-x(root.fitted) - Columns.gap / 2 - self.width / 2;
+                height: parent.height;
+                accessible-label: "Resize the Length column";
+                moved(dx) => {
+                    root.drag-column(TagColumn.length, dx);
+                }
+                released => {
+                    root.columns-changed();
+                }
+                reset => {
+                    root.reset-column(TagColumn.length);
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+        list := ListView {
+            width: parent.width;
+            height: parent.height;
+
+            for row in root.rows: TagListEntry {
+                data: row;
+                show-keywords: root.show-keywords;
+                columns: root.fitted;
+                card: root.card;
+                can-open-links: root.can-open-links;
+                caret-clicked => {
+                    root.caret-clicked(row.index);
+                }
+                clicked => {
+                    root.row-clicked(row.index);
+                }
+                double-clicked => {
+                    root.row-double-clicked(row.index);
+                }
+                open-link(url) => {
+                    root.open-link(url);
+                }
+                fix(entry) => {
+                    root.fix(entry);
+                }
+                fix-all(entry) => {
+                    root.fix-all(entry);
+                }
+                value-double-clicked => {
+                    root.row-value-double-clicked(row.index);
+                }
+                value-cancel => {
+                    root.value-cancel();
+                }
+                value-force => {
+                    root.value-force();
+                }
+                switch-charset => {
+                    root.switch-charset();
+                }
+                context-edit => {
+                    root.row-context-edit(row.index);
+                }
+                context-delete => {
+                    root.row-context-delete(row.index);
+                }
+                issue-hovered(hovered) => {
+                    if hovered {
+                        root.tip-text = row.issue-tooltip;
+                        root.tip-y = self.y + list.content-y + 28px;
+                    } else if root.tip-text == row.issue-tooltip {
+                        root.tip-y = -1px;
+                    }
+                }
+            }
+        }
+
+        // The field over the edited row's Value cell (Editing page): 28 px,
+        // 4 px radius, `bg`, 12 px mono, with an `accent` border, or `err`
+        // while the value cannot be stored, or `warn` while the edit carries
+        // a warning (the Transfer Syntax UID, 8.6). It lies over the list rather
+        // than in a row, so it is there, and keeps the focus, however the
+        // list builds its rows. Enter raises `value-enter`, Esc
+        // `value-cancel`, and each keystroke `value-edited`.
+        Rectangle {
+            // The Value column, where every row places it (see `Columns`),
+            // to the edited row's right padding.
+            x: Columns.value-x(root.fitted);
+            y: root.editing-index * 28px + list.content-y;
+            width: max(0px, list.visible-width - Columns.pad - self.x);
+            height: 28px;
+            visible: root.editing-index >= 0;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.edit-blocked ? Tokens.err : root.edit-warning ? Tokens.warn : Tokens.accent;
+            background: Tokens.bg;
+            clip: true;
+
+            field := TextInput {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                enabled: root.editing-index >= 0;
+                color: Tokens.fg;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                single-line: true;
+                accessible-role: text-input;
+                accessible-label: root.edit-label;
+                edited => {
+                    root.value-edited(self.text);
+                }
+                accepted => {
+                    root.value-enter();
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.value-cancel();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+
+        // A compliance warning's tooltip, while its label is hovered: the
+        // full rules with their sources, under the row, at the Value
+        // column, drawn over the list as `ShellButton` draws its own.
+        if root.tip-y >= 0: Rectangle {
+            x: max(0px, min(Columns.value-x(root.fitted), list.visible-width - self.width));
+            y: min(root.tip-y, max(0px, list.visible-height - self.height));
+            width: min(list.visible-width, 420px);
+            height: tip.preferred-height + 8px;
+            background: Tokens.raised;
+            border-color: Tokens.line2;
+            border-width: 1px;
+            border-radius: 4px;
+
+            tip := Text {
+                x: 6px;
+                width: parent.width - 12px;
+                text: root.tip-text;
+                color: Tokens.fg;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+        }
+    }
+}

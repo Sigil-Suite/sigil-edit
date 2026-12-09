@@ -1,0 +1,597 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// Which of the three patient commands the dialog is for.
+export enum PatientDialogMode {
+    merge,
+    split,
+    move-files,
+}
+
+// One open patient in the dialog's list, as Rust lists it
+// (`src/patient_commands.rs`): a patient to merge, or a target to move to.
+export struct PatientChoiceRow {
+    // The patient's name.
+    name: string,
+    // Patient ID.
+    id: string,
+    // Issuer of Patient ID; empty when there is none.
+    issuer: string,
+    // *1,068 files*.
+    files: string,
+    // Merge: whether the patient is merged.
+    included: bool,
+    // Merge: whether its identity is kept. Move: whether it is the target.
+    kept: bool,
+}
+
+// One row of the preview: a source patient's header, or one element that
+// changes in its files.
+export struct PatientPreviewRow {
+    header: bool,
+    text: string,
+}
+
+// A checkbox: 16 px, 3 px radius, `accent` when ticked. Space or a click
+// toggles it.
+component PatientCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <string> label;
+
+    callback toggled(bool);
+
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Tokens.fg : root.checked ? Tokens.accent : Tokens.line2;
+    background: root.checked ? Tokens.accent : Tokens.panel;
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggled(!root.checked);
+    }
+
+    if root.checked: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.onaccent;
+        stroke-width: 2px;
+        commands: "M 2.5 6.2 L 5 8.7 L 9.5 3.5";
+        accessible-role: none;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// A radio button: a 16 px circle, an `accent` ring and dot when chosen.
+// Space or a click chooses it.
+component PatientRadio inherits Rectangle {
+    in property <bool> checked;
+    in property <string> label;
+
+    callback chosen();
+
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Tokens.fg : root.checked ? Tokens.accent : Tokens.line2;
+    background: Tokens.panel;
+
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.chosen();
+    }
+
+    if root.checked: Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Tokens.accent;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.chosen();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.chosen();
+        }
+    }
+}
+
+// The *Merge patients*, *Split patient* and *Move files to patient* dialog
+// (Dialogs and states page, *Merge patients*; 2.4). Only Merge is drawn on
+// the board; Split and Move use the same card. Drawn as the app's dialog
+// cards: `panel` background, 1 px `line2` border, 10 px radius. Top to
+// bottom: the title; for Split and Move, the files acted on; for Merge and
+// Move, the list of open patients (1 px `line` border, 6 px radius, rows
+// divided by `line3`, IDs in mono, file counts muted); for Split, the new
+// identity's fields; the summary line (muted); the preview, each source
+// patient and the elements that change in its files; the Patient's Sex
+// warning; the values that cannot be stored; and *Cancel* and the primary
+// button, last.
+//
+// The Merge rows have a checkbox, to merge the patient, and a radio
+// button, for the identity kept. The Move rows have a radio button, for
+// the target.
+//
+// Rust works out everything shown (`src/patient_commands.rs`). Enter in a
+// field confirms, Esc cancels. Nothing changes until the primary button.
+export component PatientCommandsPanel inherits Rectangle {
+    in property <PatientDialogMode> mode;
+    // *Merge patients*, *Split patient* or *Move files to patient*.
+    in property <string> title;
+    // *3 files of SYNTHETIC^CORPUS · SYN-CORPUS-0001*: Split and Move.
+    in property <string> context;
+    in property <[PatientChoiceRow]> rows;
+    in property <string> new-id;
+    in property <string> new-issuer;
+    in property <string> new-name;
+    in property <string> new-birth-date;
+    in property <string> summary;
+    in property <[PatientPreviewRow]> preview;
+    // The Patient's Sex differences, each on its own line.
+    in property <[string]> warnings;
+    // The values that cannot be stored, at most five, then *and N more*.
+    in property <[string]> blocked;
+    // Why there is no preview: *SE-2 is already open as …*.
+    in property <string> notice;
+    // Split: whether *Move instead* is offered.
+    in property <bool> move-instead;
+    in property <string> primary-text;
+    in property <bool> can-confirm;
+    // Why the last confirm was refused; empty when it was not.
+    in property <string> error;
+    in property <length> max-list-height: 160px;
+    in property <length> max-preview-height: 160px;
+
+    // Merge: the row's checkbox.
+    callback row-included(int, bool);
+    // Merge: the identity kept. Move: the target.
+    callback row-kept(int);
+    // Split: field 0 Patient ID, 1 Issuer, 2 Name, 3 Birth Date.
+    callback field-edited(int, string);
+    callback move-instead-clicked();
+    callback confirmed();
+    callback cancelled();
+
+    property <length> row-height: 34px;
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    // Esc while no field has the focus.
+    keys := FocusScope {
+        width: 0;
+        height: 0;
+        init => {
+            if root.mode != PatientDialogMode.split {
+                self.focus();
+            }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            if event.text == Key.Return && root.can-confirm {
+                root.confirmed();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        if root.context != "": Text {
+            text: root.context;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-label: "Files to change";
+            accessible-value: self.text;
+        }
+
+        if root.mode != PatientDialogMode.split: Rectangle {
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            height: min(root.max-list-height, list.preferred-height + 2px);
+
+            Flickable {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-height: list.preferred-height;
+                accessible-role: AccessibleRole.list;
+                accessible-label: root.mode == PatientDialogMode.merge ? "Patients to merge" : "Target patients";
+
+                list := VerticalLayout {
+                    width: parent.width;
+                    alignment: start;
+
+                    for row[index] in root.rows: Rectangle {
+                        height: root.row-height;
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: row.name + " · " + row.id + (row.issuer != "" ? " · " + row.issuer : "");
+                        accessible-value: row.files;
+
+                        if index > 0: Rectangle {
+                            y: 0;
+                            height: 1px;
+                            background: Tokens.line3;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+
+                            if root.mode == PatientDialogMode.merge: VerticalLayout {
+                                alignment: center;
+
+                                PatientCheck {
+                                    checked: row.included;
+                                    label: "Merge " + row.id;
+                                    toggled(on) => {
+                                        root.row-included(index, on);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                PatientRadio {
+                                    checked: row.kept;
+                                    label: (root.mode == PatientDialogMode.merge ? "Keep " : "Move to ") + row.id;
+                                    chosen => {
+                                        root.row-kept(index);
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: row.name;
+                                color: Tokens.fg;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                accessible-role: none;
+                            }
+
+                            Text {
+                                text: row.id;
+                                color: Tokens.fg;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+
+                            if row.issuer != "": Text {
+                                text: row.issuer;
+                                color: Tokens.muted2;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+
+                            Text {
+                                text: row.files;
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.mode == PatientDialogMode.split: GridLayout {
+            spacing-horizontal: 10px;
+            spacing-vertical: 6px;
+
+            Row {
+                Text {
+                    text: "Patient ID";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                PanelField {
+                    label: "New Patient ID";
+                    placeholder: "required";
+                    text: root.new-id;
+                    init => {
+                        self.focus-field();
+                    }
+                    edited(text) => {
+                        root.field-edited(0, text);
+                    }
+                    accepted => {
+                        if root.can-confirm {
+                            root.confirmed();
+                        }
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+            }
+
+            Row {
+                Text {
+                    text: "Issuer";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                PanelField {
+                    label: "New Issuer of Patient ID";
+                    placeholder: "empty";
+                    text: root.new-issuer;
+                    edited(text) => {
+                        root.field-edited(1, text);
+                    }
+                    accepted => {
+                        if root.can-confirm {
+                            root.confirmed();
+                        }
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+            }
+
+            Row {
+                Text {
+                    text: "Name";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                PanelField {
+                    label: "New Patient's Name";
+                    placeholder: "empty";
+                    text: root.new-name;
+                    edited(text) => {
+                        root.field-edited(2, text);
+                    }
+                    accepted => {
+                        if root.can-confirm {
+                            root.confirmed();
+                        }
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+            }
+
+            Row {
+                Text {
+                    text: "Birth Date";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                PanelField {
+                    label: "New Patient's Birth Date";
+                    placeholder: "YYYYMMDD";
+                    text: root.new-birth-date;
+                    edited(text) => {
+                        root.field-edited(3, text);
+                    }
+                    accepted => {
+                        if root.can-confirm {
+                            root.confirmed();
+                        }
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+            }
+        }
+
+        if root.notice != "": HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: root.notice;
+                color: Tokens.warn;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                accessible-label: "Patient notice";
+                accessible-value: self.text;
+            }
+
+            if root.move-instead: CardButton {
+                text: "Move instead";
+                clicked => {
+                    root.move-instead-clicked();
+                }
+            }
+        }
+
+        if root.summary != "": Text {
+            text: root.summary;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Patient summary";
+            accessible-value: self.text;
+        }
+
+        if root.preview.length > 0: Flickable {
+            height: min(root.max-preview-height, preview-list.preferred-height);
+            content-height: preview-list.preferred-height;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Patient preview";
+
+            preview-list := VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                spacing: 2px;
+
+                for line in root.preview: Text {
+                    text: line.text;
+                    color: line.header ? Tokens.fg : Tokens.muted;
+                    font-family: line.header ? Tokens.sans-font : Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    font-weight: line.header ? 600 : 400;
+                    overflow: elide;
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: line.text;
+                }
+            }
+        }
+
+        if root.warnings.length > 0: Rectangle {
+            background: Tokens.warnbg;
+            border-color: Tokens.warnline;
+            border-width: 1px;
+            border-radius: 6px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Patient warnings";
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+
+                for line in root.warnings: Text {
+                    text: line;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: line;
+                }
+            }
+        }
+
+        if root.blocked.length > 0: VerticalLayout {
+            spacing: 2px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Values that can't be stored";
+
+            for line in root.blocked: Text {
+                text: line;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: line;
+            }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Patient command error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

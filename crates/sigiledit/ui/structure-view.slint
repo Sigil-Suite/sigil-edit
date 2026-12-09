@@ -1,0 +1,234 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// The RT view at the top of the inspector, chosen by the kind of the
+// instance in the tag table (`src/inspector_view.rs`); `none` shows none.
+export enum InspectorView { none, structure-set, plan, dose }
+
+// One structure of the structure set view, as Rust lists them
+// (`src/structure_view.rs`).
+export struct StructureRow {
+    // The row's place in the list, passed back on a click.
+    index: int,
+    // The ROI Name, or *—*.
+    name: string,
+    // The RT ROI Interpreted Type, or empty.
+    type-label: string,
+    contours: string,
+    slices: string,
+    // Whether the structure has a display colour; without one the swatch
+    // is only a border.
+    has-color: bool,
+    color: color,
+    selected: bool,
+    accessible: string,
+}
+
+// The column widths, shared by the column heads and the rows.
+global Columns {
+    out property <length> swatch: 12px;
+    out property <length> contours: 72px;
+    out property <length> slices: 52px;
+    out property <length> spacing: 10px;
+    out property <length> padding: 12px;
+}
+
+// One structure (RT views page, Structure set view): at least 32 px high,
+// a `line3` line above it, `accentbg` when selected. The swatch, the name
+// and its type label, the contour count and the slices covered.
+component StructureRowView inherits Rectangle {
+    in property <StructureRow> data;
+
+    callback clicked();
+
+    min-height: 32px;
+    background: root.data.selected ? Tokens.accentbg : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.data.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Tokens.line3;
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: Columns.padding;
+        padding-right: Columns.padding;
+        spacing: Columns.spacing;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: Columns.swatch;
+                height: Columns.swatch;
+                border-radius: 3px;
+                background: root.data.has-color ? root.data.color : transparent;
+                border-width: root.data.has-color ? 0px : 1px;
+                border-color: Tokens.line2;
+            }
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+            spacing: 4px;
+
+            Text {
+                text: root.data.name;
+                color: Tokens.fg;
+                font-size: Tokens.body-size;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+
+            if root.data.type-label != "": Text {
+                text: root.data.type-label;
+                color: Tokens.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+
+        Text {
+            width: Columns.contours;
+            text: root.data.contours;
+            color: Tokens.fg;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.body-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            width: Columns.slices;
+            text: root.data.slices;
+            color: Tokens.muted;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.body-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// A column head: 11 px, weight 600, muted, in capitals.
+component ColumnHead inherits Text {
+    color: Tokens.muted;
+    font-size: 11px;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+// The structure set view (RT views page; requirement 5.1): an RT Structure
+// Set's structures, one row each, read-only. The panel frame: `panel`, a
+// `line` border and a 10 px radius; a header with the title and one muted
+// line; the column heads; and the rows, which scroll. Only the rows in view
+// are built.
+export component StructureSetView inherits Rectangle {
+    // *RTSTRUCT · N structures · on <series>*.
+    in property <string> subtitle;
+    in property <[StructureRow]> rows;
+
+    // A row was clicked: select its structure in the tag tree.
+    callback row-clicked(int);
+
+    background: Tokens.panel;
+    border-color: Tokens.line;
+    border-width: 1px;
+    border-radius: 10px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Structure set view";
+
+    VerticalLayout {
+        // The header, with a `line` border under it.
+        Rectangle {
+            VerticalLayout {
+                padding-left: Columns.padding;
+                padding-right: Columns.padding;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 2px;
+
+                Text {
+                    text: "Structure set view";
+                    color: Tokens.fg;
+                    font-size: Tokens.body-size;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.subtitle;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        HorizontalLayout {
+            height: 28px;
+            padding-left: Columns.padding;
+            padding-right: Columns.padding;
+            spacing: Columns.spacing;
+
+            Rectangle {
+                width: Columns.swatch;
+            }
+
+            ColumnHead {
+                text: "NAME";
+                horizontal-stretch: 1;
+            }
+
+            ColumnHead {
+                width: Columns.contours;
+                text: "CONTOURS";
+            }
+
+            ColumnHead {
+                width: Columns.slices;
+                text: "SLICES";
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+
+            for row in root.rows: StructureRowView {
+                data: row;
+                clicked => {
+                    root.row-clicked(row.index);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,365 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { AppIcon } from "app-icon.slint";
+
+// A small bordered or borderless button with a text or symbol label.
+// Disabled, it is drawn at 50% opacity and ignores clicks.
+export component ShellButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    // Drawn as on: accent border and text on the accent background.
+    in property <bool> on: false;
+    in property <bool> bordered: true;
+    // Shown under the button while the pointer is over it.
+    in property <string> tooltip;
+
+    callback clicked();
+
+    min-width: max(label.preferred-width + 16px, 24px);
+    height: 24px;
+    border-radius: 6px;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: root.on ? Tokens.accent : Tokens.line2;
+    background: root.on ? Tokens.accentbg : (touch.has-hover && root.enabled ? Tokens.bg : transparent);
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-description: root.tooltip;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.on ? Tokens.accent : (root.bordered ? Tokens.fg : Tokens.muted);
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Disabled buttons still show their tooltip, as it explains why.
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+
+    if root.tooltip != "" && touch.has-hover: Rectangle {
+        x: 0;
+        y: root.height + 4px;
+        width: tip.preferred-width + 12px;
+        height: tip.preferred-height + 8px;
+        background: Tokens.raised;
+        border-color: Tokens.line2;
+        border-width: 1px;
+        border-radius: 4px;
+
+        tip := Text {
+            text: root.tooltip;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+        }
+    }
+}
+
+// The moon/sun switch of the top row (1.12): a switch named "Dark theme",
+// on while the dark theme is in effect. It shows a moon in the dark theme
+// and a sun in the light one, drawn as paths: IBM Plex Sans has no such
+// glyphs. Flipping it raises `toggled`; Rust chooses the theme.
+export component ThemeSwitch inherits Rectangle {
+    // Whether the dark theme is in effect.
+    in property <bool> dark;
+
+    callback toggled();
+
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    background: touch.has-hover ? Tokens.bg : transparent;
+
+    accessible-role: switch;
+    accessible-label: "Dark theme";
+    accessible-checkable: true;
+    accessible-checked: root.dark;
+    accessible-action-default => {
+        root.toggled();
+    }
+
+    // A crescent: a disc with a smaller disc cut out at the top right.
+    if root.dark: Path {
+        width: 14px;
+        height: 14px;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        fill: Tokens.fg;
+        commands: "M 12.5 9.2 A 6 6 0 1 1 4.8 1.5 A 4.8 4.8 0 0 0 12.5 9.2 Z";
+    }
+
+    // A disc with eight rays.
+    if !root.dark: Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: Tokens.fg;
+        stroke-width: 1.5px;
+        fill: Tokens.fg;
+        commands: "M 11 8 A 3 3 0 1 1 5 8 A 3 3 0 1 1 11 8 Z M 8 0.8 L 8 2.6 M 8 13.4 L 8 15.2 M 0.8 8 L 2.6 8 M 13.4 8 L 15.2 8 M 2.9 2.9 L 4.2 4.2 M 11.8 11.8 L 13.1 13.1 M 2.9 13.1 L 4.2 11.8 M 11.8 4.2 L 13.1 2.9";
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// A dialog button, 40 px high (First launch page). The primary one is
+// filled with the accent; disabled, it is drawn on `line2` with muted text
+// and ignores clicks and keys. The other is transparent with a `line2`
+// border. Focusable: Space or Return presses it.
+export component DialogButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+
+    callback clicked();
+
+    function press() {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    forward-focus: keys;
+    min-width: label.preferred-width + 36px;
+    height: 40px;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
+    border-color: keys.has-focus ? Tokens.fg : Tokens.line2;
+    background: !root.primary ? (touch.has-hover ? Tokens.bg : transparent)
+        : !root.enabled ? Tokens.line2
+        : touch.has-hover ? Tokens.accenthover : Tokens.accent;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.press();
+    }
+
+    label := Text {
+        text: root.text;
+        color: !root.primary ? Tokens.fg : (root.enabled ? Tokens.onaccent : Tokens.muted);
+        font-size: 14px;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    // Under the touch area, which takes the clicks.
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.press();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            keys.focus();
+            root.press();
+        }
+    }
+}
+
+// The confirmation row of the first-launch statement: a checkbox on the
+// warning background, with the whole row as its label. Drawn from `Tokens`
+// rather than with std-widgets' CheckBox, which takes its colours from
+// `Palette`. Focusable: Space ticks and unticks it.
+export component StatementCheck inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked: false;
+
+    function toggle() {
+        root.checked = !root.checked;
+    }
+
+    forward-focus: keys;
+    background: Tokens.warnbg;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Tokens.accent : Tokens.warnline;
+    border-radius: 8px;
+
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggle();
+    }
+
+    // Under the touch area, which takes the clicks.
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.toggle();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: root.checked ? Tokens.accent : Tokens.line2;
+                background: root.checked ? Tokens.accent : Tokens.panel;
+
+                if root.checked: Path {
+                    width: 12px;
+                    height: 12px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    stroke: Tokens.onaccent;
+                    stroke-width: 2px;
+                    commands: "M 2.5 6.2 L 5 8.7 L 9.5 3.5";
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            font-size: 14px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+
+    // Over the whole row, which is the checkbox's label.
+    touch := TouchArea {
+        clicked => {
+            keys.focus();
+            root.toggle();
+        }
+    }
+}
+
+// The SigilEdit mark, 36 px: the app icon (`app-icon.slint`), as the First
+// launch board draws it beside the name.
+export component SigilMark inherits Rectangle {
+    width: 36px;
+    height: 36px;
+    accessible-role: image;
+    accessible-label: "SigilEdit mark";
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: AppIcon.image;
+        image-fit: contain;
+        accessible-role: none;
+    }
+}
+
+// A dialog card's button (Dialogs and states page): 30 px high, 6 px
+// radius. The primary one, last in its row, is filled with the accent, with
+// `onaccent` text at weight 600; the others are transparent with a `line2`
+// border and `fg` text. Focusable: Space or Return presses it.
+export component CardButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    // A primary button that does something that cannot be taken back
+    // lightly: `err`, with `onerr` text.
+    in property <bool> danger: false;
+    // A disabled button is drawn faded, a primary one on `line2`, and does
+    // nothing.
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    function press() {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    forward-focus: keys;
+    min-width: label.preferred-width + 24px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
+    border-color: keys.has-focus ? Tokens.fg : Tokens.line2;
+    background: !root.primary ? (touch.has-hover && root.enabled ? Tokens.bg : transparent)
+        : !root.enabled ? Tokens.line2
+        : root.danger ? Tokens.err
+        : touch.has-hover ? Tokens.accenthover : Tokens.accent;
+    opacity: root.enabled ? 1 : 0.6;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.press();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? (root.danger ? Tokens.onerr : Tokens.onaccent) : Tokens.fg;
+        font-size: Tokens.body-size;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    // Under the touch area, which takes the clicks.
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.press();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.press();
+        }
+    }
+}

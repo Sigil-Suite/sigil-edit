@@ -1,0 +1,36 @@
+{
+  "edition": "2026c",
+  "source": "https://dicom.nema.org/medical/dicom/2026c/source/docbook/",
+  "parts": [
+    {
+      "part": "PS3.3",
+      "path": "part03/part03.xml",
+      "sha256": "7911d6ec05872a38255d12ad628c1c940e9c905bb8cc3785ee039e7f6632dd48"
+    },
+    {
+      "part": "PS3.4",
+      "path": "part04/part04.xml",
+      "sha256": "fb5df24cbcdde728c4ca2ab2f8f61771aceffb810b7670c58232c9f1bcb58bd4"
+    },
+    {
+      "part": "PS3.5",
+      "path": "part05/part05.xml",
+      "sha256": "4dfd7b8cbc7c368b7cf03e9c4b8a0773bed91266fcdb0bbf8ed634b7287cacca"
+    },
+    {
+      "part": "PS3.6",
+      "path": "part06/part06.xml",
+      "sha256": "ff1dcdfb557d57db96420614fcaf6d739bb76aa74b73eba77f367be9fab0be3e"
+    },
+    {
+      "part": "PS3.15",
+      "path": "part15/part15.xml",
+      "sha256": "77d60b856faf4223ab40a398c53130fc0ee9490d0d811ee3536e6d25c02ac717"
+    },
+    {
+      "part": "PS3.16",
+      "path": "part16/part16.xml",
+      "sha256": "8a87dcbf0d4fbb9c8770bdcd2d738cf4d3037c668994ab8604a75b01b562a79a"
+    }
+  ]
+}

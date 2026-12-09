@@ -1,0 +1,4 @@
+# Check text files out with LF line endings on every platform. The licence and
+# file-header checks in tools/repo-rules compare exact text, and Git for Windows
+# would otherwise check files out with CRLF.
+* text=auto eol=lf

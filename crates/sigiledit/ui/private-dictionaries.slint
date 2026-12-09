@@ -1,0 +1,61 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// The card shown when File › Private Dictionaries… could not load the file
+// picked (3.4), or Find in all files could not export its CSV (3.7): the
+// title, the file's name and the reason, and OK. Drawn as the Dialogs and
+// states page's shared card: `panel` background, 1 px `line2` border, 10 px
+// radius, 16 px padding. Nothing was loaded or written.
+export component DictionaryErrorCard inherits Rectangle {
+    in property <string> title: "Private dictionary not loaded";
+    // `<file name>: <reason>`.
+    in property <string> text;
+
+    // OK was pressed.
+    callback close();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+
+            CardButton {
+                text: "OK";
+                primary: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+}

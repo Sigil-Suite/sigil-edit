@@ -1,0 +1,30 @@
+[package]
+name = "sigiledit-standard"
+description = "SigilEdit bundled DICOM Standard data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# No feature is on by default, in any crate or build: the release and web
+# builds included.
+default = []
+# Compiles in the text quoted from the DICOM Standard and the IHE-RO
+# Technical Framework, kept in the `text` folder: each module attribute's
+# definition (which also holds each 1C/2C condition), the IOD modules'
+# conditions, the hand-coded condition rules' sentences and the IHE-RO
+# requirements' wording. Without it every text lookup finds nothing (see
+# `has_text`) and the app shows a citation of the Standard instead. The
+# folder is left out of the public repository (`PUBLIC-EXCLUDE`) until NEMA
+# and IHE International give permission to publish the text, and a binary
+# built with this feature reproduces it, so no shipped build turns it on.
+standard-text = []
+
+[dependencies]
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

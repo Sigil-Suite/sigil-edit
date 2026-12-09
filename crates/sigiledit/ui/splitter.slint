@@ -1,0 +1,56 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+
+// The 4 px bar between a side panel and the tag panel. Dragging it reports
+// how far the pointer moved since the last report; the window turns that
+// into the panel's new width.
+export component Splitter inherits Rectangle {
+    // When false, as while its panel is collapsed, the bar cannot be dragged.
+    in property <bool> enabled: true;
+
+    // +1 when dragging right widens the panel (the patient panel), -1 when
+    // dragging left does (the inspector). Used by the keyboard and assistive
+    // technology increment and decrement actions.
+    in property <int> grow-direction: 1;
+
+    // The pointer moved `dx` to the right (negative: to the left) while dragging.
+    callback moved(dx: length);
+    // The drag ended.
+    callback released();
+
+    width: 4px;
+    background: Tokens.line;
+
+    accessible-role: slider;
+    accessible-enabled: root.enabled;
+    accessible-action-increment => {
+        if root.enabled {
+            root.moved(8px * root.grow-direction);
+            root.released();
+        }
+    }
+    accessible-action-decrement => {
+        if root.enabled {
+            root.moved(-8px * root.grow-direction);
+            root.released();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? col-resize : default;
+        moved => {
+            if self.pressed {
+                root.moved(self.mouse-x - self.pressed-x);
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                root.released();
+            }
+        }
+    }
+}

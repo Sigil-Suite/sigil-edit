@@ -1,0 +1,46 @@
+[package]
+name = "sigiledit-model"
+description = "SigilEdit data model: the workspace and its edit commands."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Parses each opened file, header-first.
+sigiledit-dicom = { path = "../sigiledit-dicom" }
+# Decodes the text the patient tree shows in the file's Specific Character
+# Set, and gives the tag info card and the checks their facts.
+sigiledit-standard = { path = "../sigiledit-standard", default-features = false }
+# Reads zip archives in memory. Stored and deflated entries only: no bzip2,
+# zstd, lzma or AES, and no C library, so the crate still builds for wasm32.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Not used directly: picks the pure-Rust (miniz_oxide) backend for the
+# deflate support `zip` reads with.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# Reads user-supplied private dictionaries, which are CSV (requirement
+# 3.4). Pure Rust, so the crate still builds for wasm32.
+csv = "1"
+# Matches the text of Find in all files: match case, whole word and regular
+# expressions (requirement 3.7). Pure Rust, so the crate still builds for
+# wasm32.
+regex = "1"
+# Writes and reads the recovery record of pending edits (requirement 9.7)
+# as JSON. Pure Rust, so the crate still builds for wasm32.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# The text quoted from the DICOM Standard and the IHE-RO Technical
+# Framework (`sigiledit-standard`'s `standard-text`): the tag info card's
+# definitions and conditions, and the IHE-RO requirements' wording. Off by
+# default; without it they cite the Standard instead.
+standard-text = ["sigiledit-standard/standard-text"]
+
+[dev-dependencies]
+# The synthetic test corpus and sessions the tests open.
+test-corpus = { path = "../../tools/test-corpus" }
+
+[lints]
+workspace = true

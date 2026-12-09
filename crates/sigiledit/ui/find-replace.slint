@@ -1,0 +1,239 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { PanelField } from "add-element.slint";
+import { FindOption, OptionToggle, Pill } from "find-view.slint";
+
+// The *Find and replace* dialog (Find in all files page, *Bulk edit and
+// find and replace*; 4.5), opened by Edit › Find and Replace… (Ctrl+H). No
+// board draws it, so it is drawn as the app's other dialog cards: `panel`
+// background, 1 px `line2` border, 10 px radius. Top to bottom: the title;
+// the *Find* field with the match options *Aa*, *ab* and *.\** of Find in
+// all files, as one group; the *Replace with* field; the *Private tags*
+// pill, off by default; the preview, or why the expression is not valid in
+// the warn colour; the values that cannot be stored; and *Cancel*,
+// *Preview* and the primary button.
+//
+// The primary button replaces only once a preview has run and nothing has
+// changed since: the preview always says how many values in how many files
+// will change before they do. Rust works out everything shown
+// (`src/find_replace.rs`). Enter in a field previews, Esc cancels.
+export component FindReplacePanel inherits Rectangle {
+    in property <string> find-text;
+    in property <string> replace-text;
+    in property <bool> match-case;
+    in property <bool> whole-word;
+    in property <bool> regex;
+    in property <bool> private-tags;
+    // *4 values in 4 files will change*, and what is left unchanged; or
+    // why the expression is not valid (`preview-warn`); or what to do.
+    in property <string> preview;
+    in property <bool> preview-warn;
+    // The values that cannot be stored, each with its reason, at most five,
+    // then *and N more*.
+    in property <[string]> blocked;
+    in property <string> primary-text: "Replace";
+    in property <bool> can-confirm;
+    // Why the last replace was refused; empty when it was not.
+    in property <string> error;
+
+    callback find-edited(string);
+    callback replace-edited(string);
+    callback option-toggled(FindOption);
+    callback preview-requested();
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Find and replace";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Find and replace";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            text: "Replaces text in values across every open file.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            PanelField {
+                horizontal-stretch: 1;
+                label: "Find";
+                placeholder: "Find";
+                field-height: 32px;
+                text: root.find-text;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.find-edited(text);
+                }
+                accepted => {
+                    root.preview-requested();
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            // The match options, one group, as in Find in all files.
+            Rectangle {
+                width: 3 * 36px + 2px;
+                height: 32px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Tokens.line2;
+                clip: true;
+                accessible-role: groupbox;
+                accessible-label: "Replace match options";
+
+                HorizontalLayout {
+                    padding: 1px;
+
+                    OptionToggle {
+                        text: "Aa";
+                        tooltip: "Match case";
+                        on: root.match-case;
+                        toggled => {
+                            root.option-toggled(FindOption.match-case);
+                        }
+                    }
+
+                    OptionToggle {
+                        text: "ab";
+                        tooltip: "Whole word";
+                        on: root.whole-word;
+                        toggled => {
+                            root.option-toggled(FindOption.whole-word);
+                        }
+                    }
+
+                    OptionToggle {
+                        text: ".*";
+                        tooltip: "Regular expression";
+                        on: root.regex;
+                        toggled => {
+                            root.option-toggled(FindOption.regex);
+                        }
+                    }
+                }
+            }
+        }
+
+        PanelField {
+            label: "Replace with";
+            placeholder: "Replace with";
+            field-height: 32px;
+            text: root.replace-text;
+            edited(text) => {
+                root.replace-edited(text);
+            }
+            accepted => {
+                root.preview-requested();
+            }
+            escaped => {
+                root.cancelled();
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+
+            Pill {
+                text: "Private tags";
+                on: root.private-tags;
+                toggled => {
+                    root.option-toggled(FindOption.private-tags);
+                }
+            }
+        }
+
+        if root.preview != "": Text {
+            text: root.preview;
+            color: root.preview-warn ? Tokens.warn : Tokens.fg;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Replace preview";
+            accessible-value: self.text;
+        }
+
+        if root.blocked.length > 0: VerticalLayout {
+            spacing: 2px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Values that can't be stored";
+
+            for line in root.blocked: Text {
+                text: line;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: line;
+            }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Find and replace error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: "Preview";
+                clicked => {
+                    root.preview-requested();
+                }
+            }
+
+            CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "sigiledit-dicom"
+description = "SigilEdit DICOM library: parse and write DICOM files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Inflates the body of Deflated Explicit VR Little Endian files. Pure Rust,
+# so the crate still builds for wasm32.
+miniz_oxide = "0.8"
+# The data dictionary, for implicit VRs. The definition texts are not needed.
+sigiledit-standard = { path = "../sigiledit-standard", default-features = false }
+
+[dev-dependencies]
+# The synthetic test corpus, which the corpus integration test runs over.
+test-corpus = { path = "../../tools/test-corpus" }
+
+[lints]
+workspace = true

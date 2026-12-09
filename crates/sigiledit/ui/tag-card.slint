@@ -1,0 +1,504 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+
+// The Fix of one warning on the card (13.2): its button, and "Fix all of
+// this kind" beside it when more than one open file raises the warning.
+export struct TagCardFix {
+    // The warning's entry on the *Compliance* line, which `fix` and
+    // `fix-all` report.
+    entry: int,
+    // *Add empty*, *Set to CW*, …
+    label: string,
+    // `Fix: Add empty`.
+    accessible: string,
+    // *Fix all of this kind*; empty when it is not offered.
+    all-label: string,
+    // `Fix all of this kind: Add empty in 3 files`.
+    all-accessible: string,
+}
+
+// What the tag info card shows (requirement 3.8), as Rust builds it from
+// the bundled DICOM Standard (`src/tag_card.rs`). An empty text leaves its
+// line out.
+export struct TagCardData {
+    // IOD › module › sequence [item] › attribute.
+    path: string,
+    name: string,
+    // `(300A,011E) · GantryAngle`.
+    tag-keyword: string,
+    // `Type 1C here`; empty when the attribute is not defined here.
+    type-chip: string,
+    // `DS · Decimal String`.
+    vr: string,
+    vm: string,
+    module: string,
+    // *In this file*: the value's state, and whether it is one of the
+    // enumerated values.
+    in-this-file: string,
+    // Draw *In this file* in `warn`: empty, missing, or not an enumerated
+    // value.
+    state-warn: bool,
+    // The definition, or in a build without the Standard's text, where the
+    // Standard defines the attribute: `PS3.3 C.8.8.14, Table C.8-50`.
+    definition: string,
+    // That table's page when `definition` is such a citation, which the
+    // card shows as a link; empty when it is text.
+    definition-url: string,
+    // *Enumerated values:* or *Defined terms:*, and the terms; empty when
+    // the attribute has none.
+    terms-label: string,
+    terms: string,
+    // A second list, when there are both enumerated values and defined
+    // terms.
+    terms-label2: string,
+    terms2: string,
+    // The condition, or *None.* with what the Type means; empty when the
+    // attribute is not defined here. In a build without the Standard's
+    // text, a 1C or 2C attribute's is where the Standard states it.
+    condition: string,
+    // That table's page when `condition` is such a citation, which the card
+    // shows as a link; empty otherwise.
+    condition-url: string,
+    // Why the attribute is not defined here; empty when it is.
+    not-defined: string,
+    // *Compliance:* each rule the element breaks with its PS3.3 source, a
+    // line each, or *No issues under DICOM 2026c* (13.2).
+    compliance: string,
+    // Draw *Compliance* in `warn`: the element breaks a rule.
+    compliance-warn: bool,
+    ps33-label: string,
+    ps33-url: string,
+    ps36-label: string,
+    ps36-url: string,
+    innolitics-url: string,
+    // `Bundled standard: DICOM 2026c`.
+    edition-text: string,
+    // The Fix of each warning whose fix is clear, under the *Compliance*
+    // line.
+    fixes: [TagCardFix],
+}
+
+// A fix button (Compliance page, Fix actions): 26 px high, a 6 px radius,
+// outlined in `warn` with `warn` text, its label naming the fix. Focusable:
+// Space or Return presses it.
+component FixButton inherits Rectangle {
+    in property <string> text;
+    in property <string> accessible;
+
+    callback clicked();
+
+    forward-focus: keys;
+    min-width: label.preferred-width + 20px;
+    horizontal-stretch: 0;
+    height: 26px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: Tokens.warn;
+    background: touch.has-hover ? Tokens.warnbg : transparent;
+
+    accessible-role: button;
+    accessible-label: root.accessible;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: Tokens.warn;
+        font-size: Tokens.small-size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A text line of the card: wraps, and is read as its content.
+component Line inherits Text {
+    color: Tokens.fg;
+    font-size: Tokens.body-size;
+    wrap: word-wrap;
+    min-width: 0;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+// A `muted` label over its value.
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> warn;
+    in property <bool> mono;
+
+    horizontal-stretch: 1;
+    min-width: 0;
+    spacing: 2px;
+
+    Text {
+        text: root.label;
+        color: Tokens.muted;
+        font-size: Tokens.heading-size;
+        overflow: elide;
+        min-width: 0;
+        accessible-role: none;
+    }
+
+    Line {
+        text: root.value;
+        color: root.warn ? Tokens.warn : Tokens.fg;
+        font-size: Tokens.small-size;
+        font-family: root.mono ? Tokens.mono-font : Tokens.sans-font;
+        accessible-label: root.label + ": " + root.value;
+    }
+}
+
+// A link in the footer: `accent`, or `muted` when secondary. It asks Rust
+// to open its URL, which opens it in the system browser.
+component Link inherits Text {
+    in property <string> url;
+    in property <bool> secondary;
+
+    callback activated(string);
+
+    color: root.secondary ? Tokens.muted : (touch.has-hover ? Tokens.accenthover : Tokens.accent);
+    font-size: Tokens.heading-size;
+    overflow: elide;
+    min-width: 0;
+    vertical-alignment: center;
+    accessible-role: button;
+    accessible-label: self.text;
+    accessible-action-default => {
+        root.activated(root.url);
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.activated(root.url);
+        }
+    }
+}
+
+// The tag info card (Workspace page, Tag info card): under its row, in a
+// `sunk` band, indented to the row's depth. The card is `panel` with a
+// `line2` border and an 8 px radius. Everything wraps or elides, so the card
+// fits the tag panel at its narrowest.
+export component TagCardView inherits Rectangle {
+    in property <TagCardData> data;
+    // The row's indent, so the card starts under the row's caret.
+    in property <length> indent;
+    // Whether links can be opened (not in the web build).
+    in property <bool> can-open-links: true;
+
+    callback open-link(string);
+    // A warning's Fix, or its "Fix all of this kind", was pressed: the
+    // warning's entry.
+    callback fix(int);
+    callback fix-all(int);
+
+    background: Tokens.sunk;
+    accessible-role: none;
+
+    VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        padding-left: root.indent;
+        padding-right: 8px;
+
+        Rectangle {
+            background: Tokens.panel;
+            border-color: Tokens.line2;
+            border-width: 1px;
+            border-radius: 8px;
+            accessible-role: groupbox;
+            accessible-label: "Tag info card";
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                // The path: 11 px, `muted`, one line.
+                Text {
+                    text: root.data.path;
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    overflow: elide;
+                    min-width: 0;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                // Name, tag and keyword in mono, the Type chip.
+                HorizontalLayout {
+                    spacing: 8px;
+                    min-width: 0;
+
+                    Text {
+                        text: root.data.name;
+                        color: Tokens.fg;
+                        font-size: Tokens.title-size;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        min-width: 0;
+                        horizontal-stretch: 0;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+
+                    Text {
+                        text: root.data.tag-keyword;
+                        color: Tokens.muted;
+                        font-family: Tokens.mono-font;
+                        font-size: Tokens.small-size;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        min-width: 0;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+
+                    if root.data.type-chip != "": Rectangle {
+                        background: Tokens.accentbg;
+                        border-radius: 4px;
+                        horizontal-stretch: 0;
+                        min-width: chip.preferred-width + 12px;
+                        accessible-role: text;
+                        accessible-label: root.data.type-chip;
+
+                        chip := Text {
+                            text: root.data.type-chip;
+                            color: Tokens.accent;
+                            font-size: Tokens.heading-size;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                // Four fields in a row.
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Field {
+                        label: "VR";
+                        value: root.data.vr;
+                    }
+
+                    Field {
+                        label: "VM";
+                        value: root.data.vm;
+                        horizontal-stretch: 0.5;
+                    }
+
+                    Field {
+                        label: "Module";
+                        value: root.data.not-defined != "" ? "—" : root.data.module;
+                    }
+
+                    Field {
+                        label: "In this file";
+                        value: root.data.in-this-file;
+                        warn: root.data.state-warn;
+                        horizontal-stretch: 1.5;
+                    }
+                }
+
+                if root.data.not-defined != "": Line {
+                    text: root.data.not-defined;
+                    color: Tokens.warn;
+                }
+
+                // A citation of the Standard in place of the definition is a
+                // link to its page, where links can be opened.
+                if root.can-open-links && root.data.definition-url != "": HorizontalLayout {
+                    Link {
+                        text: root.data.definition;
+                        url: root.data.definition-url;
+                        font-size: Tokens.body-size;
+                        horizontal-stretch: 0;
+                        accessible-label: "Definition: " + self.text;
+                        activated(url) => {
+                            root.open-link(url);
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                if !root.can-open-links || root.data.definition-url == "": Line {
+                    text: root.data.definition;
+                }
+
+                if root.data.terms-label != "": Line {
+                    text: root.data.terms-label + " " + root.data.terms;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                }
+
+                if root.data.terms-label2 != "": Line {
+                    text: root.data.terms-label2 + " " + root.data.terms2;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                }
+
+                if root.data.condition != "": HorizontalLayout {
+                    spacing: 4px;
+
+                    Text {
+                        text: "Condition:";
+                        color: Tokens.fg;
+                        font-size: Tokens.body-size;
+                        font-weight: 600;
+                        horizontal-stretch: 0;
+                        accessible-role: none;
+                    }
+
+                    if root.can-open-links && root.data.condition-url != "": Link {
+                        text: root.data.condition;
+                        url: root.data.condition-url;
+                        font-size: Tokens.body-size;
+                        horizontal-stretch: 0;
+                        accessible-label: "Condition: " + self.text;
+                        activated(url) => {
+                            root.open-link(url);
+                        }
+                    }
+
+                    if root.can-open-links && root.data.condition-url != "": Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if !root.can-open-links || root.data.condition-url == "": Line {
+                        text: root.data.condition;
+                        horizontal-stretch: 1;
+                        accessible-label: "Condition: " + self.text;
+                    }
+                }
+
+                if root.data.compliance != "": HorizontalLayout {
+                    spacing: 4px;
+
+                    Text {
+                        text: "Compliance:";
+                        color: root.data.compliance-warn ? Tokens.warn : Tokens.fg;
+                        font-size: Tokens.body-size;
+                        font-weight: 600;
+                        horizontal-stretch: 0;
+                        accessible-role: none;
+                    }
+
+                    Line {
+                        text: root.data.compliance;
+                        color: root.data.compliance-warn ? Tokens.warn : Tokens.fg;
+                        horizontal-stretch: 1;
+                        accessible-label: "Compliance: " + self.text;
+                    }
+                }
+
+                // One row per warning whose fix is clear: its Fix, and
+                // "Fix all of this kind" when it is offered.
+                for fix in root.data.fixes: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    FixButton {
+                        text: fix.label;
+                        accessible: fix.accessible;
+                        clicked => {
+                            root.fix(fix.entry);
+                        }
+                    }
+
+                    if fix.all-label != "": FixButton {
+                        text: fix.all-label;
+                        accessible: fix.all-accessible;
+                        clicked => {
+                            root.fix-all(fix.entry);
+                        }
+                    }
+                }
+
+                // The footer, above a `line3` line: the links, then the
+                // bundled edition at the right.
+                Rectangle {
+                    height: 1px;
+                    background: Tokens.line3;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    min-width: 0;
+
+                    if root.can-open-links && root.data.ps33-url != "": Link {
+                        text: root.data.ps33-label;
+                        url: root.data.ps33-url;
+                        horizontal-stretch: 0;
+                        activated(url) => {
+                            root.open-link(url);
+                        }
+                    }
+
+                    if root.can-open-links && root.data.ps36-url != "": Link {
+                        text: root.data.ps36-label;
+                        url: root.data.ps36-url;
+                        horizontal-stretch: 0;
+                        activated(url) => {
+                            root.open-link(url);
+                        }
+                    }
+
+                    if root.can-open-links && root.data.innolitics-url != "": Link {
+                        text: "View on Innolitics";
+                        url: root.data.innolitics-url;
+                        secondary: true;
+                        horizontal-stretch: 0;
+                        activated(url) => {
+                            root.open-link(url);
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Text {
+                    text: root.data.edition-text;
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    min-width: 0;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+        }
+    }
+}

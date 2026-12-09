@@ -1,0 +1,12 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The app icon: a `#800080` rounded square with a white code-bracket pair
+// about an S. `tools/icon-gen` renders it from its one source,
+// `assets/icon/sigiledit-icon.svg`, in the build (`build.rs`), and the
+// PNG is compiled into the app. It is fixed in both themes. The windows show
+// it in their title bar and taskbar button, and `SigilMark` draws it.
+export global AppIcon {
+    out property <image> image: @image-url("@sigiledit-icon/sigiledit-256.png");
+}

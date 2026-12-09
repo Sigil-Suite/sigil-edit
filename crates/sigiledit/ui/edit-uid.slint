@@ -1,0 +1,285 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { PanelField } from "add-element.slint";
+import { CheckBox } from "find-view.slint";
+
+// The *Edit a UID* dialog (Dialogs and states page, *Edit a UID*; 6.4),
+// opened when an edit of a file's own SOP Instance, Series Instance, Study
+// Instance or Frame of Reference UID is committed in the tag table. Drawn
+// as the board's card: `panel` background, 1 px `line2` border, 10 px
+// radius, 16 px padding, 10 px between rows. Top to bottom: the title; the
+// muted context line (tag, name and series); the mono field holding the new
+// UID, with why it cannot be stored under it; the checkbox *Also update N
+// references to the old UID in M other loaded files*, off by default and
+// disabled while nothing would change; the muted note *Off by default…*;
+// for a Study, Series or Frame of Reference UID other loaded files hold too,
+// the checkbox *Also give the N other loaded files with this … UID the new
+// UID*, unticked by default (ticking it also ticks the first); the
+// warning on references left unchanged (a shared SOP Instance UID, or the
+// other files keeping the old UID); the note on files not loaded; and
+// *Cancel* and *Stage edit* (primary, last).
+//
+// Rust works out everything shown (`src/edit_uid.rs`). Enter in the field
+// stages, Esc cancels.
+export component EditUidPanel inherits Rectangle {
+    // *(0020,000E) Series Instance UID · CT-Sim*.
+    in property <string> context;
+    in property <string> value;
+    in property <bool> follow;
+    in property <string> option-text;
+    in property <bool> option-enabled;
+    // *Also give the N other loaded files…*: shown only when other loaded
+    // files hold the old Study, Series or Frame of Reference UID.
+    in property <bool> share-shown;
+    in property <bool> share;
+    in property <string> share-text;
+    in property <bool> share-enabled;
+    // The references to a shared SOP Instance UID left unchanged; empty
+    // when the UID is not shared.
+    in property <string> shared-note;
+    in property <[string]> notes;
+    // Why the UID typed cannot be stored; empty when it can.
+    in property <string> blocked;
+    in property <bool> can-confirm;
+    // Why the last stage was refused; empty when it was not.
+    in property <string> error;
+
+    callback edited(string);
+    callback follow-toggled(bool);
+    callback share-toggled(bool);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Edit a UID";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Edit a UID";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.context;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-label: "UID edited";
+            accessible-value: self.text;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            PanelField {
+                label: "New UID";
+                placeholder: "UID";
+                field-height: 30px;
+                text: root.value;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.edited(text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            if root.blocked != "": Text {
+                text: root.blocked;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                accessible-label: "Why the UID can't be stored";
+                accessible-value: self.text;
+            }
+        }
+
+        // *Also update references*: shown, disabled, when nothing would
+        // change. A click anywhere on the row, text included, ticks it.
+        Rectangle {
+            height: option-row.preferred-height;
+            opacity: root.option-enabled ? 1 : 0.5;
+            accessible-role: checkbox;
+            accessible-label: root.option-text;
+            accessible-checkable: true;
+            accessible-checked: root.follow;
+            accessible-enabled: root.option-enabled;
+            accessible-action-default => {
+                if root.option-enabled {
+                    root.follow-toggled(!root.follow);
+                }
+            }
+
+            option-row := HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+
+                    CheckBox {
+                        checked: root.follow;
+                    }
+                }
+
+                Text {
+                    text: root.option-text;
+                    color: Tokens.fg;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                enabled: root.option-enabled;
+                mouse-cursor: root.option-enabled ? pointer : default;
+                clicked => {
+                    root.follow-toggled(!root.follow);
+                }
+            }
+        }
+
+        Text {
+            text: "Off by default. When on, the edit and its references undo together.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Note";
+            accessible-value: self.text;
+        }
+
+        // *Also give the N other loaded files…*: shown only when other loaded
+        // files hold the old UID; unticked by default.
+        if root.share-shown: Rectangle {
+            height: share-row.preferred-height;
+            opacity: root.share-enabled ? 1 : 0.5;
+            accessible-role: checkbox;
+            accessible-label: root.share-text;
+            accessible-checkable: true;
+            accessible-checked: root.share;
+            accessible-enabled: root.share-enabled;
+            accessible-action-default => {
+                if root.share-enabled {
+                    root.share-toggled(!root.share);
+                }
+            }
+
+            share-row := HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+
+                    CheckBox {
+                        checked: root.share;
+                    }
+                }
+
+                Text {
+                    text: root.share-text;
+                    color: Tokens.fg;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                enabled: root.share-enabled;
+                mouse-cursor: root.share-enabled ? pointer : default;
+                clicked => {
+                    root.share-toggled(!root.share);
+                }
+            }
+        }
+
+        if root.shared-note != "": Rectangle {
+            background: Tokens.warnbg;
+            border-color: Tokens.warnline;
+            border-width: 1px;
+            border-radius: 6px;
+            accessible-role: none;
+
+            VerticalLayout {
+                padding: 8px;
+
+                Text {
+                    text: root.shared-note;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Shared UID";
+                    accessible-value: self.text;
+                }
+            }
+        }
+
+        for note in root.notes: Text {
+            text: note;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Note";
+            accessible-value: note;
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Edit a UID error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: "Stage edit";
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

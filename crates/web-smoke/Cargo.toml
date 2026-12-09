@@ -1,0 +1,21 @@
+[package]
+name = "web-smoke"
+description = "The web build's smoke test, which drives the packaged web build in headless Chrome. A test crate; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Test-only: the one target is `tests/e2e`. It speaks WebDriver over plain
+# HTTP with the standard library, so it needs nothing of the app, and the Web
+# job builds it without the desktop app and Slint.
+[dev-dependencies]
+# WebDriver's requests and answers.
+serde_json = "1"
+# Reads the saved file back, to check the new value.
+sigiledit-dicom = { path = "../sigiledit-dicom" }
+# The synthetic file the test opens and edits.
+test-corpus = { path = "../../tools/test-corpus" }
+
+[lints]
+workspace = true

@@ -1,0 +1,79 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+
+// The border after a tag table column's heading: an 8 px strip over the gap
+// between two headings, which the pointer shows can be dragged. Like the
+// side panels' `Splitter`, dragging it reports how far the pointer moved
+// since the last report, and the table turns that into the column's new
+// width; dragging right widens the column. A double-click puts the column
+// back to its default width. It takes the keyboard focus with Tab or a
+// click, and Left and Right then move it by 8 px, as the increment and
+// decrement actions do for assistive technology. A 1 px `line` mark shows
+// on hover, a 2 px `accent` mark while it has the focus.
+export component ColumnBorder inherits Rectangle {
+    // The pointer moved `dx` to the right (negative: to the left) while
+    // dragging, or a key or action moved the border.
+    callback moved(dx: length);
+    // The drag, or the key's or action's move, ended.
+    callback released();
+    // A double-click: the column's default width.
+    callback reset();
+
+    width: 8px;
+    accessible-role: slider;
+    accessible-action-increment => {
+        root.moved(8px);
+        root.released();
+    }
+    accessible-action-decrement => {
+        root.moved(-8px);
+        root.released();
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.RightArrow {
+                root.moved(8px);
+                root.released();
+                return accept;
+            }
+            if event.text == Key.LeftArrow {
+                root.moved(-8px);
+                root.released();
+                return accept;
+            }
+            reject
+        }
+
+        touch := TouchArea {
+            mouse-cursor: col-resize;
+            moved => {
+                if self.pressed {
+                    root.moved(self.mouse-x - self.pressed-x);
+                }
+            }
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    keys.focus();
+                }
+                if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                    root.released();
+                }
+            }
+            double-clicked => {
+                root.reset();
+            }
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: keys.has-focus ? 2px : 1px;
+        height: parent.height;
+        visible: keys.has-focus || touch.has-hover || touch.pressed;
+        background: keys.has-focus ? Tokens.accent : Tokens.line;
+    }
+}

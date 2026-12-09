@@ -1,0 +1,462 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// What a row of the plan view stands for.
+export enum PlanRowKind { beam, point, leaf }
+
+// One row of the plan view, as Rust lists them (`src/plan_view.rs`): a
+// beam, one of its control points, or one leaf pair of a control point's
+// MLC. Only the rows of what is open are listed.
+export struct PlanRow {
+    // The row's place in the list, passed back on a click.
+    index: int,
+    kind: PlanRowKind,
+    // A beam's *number · name*, a control point's *CP n*, or a leaf pair's
+    // *Pair n · A a · B b*.
+    title: string,
+    // A beam's *type · radiation type · meterset · control points*, or a
+    // control point's MLC summary.
+    detail: string,
+    // Whether a beam's control points, or a control point's leaf pairs,
+    // are listed; and whether there are any to list.
+    open: bool,
+    can-open: bool,
+    selected: bool,
+    // A control point's values: each the value in force or *—*, and
+    // whether it is inherited from an earlier control point.
+    gantry: string,
+    gantry-inherited: bool,
+    collimator: string,
+    collimator-inherited: bool,
+    couch: string,
+    couch-inherited: bool,
+    mu: string,
+    x: string,
+    x-inherited: bool,
+    y: string,
+    y-inherited: bool,
+    mlc-inherited: bool,
+    accessible: string,
+}
+
+// One field of an ion or brachytherapy plan's summary.
+export struct PlanField {
+    label: string,
+    value: string,
+    accessible: string,
+}
+
+// The row heights; Rust works out where a row is from the same values
+// (`src/plan_view.rs`).
+global Rows {
+    out property <length> beam: 44px;
+    out property <length> point: 64px;
+    out property <length> leaf: 22px;
+    out property <length> padding: 12px;
+    out property <length> indent: 18px;
+    out property <length> caret: 14px;
+    out property <length> line: 17px;
+}
+
+// A caret, ▾ open or ▸ closed, drawn as a path, as IBM Plex has no such
+// glyphs. A click on it opens or closes the row. It is part of its row,
+// which carries the expand action, and is not a control of its own.
+component Caret inherits Rectangle {
+    in property <bool> open;
+
+    callback clicked();
+
+    width: Rows.caret;
+
+    Path {
+        width: 8px;
+        height: 8px;
+        viewbox-width: 8;
+        viewbox-height: 8;
+        fill: Tokens.muted;
+        commands: root.open ? "M 0.5 2 L 7.5 2 L 4 6.5 Z" : "M 2 0.5 L 6.5 4 L 2 7.5 Z";
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// One field of a control point: a muted label and a mono value, muted
+// too when the value is inherited.
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> inherited;
+
+    horizontal-stretch: 1;
+    min-width: 0;
+    spacing: 4px;
+
+    Text {
+        text: root.label;
+        color: Tokens.muted;
+        font-size: 11px;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    Text {
+        text: root.value;
+        color: root.inherited ? Tokens.muted : Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        min-width: 0;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+}
+
+// One row: a beam (two lines), a control point (its title and MLC, then
+// two lines of three fields) or a leaf pair. A `line3` line above beams
+// and control points; `accentbg` when selected.
+component PlanRowView inherits Rectangle {
+    in property <PlanRow> data;
+
+    callback clicked();
+    callback toggled();
+
+    property <length> indent: root.data.kind == PlanRowKind.beam ? 0px : root.data.kind == PlanRowKind.point ? Rows.indent : 2 * Rows.indent;
+
+    height: root.data.kind == PlanRowKind.beam ? Rows.beam : root.data.kind == PlanRowKind.point ? Rows.point : Rows.leaf;
+    background: root.data.selected ? Tokens.accentbg : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+    accessible-item-selectable: root.data.kind != PlanRowKind.leaf;
+    accessible-item-selected: root.data.selected;
+    accessible-expandable: root.data.can-open;
+    accessible-expanded: root.data.open;
+    accessible-action-default => {
+        root.clicked();
+    }
+    accessible-action-expand => {
+        root.toggled();
+    }
+
+    if root.data.kind != PlanRowKind.leaf: Rectangle {
+        y: 0;
+        height: 1px;
+        background: Tokens.line3;
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    if root.data.kind == PlanRowKind.beam: HorizontalLayout {
+        padding-left: Rows.padding;
+        padding-right: Rows.padding;
+        padding-top: 5px;
+        padding-bottom: 5px;
+
+        VerticalLayout {
+            width: Rows.caret;
+            alignment: start;
+
+            if root.data.can-open: Caret {
+                height: Rows.line;
+                open: root.data.open;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+
+            Text {
+                height: Rows.line;
+                text: root.data.title;
+                color: Tokens.fg;
+                font-size: Tokens.body-size;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            Text {
+                height: Rows.line;
+                text: root.data.detail;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+    }
+
+    if root.data.kind == PlanRowKind.point: HorizontalLayout {
+        padding-left: Rows.padding + root.indent;
+        padding-right: Rows.padding;
+        padding-top: 5px;
+        padding-bottom: 5px;
+
+        VerticalLayout {
+            width: Rows.caret;
+            alignment: start;
+
+            if root.data.can-open: Caret {
+                height: Rows.line;
+                open: root.data.open;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+
+            HorizontalLayout {
+                height: Rows.line;
+                spacing: 8px;
+
+                Text {
+                    text: root.data.title;
+                    color: Tokens.fg;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                Field {
+                    label: "MLC";
+                    value: root.data.detail;
+                    inherited: root.data.mlc-inherited;
+                }
+            }
+
+            HorizontalLayout {
+                height: Rows.line;
+                spacing: 8px;
+
+                Field {
+                    label: "Gantry";
+                    value: root.data.gantry;
+                    inherited: root.data.gantry-inherited;
+                }
+
+                Field {
+                    label: "Coll";
+                    value: root.data.collimator;
+                    inherited: root.data.collimator-inherited;
+                }
+
+                Field {
+                    label: "Couch";
+                    value: root.data.couch;
+                    inherited: root.data.couch-inherited;
+                }
+            }
+
+            HorizontalLayout {
+                height: Rows.line;
+                spacing: 8px;
+
+                Field {
+                    label: "MU";
+                    value: root.data.mu;
+                    inherited: false;
+                }
+
+                Field {
+                    label: "X";
+                    value: root.data.x;
+                    inherited: root.data.x-inherited;
+                }
+
+                Field {
+                    label: "Y";
+                    value: root.data.y;
+                    inherited: root.data.y-inherited;
+                }
+            }
+        }
+    }
+
+    if root.data.kind == PlanRowKind.leaf: Text {
+        x: Rows.padding + root.indent + Rows.caret;
+        width: parent.width - self.x - Rows.padding;
+        text: root.data.title;
+        color: root.data.mlc-inherited ? Tokens.muted : Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// One field of a summary (RT views page, the dose view's field rows): a
+// muted label in a 140 px column, the value in mono, 12 px.
+component SummaryFieldView inherits HorizontalLayout {
+    in property <PlanField> data;
+
+    height: 24px;
+    padding-left: Rows.padding;
+    padding-right: Rows.padding;
+    spacing: 8px;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+
+    Text {
+        width: 140px;
+        text: root.data.label;
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0;
+        text: root.data.value;
+        color: Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// The plan view (requirements 5.2 and 5.10), read-only, in the panel frame
+// of the RT views page: `panel`, a `line` border and a 10 px radius; a
+// header with the title and one muted line. A photon or electron plan
+// lists its beams, which open to their control points, which open to
+// their leaf pairs; only the rows in view are built. An ion or
+// brachytherapy plan shows a summary of fields. It has no edit controls.
+export component PlanView inherits Rectangle {
+    // *RTPLAN · <label> · N beams*, or *RTPLAN · <plan type>*.
+    in property <string> subtitle;
+    in property <[PlanRow]> rows;
+    // Whether the plan shows as a summary of `fields`.
+    in property <bool> summary;
+    in property <[PlanField]> fields;
+    // A request to bring the row at `scroll-top`, `scroll-height` high,
+    // into view; a new number each time.
+    in property <int> scroll-request;
+    in property <length> scroll-top;
+    in property <length> scroll-height;
+
+    // A row was clicked: select its item in the tag tree.
+    callback row-clicked(int);
+    // A row's caret was clicked: open or close it.
+    callback row-toggled(int);
+
+    changed scroll-request => {
+        if (root.scroll-top < -list.content-y) {
+            list.content-y = -root.scroll-top;
+        } else if (root.scroll-top + root.scroll-height > -list.content-y + list.visible-height) {
+            list.content-y = -max(0px, min(root.scroll-top + root.scroll-height - list.visible-height, list.content-height - list.visible-height));
+        }
+    }
+
+    background: Tokens.panel;
+    border-color: Tokens.line;
+    border-width: 1px;
+    border-radius: 10px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Plan view";
+
+    VerticalLayout {
+        // The header, with a `line` border under it.
+        Rectangle {
+            VerticalLayout {
+                padding-left: Rows.padding;
+                padding-right: Rows.padding;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 2px;
+
+                Text {
+                    text: "Plan view";
+                    color: Tokens.fg;
+                    font-size: Tokens.body-size;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.subtitle;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        // Kept built while a summary shows, so a scroll request always
+        // finds it; it then takes no space.
+        list := ListView {
+            vertical-stretch: root.summary ? 0 : 1;
+            max-height: root.summary ? 0px : 100000px;
+            visible: !root.summary;
+
+            for row in root.rows: PlanRowView {
+                data: row;
+                clicked => {
+                    root.row-clicked(row.index);
+                }
+                toggled => {
+                    root.row-toggled(row.index);
+                }
+            }
+        }
+
+        if root.summary: VerticalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            vertical-stretch: 1;
+            alignment: start;
+
+            for field in root.fields: SummaryFieldView {
+                data: field;
+            }
+
+            HorizontalLayout {
+                padding-left: Rows.padding;
+                padding-right: Rows.padding;
+                padding-top: 8px;
+
+                Text {
+                    text: "Read-only summary. Edit this plan's tags in the tag tree.";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

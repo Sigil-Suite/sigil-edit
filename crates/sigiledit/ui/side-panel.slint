@@ -1,0 +1,126 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { PanelSide } from "layout-rules.slint";
+import { ShellButton } from "controls.slint";
+
+// A side panel of the workspace: open, its heading and collapse button over
+// its content; collapsed, a 36 px rail with the expand button, and under it
+// a count badge when `badge` is above 0 (the inspector's pending edits). The
+// window sets its width, and its height is the panel row's.
+//
+// Both layouts are placed by hand to fill the panel, so that the panel does
+// not take its height limits from them. A layout's largest height is the
+// sum of its children's, so the open panel's heading row would otherwise
+// cap the panel, and with it the whole panel row, at the heading's height
+// (#688).
+export component SidePanel inherits Rectangle {
+    in property <PanelSide> side;
+    in property <string> heading;
+    in property <bool> collapsed;
+    in property <string> collapse-label;
+    in property <string> expand-label;
+    // The count on the rail's badge; no badge at 0. Read out with
+    // `badge-label`.
+    in property <int> badge: 0;
+    in property <string> badge-label;
+
+    // The collapse or expand button was activated.
+    callback toggled();
+
+    background: Tokens.panel;
+    clip: true;
+
+    // The rail: the expand button at the top.
+    if root.collapsed: VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        padding: 6px;
+        alignment: start;
+
+        ShellButton {
+            text: root.side == PanelSide.patient ? "»" : "«";
+            bordered: false;
+            accessible-label: root.expand-label;
+            clicked => {
+                root.toggled();
+            }
+        }
+
+        if root.badge > 0: HorizontalLayout {
+            alignment: center;
+            padding-top: 4px;
+
+            Rectangle {
+                width: max(18px, count.preferred-width + 8px);
+                height: 18px;
+                border-radius: 9px;
+                background: Tokens.warnbg;
+                accessible-role: text;
+                accessible-label: root.badge-label;
+
+                count := Text {
+                    text: root.badge;
+                    color: Tokens.warn;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+
+    // The open panel.
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        visible: !root.collapsed;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+
+            if root.side == PanelSide.inspector: ShellButton {
+                text: "»";
+                bordered: false;
+                accessible-label: root.collapse-label;
+                clicked => {
+                    root.toggled();
+                }
+            }
+
+            Text {
+                text: root.heading;
+                color: Tokens.muted;
+                font-size: Tokens.heading-size;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            if root.side == PanelSide.patient: ShellButton {
+                text: "«";
+                bordered: false;
+                accessible-label: root.collapse-label;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        @children
+    }
+}

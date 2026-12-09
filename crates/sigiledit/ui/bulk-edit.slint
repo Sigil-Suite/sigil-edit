@@ -1,0 +1,200 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// The *Bulk edit* dialog (Find in all files page, *Bulk edit and find and
+// replace*; 4.4, 3.7), opened by Edit › Bulk Edit Selection…, *Edit N
+// selected values…* in Find in all files, and *Bulk Edit Series…*, *Study…*
+// and *Patient…* in the patient tree. No board draws it, so it is drawn as
+// the app's other dialog cards: `panel` background, 1 px `line2` border,
+// 10 px radius. Top to bottom: the title naming the scope; the *Element*
+// field (a tag or keyword) and what it names, for a scope of files; the
+// *Value* field; the preview of what changes; the values that cannot be
+// stored, with their reasons; and *Cancel* and the primary button.
+//
+// Rust works out everything shown (`src/bulk_edit.rs`). Enter in a field
+// sets, Esc cancels. Nothing changes until the primary button.
+export component BulkEditPanel inherits Rectangle {
+    // *Bulk edit · CT-Sim · 3 files*.
+    in property <string> title;
+    // Whether the dialog asks for an element: not for Find results.
+    in property <bool> asks-element: true;
+    in property <string> element-query;
+    // What the field names: *Institution Name (0008,0080)*, or *No element
+    // named “…”*.
+    in property <string> element-text;
+    in property <bool> element-found;
+    in property <string> value;
+    // What will change, and what is skipped or left unchanged.
+    in property <string> preview;
+    // The values that cannot be stored, each with its reason, at most five,
+    // then *and N more*.
+    in property <[string]> blocked;
+    in property <string> primary-text: "Set";
+    in property <bool> can-confirm;
+    // Why the last set was refused; empty when it was not.
+    in property <string> error;
+
+    callback element-edited(string);
+    callback value-edited(string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Bulk edit";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        if root.asks-element: VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: "Element";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            PanelField {
+                label: "Element";
+                placeholder: "Tag or keyword";
+                field-height: 32px;
+                text: root.element-query;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.element-edited(text);
+                }
+                // Enter accepts the element and moves on to the value, so
+                // the edit is confirmed only from the Value field, with
+                // its preview in view.
+                accepted => {
+                    value-field.focus-field();
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            if root.element-text != "": Text {
+                text: root.element-text;
+                color: root.element-found ? Tokens.muted : Tokens.warn;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                accessible-label: "Element chosen";
+                accessible-value: self.text;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: "Value";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            value-field := PanelField {
+                label: "Value";
+                placeholder: "empty";
+                field-height: 32px;
+                text: root.value;
+                init => {
+                    if !root.asks-element {
+                        self.focus-field();
+                    }
+                }
+                edited(text) => {
+                    root.value-edited(text);
+                }
+                accepted => {
+                    root.confirmed();
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        if root.preview != "": Text {
+            text: root.preview;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Bulk edit preview";
+            accessible-value: self.text;
+        }
+
+        if root.blocked.length > 0: VerticalLayout {
+            spacing: 2px;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Values that can't be stored";
+
+            for line in root.blocked: Text {
+                text: line;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: line;
+            }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Bulk edit error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

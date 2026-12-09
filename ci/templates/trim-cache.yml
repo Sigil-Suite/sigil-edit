@@ -1,0 +1,41 @@
+# Removes the workspace's own crates from cargo's build output, `target`, at
+# the end of a job, so that the build cache saved after it (the post-job step
+# of the Cache@2 task in ci/templates/install-rust.yml) holds the third-party
+# crates only.
+#
+# The cache is saved only by a run whose key missed, that is one with a new
+# Cargo.lock or compiler, and later runs restore it while the repo's own
+# crates move on; so what it held of them was out of date, and compiled
+# again, on nearly every run that restored it. They were most of its size:
+# every test binary links the app, and on Windows each has its PDB. Removing
+# them makes the archive smaller to save and to restore, and leaves more of
+# the agent's disk free while it is written. The third-party crates, which
+# take most of a cold build's time, stay.
+#
+# `cargo clean -p` removes each workspace package's output in every profile:
+# libraries, binaries, test binaries and build-script output. It runs for the
+# host and for each target the job built with `--target`.
+
+parameters:
+  # The compilation targets the job built with `--target`.
+  - name: targets
+    type: object
+    default: []
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if [ ! -d target ]; then
+        exit 0
+      fi
+      du -sh target
+      packages=()
+      for package in $(cargo tree --workspace --locked --depth 0 --prefix none --format '{p}' | awk 'NF { print $1 }' | sort -u); do
+        packages+=(-p "$package")
+      done
+      cargo clean --locked "${packages[@]}"
+      for target in ${{ join(' ', parameters.targets) }}; do
+        cargo clean --locked "${packages[@]}" --target "$target"
+      done
+      du -sh target
+    displayName: Trim the build cache to third-party crates

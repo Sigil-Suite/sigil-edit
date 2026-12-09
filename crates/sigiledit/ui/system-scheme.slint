@@ -1,0 +1,25 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The operating system's light or dark theme, for Match System (1.12).
+//
+// `Palette.color-scheme` follows the operating system live until a component
+// writes it, and each component has its own `Palette`. The workspace window
+// forces its own palette to the theme in effect, so it cannot read the OS from
+// there; this component, never shown and never written, reads it instead and
+// reports each change to Rust.
+
+import { Palette } from "std-widgets.slint";
+
+export component SystemScheme inherits Window {
+    // Whether the operating system's theme is dark.
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // The operating system switched between light and dark.
+    callback dark-changed(bool);
+
+    changed dark => {
+        root.dark-changed(self.dark);
+    }
+}

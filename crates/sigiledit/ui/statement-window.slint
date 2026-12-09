@@ -1,0 +1,132 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The "Not for clinical use" statement shown on first launch, before the
+// workspace (First launch page, 1.20). The only ways forward are to accept
+// it or to quit: Accept and continue is enabled only while the checkbox is
+// ticked, Escape does nothing and no button is the default for Enter. Rust
+// sets the heading, the text and `Tokens.dark`, and stores the acceptance.
+
+import { Tokens } from "tokens.slint";
+import { DialogButton, SigilMark, StatementCheck } from "controls.slint";
+import { AppIcon } from "app-icon.slint";
+
+export component StatementWindow inherits Window {
+    in property <string> heading;
+    in property <string> statement-text;
+    // The checkbox "I understand that SigilEdit is not for clinical use."
+    in-out property <bool> understood: false;
+
+    // Accept and continue was chosen while the checkbox was ticked.
+    callback accept();
+    // Quit was chosen.
+    callback quit();
+
+    title: "SigilEdit";
+    icon: AppIcon.image;
+    min-width: 1024px;
+    min-height: 700px;
+    background: Tokens.bg;
+    default-font-family: Tokens.sans-font;
+    default-font-size: 14px;
+
+    init => {
+        check.focus();
+    }
+
+    // Placed explicitly, as in the workspace window: the window's minimum is
+    // its own 1024 × 700, and the dialog's width depends on the window's.
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        alignment: center;
+        padding: 24px;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: min(560px, root.width - 48px);
+                background: Tokens.panel;
+                border-color: Tokens.line2;
+                border-width: 1px;
+                border-radius: 14px;
+                accessible-role: groupbox;
+                accessible-label: "Not for clinical use";
+
+                VerticalLayout {
+                    padding: 32px;
+                    spacing: 18px;
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 12px;
+
+                        SigilMark { }
+
+                        Text {
+                            text: "SigilEdit";
+                            color: Tokens.fg;
+                            font-size: 18px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: root.heading;
+                        color: Tokens.fg;
+                        font-size: 24px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.statement-text;
+                        color: Tokens.fg;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "This statement is always available in Help › About SigilEdit.";
+                        color: Tokens.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+
+                    check := StatementCheck {
+                        text: "I understand that SigilEdit is not for clinical use.";
+                        checked <=> root.understood;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 10px;
+
+                        DialogButton {
+                            text: "Quit";
+                            clicked => {
+                                root.quit();
+                            }
+                        }
+
+                        DialogButton {
+                            text: "Accept and continue";
+                            primary: true;
+                            enabled: root.understood;
+                            clicked => {
+                                if root.understood {
+                                    root.accept();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

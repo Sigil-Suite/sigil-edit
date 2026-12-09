@@ -1,0 +1,39 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! The end-to-end tests of `sigiledit`, as one test binary: each module holds
+//! the tests of one area, so the app is linked once, not once per area. A
+//! module is added here when its file is. Each test starts Slint's testing
+//! backend on its own thread, without an event loop.
+//!
+//! The `smoke_` tests run by default; every other test is marked
+//! `#[ignore = "e2e"]` (`tools/repo-rules`). Run the full suite with
+//! `cargo test -p sigiledit --test e2e -- --include-ignored`, or one area's
+//! with its module's name as the filter, such as `save::`.
+
+mod adding;
+mod app_shell;
+mod bulk_edit;
+mod compare_files;
+mod compliance;
+mod compliance_report;
+mod editing;
+mod find_in_all_files;
+mod find_replace;
+mod first_launch;
+mod follow_uid;
+mod items_paste;
+mod native_menus;
+mod open_session;
+mod patient_commands;
+mod regenerate_uids;
+mod rt_views;
+mod save;
+mod tag_filter;
+mod tag_info_card;
+mod tag_tree;
+mod themes;
+mod uid_choice;
+mod window_layout;
+mod write_copies;

@@ -1,0 +1,258 @@
+# One desktop platform: clippy (where `clippy` is set), the tests by tier, a
+# release build for each target, and the app, packaged or as a bare binary,
+# as artifacts where the run may publish them. A pull request runs clippy and
+# the tests only: its release builds would be thrown away, as a pull request
+# never publishes.
+#
+# `package` packages the release builds instead of publishing the bare
+# binary: `windows` builds the Inno Setup installer for each target, inside
+# the per-target loop (ci/templates/windows-installer.yml), and publishes it
+# as `sigiledit-windows`; `macos` builds one universal `Sigil Edit.app` from
+# every target, once, after the loop, in a `.dmg`
+# (ci/templates/macos-package.yml), and publishes it as `sigiledit-macos`;
+# `none` publishes each bare binary as `sigiledit-<target>`.
+#
+# Signing (Windows and macOS): the signing steps and the package's variable
+# group, `sigil-signing-windows` or `sigil-signing-macos`, are put in the job
+# only when the template expands for a nightly or manual run of `main`. That
+# is decided with `${{ if }}`, not with a runtime condition, so a pull
+# request, a `factory/*` build or a manual run of another branch never
+# references the service connection `sigil-signing`, the secure files
+# `sigil-developer-id.p12` and `sigil-notary-key.p8`, the variable groups or
+# the signing steps, and builds the package unsigned. The test is written
+# four times below, on the lines marked SIGNING SWITCH (the macOS job's
+# longer timeout, the variable groups, then the Windows and the macOS
+# package); keep them the same.
+#
+# `clippy` runs the workspace clippy. Clippy's lints do not depend on the
+# desktop platform, so only the Windows job sets it; the macOS job runs the
+# tests and builds without it.
+#
+# The public tree: the first step deletes the paths `PUBLIC-EXCLUDE` lists,
+# the text quoted from the DICOM Standard and the IHE-RO Technical Framework
+# (ci/templates/public-tree.yml), on every run but the nightly and manual
+# ones. So a pull request, and a push to `main`, builds, lints and tests the
+# tree the public copy of the repository holds, with default features; no
+# feature is on by default, so every build, the release builds included,
+# leaves the text out. The nightly and manual runs keep the folder, and also
+# lint (where `clippy` is set) and unit-test (where `standardText` is set)
+# with the `standard-text` feature, which compiles the text in. The text does
+# not depend on the platform, so one job's unit tests of the four crates that
+# read it are enough.
+#
+# `condition`, when set, is the job's condition: the macOS job passes one that
+# runs it on nightly and manual runs only, never on a pull request. Such a
+# condition must include `succeeded()`, or a cancelled run still runs the job.
+#
+# Test tiers (see the README):
+# - unit:        `#[cfg(test)]` modules and doc tests;
+# - integration: the test binary `tests/integration/main.rs` of each crate,
+#   whose modules are the tests, and any `tests/integration_<name>.rs`, a
+#   binary of its own for a test that needs its own process;
+# - smoke:       the `smoke_<name>` tests of the end-to-end binaries;
+# - end-to-end:  every test in `tests/e2e/main.rs` (and any
+#   `tests/e2e_<name>.rs`). Those that are not smoke tests carry
+#   `#[ignore = "e2e"]`, which `tools/repo-rules` enforces, so only a run with
+#   `--include-ignored` (nightly and release) executes them.
+# One binary per tier and crate links each crate once per tier, where a
+# binary per file linked the app once per file. The `--test` patterns select
+# both kinds of binary.
+#
+# `linker`, when set, links the clippy and test steps' binaries with that
+# linker instead of the platform's default, through cargo's
+# `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`: the Windows job passes
+# `rust-lld.exe`, the LLVM linker that ships with the Rust toolchain, as
+# `link.exe` took much of its test steps' time. It is set on those steps
+# only, not for the job, so the release builds, the app it publishes, and
+# local builds are still linked by `link.exe`. The build cache's key names it
+# (ci/templates/install-rust.yml).
+
+parameters:
+  - name: name
+    type: string
+  - name: vmImage
+    type: string
+  # The app's file name on this platform.
+  - name: binary
+    type: string
+  # The compilation targets to build and publish.
+  - name: targets
+    type: object
+  # The linker for the clippy and test steps on x86_64 Windows, or empty for
+  # the default. Never used by the release builds.
+  - name: linker
+    type: string
+    default: ''
+  # Whether this job runs the workspace clippy.
+  - name: clippy
+    type: boolean
+    default: false
+  # Whether this job unit-tests the crates that read the Standard's text with
+  # the `standard-text` feature, on nightly and manual runs.
+  - name: standardText
+    type: boolean
+    default: false
+  # The job's condition, or empty to run it on every build.
+  - name: condition
+    type: string
+    default: ''
+  # How to package the release builds: `none`, `windows` or `macos`.
+  - name: package
+    type: string
+    default: none
+    values:
+      - none
+      - windows
+      - macos
+
+jobs:
+  - job: ${{ parameters.name }}
+    displayName: Desktop (${{ parameters.name }})
+    pool:
+      vmImage: ${{ parameters.vmImage }}
+    # A signed macOS run waits on two notarization submissions, each for up
+    # to an hour (ci/macos/sign-and-notarize.sh), on top of the tests and
+    # the release builds, so it has 180 minutes; every other run has 90.
+    # SIGNING SWITCH (see the top of this file).
+    ${{ if and(eq(parameters.package, 'macos'), in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}:
+      timeoutInMinutes: 180
+    ${{ else }}:
+      timeoutInMinutes: 90
+    ${{ if ne(parameters.condition, '') }}:
+      condition: ${{ parameters.condition }}
+    # SIGNING SWITCH (see the top of this file).
+    ${{ if and(in(parameters.package, 'windows', 'macos'), in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}:
+      variables:
+        - ${{ if eq(parameters.package, 'windows') }}:
+            - group: sigil-signing-windows
+        - ${{ if eq(parameters.package, 'macos') }}:
+            - group: sigil-signing-macos
+    steps:
+      # First, so every later step sees the public tree (see the top of this
+      # file). Skipped on nightly and manual runs, which keep the text.
+      - template: public-tree.yml
+
+      - template: install-rust.yml
+        parameters:
+          targets: ${{ parameters.targets }}
+          cache: ${{ parameters.name }}
+          linker: ${{ parameters.linker }}
+
+      - ${{ if parameters.clippy }}:
+          - bash: cargo clippy --workspace --all-targets --locked -- -D warnings
+            displayName: cargo clippy -D warnings
+            ${{ if ne(parameters.linker, '') }}:
+              env:
+                CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+          # Nightly and manual runs only, which keep the text folder.
+          - bash: cargo clippy --workspace --all-targets --locked --features sigiledit/standard-text,standard-extract/standard-text -- -D warnings
+            displayName: cargo clippy -D warnings (standard-text)
+            condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+            ${{ if ne(parameters.linker, '') }}:
+              env:
+                CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - bash: |
+          set -euo pipefail
+          cargo test --workspace --locked --lib --bins
+          cargo test --workspace --locked --doc
+        displayName: Unit tests
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      # The unit tests again with the `standard-text` feature, which compiles
+      # in the text quoted from the Standard: nightly and manual runs only,
+      # which keep the text folder, and only the crates that read it.
+      - ${{ if parameters.standardText }}:
+          - bash: >-
+              cargo test --locked --lib --bins
+              -p sigiledit-standard -p sigiledit-model -p sigiledit -p standard-extract
+              --features sigiledit/standard-text,standard-extract/standard-text
+            displayName: Unit tests (standard-text)
+            condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+            ${{ if ne(parameters.linker, '') }}:
+              env:
+                CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - bash: |
+          set -euo pipefail
+          if compgen -G '*/*/tests/integration*' > /dev/null; then
+            cargo test --workspace --locked --test 'integration*'
+          else
+            echo "No integration test files yet."
+          fi
+        displayName: Integration tests
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - bash: |
+          set -euo pipefail
+          if compgen -G '*/*/tests/e2e*' > /dev/null; then
+            cargo test --workspace --locked --test 'e2e*' -- smoke_
+          else
+            echo "No end-to-end test files yet."
+          fi
+        displayName: Smoke tests
+        # The full suite below includes them on nightly and release runs.
+        condition: and(succeeded(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - bash: |
+          set -euo pipefail
+          if compgen -G '*/*/tests/e2e*' > /dev/null; then
+            cargo test --workspace --locked --test 'e2e*' -- --include-ignored
+          else
+            echo "No end-to-end test files yet."
+          fi
+        displayName: End-to-end tests (full suite)
+        # Nightly and manual (release) runs only; never a pull request.
+        condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - ${{ each target in parameters.targets }}:
+          - bash: cargo build --workspace --release --locked --target ${{ target }}
+            displayName: Build ${{ target }}
+            condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+          - ${{ if eq(parameters.package, 'windows') }}:
+              - template: windows-installer.yml
+                parameters:
+                  target: ${{ target }}
+                  # SIGNING SWITCH (see the top of this file).
+                  sign: ${{ and(in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}
+
+          - ${{ if eq(parameters.package, 'none') }}:
+              - task: PublishPipelineArtifact@1
+                displayName: Publish ${{ target }}
+                # Never from a pull request or a factory/* branch.
+                condition: >-
+                  and(
+                    succeeded(),
+                    in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Schedule', 'Manual'),
+                    not(startsWith(variables['Build.SourceBranch'], 'refs/heads/factory/'))
+                  )
+                inputs:
+                  targetPath: target/${{ target }}/release/${{ parameters.binary }}
+                  artifact: sigiledit-${{ target }}
+                  publishLocation: pipeline
+
+      # Once for the job, after every target's release build: the one
+      # universal app holds them all.
+      - ${{ if eq(parameters.package, 'macos') }}:
+          - template: macos-package.yml
+            parameters:
+              targets: ${{ parameters.targets }}
+              # SIGNING SWITCH (see the top of this file).
+              sign: ${{ and(in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}
+
+      # Last, so the post-job save of the build cache finds `target` trimmed.
+      - template: trim-cache.yml
+        parameters:
+          targets: ${{ parameters.targets }}

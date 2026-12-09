@@ -1,0 +1,1322 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { CheckBox } from "find-view.slint";
+import { PanelField } from "add-element.slint";
+
+// One card of the *Save mode* radio group (Save page): its title and second
+// line, and a radio mark. The chosen card has an `accent` border and an
+// `accentbg2` fill; a card that cannot be chosen is drawn faded. A click on
+// a card that can be chosen raises `clicked`.
+component ModeCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    min-height: 60px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.chosen ? Tokens.accent : Tokens.line2;
+    background: root.chosen ? Tokens.accentbg2 : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: radio-button;
+    accessible-label: root.title;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding: 12px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: root.chosen ? Tokens.accent : Tokens.line2;
+
+                if root.chosen: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Tokens.accent;
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.title;
+                color: Tokens.fg;
+                font-weight: 600;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.subtitle;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// One radio button of the *UIDs* group (6.2): a radio mark, drawn as the
+// *Save mode* cards draw theirs, and its label, which wraps. A click on the
+// row raises `clicked`.
+component RadioRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+
+    callback clicked();
+
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: root.chosen ? Tokens.accent : Tokens.line2;
+
+                if root.chosen: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Tokens.accent;
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+}
+
+// A button of the changed-on-disk warning: outlined, on the warning box.
+component WarnButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    min-width: label.preferred-width + 20px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.warn;
+    background: touch.has-hover && root.enabled ? Tokens.warnbg2 : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: Tokens.warn;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// One row of the dry run's file list (9.4): the file's name, or *… 87 more
+// CBCT files*, or the change log's; and what changes in it, or the change
+// log's number of rows.
+export struct DryRunRow {
+    file: string,
+    change: string,
+}
+
+// One count tile of the dry run: the number, large, over its caption. A
+// tile that warns, the *stale dose* tile above zero, takes the warn colours
+// of the changed-on-disk box.
+component CountTile inherits Rectangle {
+    in property <int> count;
+    in property <string> caption;
+    in property <bool> warn;
+
+    horizontal-stretch: 1;
+    min-width: 0;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.warn ? Tokens.warnline : Tokens.line;
+    background: root.warn ? Tokens.warnbg : Tokens.panel;
+    accessible-role: text;
+    accessible-label: root.caption;
+    accessible-value: root.count;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 2px;
+
+        Text {
+            text: root.count;
+            color: root.warn ? Tokens.warn : Tokens.fg;
+            font-size: 18px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.caption;
+            color: root.warn ? Tokens.warn : Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+// A note under the dry run's file list: muted on the panel colour, or in
+// the warn colours with a warning icon.
+component DryRunNote inherits Rectangle {
+    in property <string> text;
+    in property <bool> warn;
+
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.warn ? Tokens.warnline : Tokens.line;
+    background: root.warn ? Tokens.warnbg2 : Tokens.panel;
+    accessible-role: AccessibleRole.text;
+    accessible-value: root.text;
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        if root.warn: Text {
+            text: "⚠";
+            color: Tokens.warn;
+            font-size: Tokens.small-size;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.text;
+            color: root.warn ? Tokens.warn : Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+}
+
+// The *Dry run* column (Save page; 9.4, 5.7): the heading with its status,
+// the *files written*, *tags changed* and *stale dose* tiles, the file list
+// with the change log last, then the notes: one per stale dose, the agent
+// edits, and the undo note (4.3). On `Tokens.sunk`.
+export component DryRunColumn inherits Rectangle {
+    in property <string> status;
+    in property <int> files-written;
+    in property <int> tags-changed;
+    in property <int> stale-count;
+    in property <[DryRunRow]> rows;
+    in property <[string]> stale-notes;
+    in property <string> agent-note;
+    in property <string> undo-note;
+
+    background: Tokens.sunk;
+    accessible-role: groupbox;
+    accessible-label: "Dry run";
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: "Dry run";
+                color: Tokens.fg;
+                font-weight: 600;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.status;
+                color: Tokens.accent;
+                font-size: Tokens.small-size;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                accessible-label: "Dry run status";
+                accessible-value: self.text;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            CountTile {
+                count: root.files-written;
+                caption: "files written";
+            }
+
+            CountTile {
+                count: root.tags-changed;
+                caption: "tags changed";
+            }
+
+            CountTile {
+                count: root.stale-count;
+                caption: "stale dose";
+                warn: root.stale-count > 0;
+            }
+        }
+
+        // The file list, in mono: the file on the left, what changes on the
+        // right, the change log last.
+        Rectangle {
+            background: Tokens.panel;
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            clip: true;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Dry run files";
+
+            VerticalLayout {
+                for row[index] in root.rows: Rectangle {
+                    min-height: 30px;
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: row.file;
+                    accessible-value: row.change;
+
+                    if index > 0: Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 1px;
+                        background: Tokens.line3;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 10px;
+
+                        Text {
+                            text: row.file;
+                            color: Tokens.fg;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.change;
+                            color: Tokens.muted;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            width: parent.width * 0.42;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+
+        for note in root.stale-notes: DryRunNote {
+            text: note;
+            warn: true;
+            accessible-label: "Stale dose note";
+        }
+
+        if root.agent-note != "": DryRunNote {
+            text: root.agent-note;
+            accessible-label: "Agent edits note";
+        }
+
+        // The undo note (4.3).
+        DryRunNote {
+            text: root.undo-note;
+            accessible-label: "Undo note";
+        }
+    }
+}
+
+// The *Save changes* dialog (Save page; 9.1, 9.3, 4.3, 9.4, 9.5, 9.6): the
+// title row; a scrolling body in two columns, the options on the left and
+// the *Dry run* column on the right, stacked when the dialog is too narrow
+// for both; and the footer with its all-or-nothing note, *Cancel* and the
+// primary button. The options are the *Save mode* cards, the chosen mode's
+// options, and the *Change log* line with *Also export it as CSV and JSON*
+// (9.5). When several files are saved in place, *Keep backups of the
+// originals* is ticked and disabled, with its note (9.6). *Write copies*
+// shows *Output folder*, *Folder layout*, *If a file exists*, *File names*
+// and *Also copy the N unedited files* (9.3). The UIDs group belongs to a
+// later story. Drawn from `Tokens` only, so both themes work.
+//
+// Rust works out everything shown (`src/save_dialog.rs`). Nothing is
+// written until the primary button; *Cancel*, ✕ and Esc write nothing.
+export component SaveDialog inherits Rectangle {
+    // *3 edits · 267 tags · 90 files · 1 patient*.
+    in property <string> summary;
+    // Why *Save in place* is unavailable; empty when it is available.
+    in property <string> in-place-reason;
+    // *Overwrite 90 files in 3 folders*, and the files by kind and place.
+    in property <string> heading;
+    in property <string> listing;
+    in property <bool> keep-backups: true;
+    // Backups are on whatever the user chose, and the checkbox is disabled
+    // with this note: *(always on when several files change)*.
+    in property <bool> backups-forced;
+    in property <string> backups-forced-note;
+    in property <string> backup-folder;
+    // The changed-on-disk warning: its bold part, *1 file changed on
+    // disk*, empty when none did; then the files and when they changed.
+    in property <string> changed-title;
+    in property <string> changed-text;
+    in property <bool> can-overwrite-anyway: true;
+    // Why *Overwrite anyway* is disabled.
+    in property <string> overwrite-reason;
+    // The edits a reload dropped.
+    in property <[string]> dropped;
+    in property <string> dicomdir-text;
+    // *Rebuild DICOMDIR* (6.5), beside the DICOMDIR warning: shown in place
+    // while a DICOMDIR was opened.
+    in property <bool> can-rebuild-dicomdir;
+    in property <bool> rebuild-dicomdir;
+    callback rebuild-toggled(bool);
+    // The *UIDs* group (6.2), in both modes: *New SOP Instance UIDs…*
+    // chosen, rather than *Keep existing UIDs (default)*; the muted note on
+    // references not updated (6.5), empty with Keep. `uid-choice-toggled`
+    // gives `true` for new UIDs.
+    in property <bool> uid-new;
+    in property <string> uid-note;
+    callback uid-choice-toggled(bool);
+    in property <string> undo-note;
+    in property <string> primary-text: "Overwrite";
+    in property <bool> can-confirm;
+    // Why the primary button is disabled.
+    in property <string> blocked;
+    // The footer's note while nothing blocks the save (9.6).
+    in property <string> footer-note;
+    // Why the last save failed.
+    in property <string> error;
+    // A finished save is still being written: *Cancel* is disabled and
+    // nothing in the dialog takes a click until it ends.
+    in property <bool> busy;
+    // *Write copies* is the mode chosen.
+    in property <bool> copies-mode;
+    in property <string> output-folder;
+    // *Patient / Study / Series* (0) or *Mirror source* (1).
+    in property <int> layout-index;
+    // *Rename new file* (0), *Skip* (1) or *Overwrite* (2).
+    in property <int> clash-index;
+    in property <string> pattern;
+    // Off for *Mirror source*, which keeps each file's name.
+    in property <bool> pattern-enabled: true;
+    // *Also copy the 1,161 unedited files*.
+    in property <string> unedited-label;
+    in property <bool> include-unedited;
+    // The copies that will be skipped or renamed; empty when none.
+    in property <string> copies-note;
+    // *A change log is written with every save.*, and *Also export it as
+    // CSV and JSON* (9.5).
+    in property <string> change-log-text;
+    in property <bool> export-change-log: true;
+    // The dry run (9.4): its status, the three counts, the file list and
+    // the notes on stale doses (5.7) and agent edits.
+    in property <string> dry-status;
+    in property <int> files-written;
+    in property <int> tags-changed;
+    in property <int> stale-count;
+    in property <[DryRunRow]> dry-rows;
+    in property <[string]> stale-notes;
+    in property <string> agent-note;
+    // File › Dry Run…: the body is scrolled to the dry run, which matters
+    // when the columns are stacked.
+    in property <bool> show-dry-run;
+
+    callback mode-chosen(bool);
+    callback choose-output-folder();
+    callback layout-chosen(int);
+    callback clash-chosen(int);
+    callback pattern-edited(string);
+    callback unedited-toggled(bool);
+    callback export-toggled(bool);
+    callback backups-toggled(bool);
+    callback choose-backup-folder();
+    callback reload();
+    callback overwrite-anyway();
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Save changes";
+
+    // The columns sit side by side when the dialog is wide enough for both.
+    property <bool> wide: root.width >= 760px;
+    property <length> dry-width: root.wide ? body.visible-width * 0.46 : body.visible-width;
+    // The body's content: the columns side by side, or one under the other.
+    property <length> body-height: root.wide ? max(options.preferred-height, dry.preferred-height) : options.preferred-height + dry.preferred-height;
+
+    function scroll-to-dry-run() {
+        body.content-y = -min(dry.y, max(0px, body.content-height - body.visible-height));
+    }
+
+    init => {
+        if root.show-dry-run {
+            root.scroll-to-dry-run();
+        }
+    }
+    changed show-dry-run => {
+        if root.show-dry-run {
+            root.scroll-to-dry-run();
+        }
+    }
+
+    // Clicks on the dialog stay in it.
+    TouchArea { }
+
+    // Esc closes it, as *Cancel* does.
+    keys := FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        // The title row.
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 12px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 10px;
+
+            Text {
+                text: "Save changes";
+                color: Tokens.fg;
+                font-size: 16px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.summary;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-label: "Save summary";
+                accessible-value: self.text;
+            }
+
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: 6px;
+                background: close-touch.has-hover ? Tokens.bg : transparent;
+                accessible-role: button;
+                accessible-label: "Close";
+                accessible-action-default => {
+                    root.cancelled();
+                }
+
+                Text {
+                    text: "✕";
+                    color: Tokens.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                close-touch := TouchArea {
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        // The options and the dry run, scrolling, so the dialog fits the
+        // 1024 × 700 window.
+        body := ScrollView {
+            vertical-stretch: 1;
+            min-height: 120px;
+            preferred-height: root.body-height;
+            content-width: self.visible-width;
+            content-height: max(root.body-height, self.visible-height);
+
+            options := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: body.visible-width - (root.wide ? root.dry-width : 0px);
+                height: root.wide ? body.content-height : self.preferred-height;
+                padding: 20px;
+                spacing: 12px;
+                alignment: start;
+
+                // The *Save mode* cards.
+                HorizontalLayout {
+                    spacing: 10px;
+                    accessible-role: radio-group;
+                    accessible-label: "Save mode";
+
+                    ModeCard {
+                        horizontal-stretch: 1;
+                        title: "Save in place";
+                        subtitle: "Overwrite originals, with backups";
+                        chosen: !root.copies-mode;
+                        enabled: root.in-place-reason == "";
+                        clicked => {
+                            root.mode-chosen(false);
+                        }
+                    }
+
+                    ModeCard {
+                        horizontal-stretch: 1;
+                        title: "Write copies";
+                        subtitle: "Originals untouched";
+                        chosen: root.copies-mode;
+                        clicked => {
+                            root.mode-chosen(true);
+                        }
+                    }
+                }
+
+                if root.in-place-reason != "": Text {
+                    text: root.in-place-reason;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Save mode unavailable";
+                    accessible-value: self.text;
+                }
+
+                // *Save in place* (9.1).
+                if !root.copies-mode: VerticalLayout {
+                    spacing: 12px;
+
+                    // The summary box, which confirms the overwrite (9.1).
+                    Rectangle {
+                        background: Tokens.sunk;
+                        border-color: Tokens.line;
+                        border-width: 1px;
+                        border-radius: 8px;
+                        accessible-role: groupbox;
+                        accessible-label: "Overwrite summary";
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 4px;
+
+                            Text {
+                                text: root.heading;
+                                color: Tokens.fg;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                accessible-label: "Overwrite heading";
+                                accessible-value: self.text;
+                            }
+
+                            Text {
+                                text: root.listing;
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                wrap: word-wrap;
+                                accessible-label: "Overwrite listing";
+                                accessible-value: self.text;
+                            }
+                        }
+                    }
+
+                    // *Keep backups of the originals*: disabled, ticked, while
+                    // backups are forced.
+                    HorizontalLayout {
+                        spacing: 8px;
+                        accessible-role: checkbox;
+                        accessible-label: "Keep backups of the originals";
+                        accessible-checkable: true;
+                        accessible-checked: root.keep-backups;
+                        accessible-enabled: !root.backups-forced;
+                        accessible-action-default => {
+                            if !root.backups-forced {
+                                root.backups-toggled(!root.keep-backups);
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            CheckBox {
+                                checked: root.keep-backups;
+                                opacity: root.backups-forced ? 0.5 : 1;
+                            }
+                        }
+
+                        Text {
+                            text: "Keep backups of the originals";
+                            color: Tokens.fg;
+                            vertical-alignment: center;
+                            horizontal-stretch: root.backups-forced ? 0 : 1;
+                            accessible-role: none;
+                        }
+
+                        if root.backups-forced: Text {
+                            text: root.backups-forced-note;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            accessible-label: "Backups always on";
+                            accessible-value: self.text;
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                if !root.backups-forced {
+                                    root.backups-toggled(!root.keep-backups);
+                                }
+                            }
+                        }
+                    }
+
+                    // *Backup folder*.
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "Backup folder";
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            accessible-role: none;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                background: Tokens.bg;
+                                border-color: Tokens.line2;
+                                border-width: 1px;
+                                border-radius: 6px;
+                                accessible-role: text;
+                                accessible-label: "Backup folder";
+                                accessible-value: root.backup-folder;
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text: root.backup-folder;
+                                    color: Tokens.fg;
+                                    font-family: Tokens.mono-font;
+                                    font-size: Tokens.small-size;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+
+                            CardButton {
+                                height: 32px;
+                                text: "Choose…";
+                                clicked => {
+                                    root.choose-backup-folder();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // *Write copies* (9.3).
+                if root.copies-mode: VerticalLayout {
+                    spacing: 12px;
+
+                    // *Output folder*.
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "Output folder";
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            accessible-role: none;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                background: Tokens.bg;
+                                border-color: Tokens.line2;
+                                border-width: 1px;
+                                border-radius: 6px;
+                                accessible-role: text;
+                                accessible-label: "Output folder";
+                                accessible-value: root.output-folder;
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text: root.output-folder;
+                                    color: Tokens.fg;
+                                    font-family: Tokens.mono-font;
+                                    font-size: Tokens.small-size;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+
+                            CardButton {
+                                height: 32px;
+                                text: "Choose…";
+                                clicked => {
+                                    root.choose-output-folder();
+                                }
+                            }
+                        }
+                    }
+
+                    // *Folder layout* and *If a file exists*, side by side.
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+
+                            Text {
+                                text: "Folder layout";
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            ComboBox {
+                                model: ["Patient / Study / Series", "Mirror source"];
+                                current-index: root.layout-index;
+                                accessible-label: "Folder layout";
+                                selected => {
+                                    root.layout-chosen(self.current-index);
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+
+                            Text {
+                                text: "If a file exists";
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            ComboBox {
+                                model: ["Rename new file", "Skip", "Overwrite"];
+                                current-index: root.clash-index;
+                                accessible-label: "If a file exists";
+                                selected => {
+                                    root.clash-chosen(self.current-index);
+                                }
+                            }
+                        }
+                    }
+
+                    // *File names*: the pattern, unused by *Mirror source*.
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "File names";
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            accessible-role: none;
+                        }
+
+                        PanelField {
+                            label: "File names";
+                            field-height: 32px;
+                            text: root.pattern;
+                            enabled: root.pattern-enabled;
+                            edited(text) => {
+                                root.pattern-edited(text);
+                            }
+                            escaped => {
+                                root.cancelled();
+                            }
+                        }
+
+                        if !root.pattern-enabled: Text {
+                            text: "Mirror source keeps each file's name.";
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-label: "File names note";
+                            accessible-value: self.text;
+                        }
+                    }
+
+                    // *Also copy the N unedited files*: off by default.
+                    HorizontalLayout {
+                        spacing: 8px;
+                        accessible-role: checkbox;
+                        accessible-label: root.unedited-label;
+                        accessible-checkable: true;
+                        accessible-checked: root.include-unedited;
+                        accessible-action-default => {
+                            root.unedited-toggled(!root.include-unedited);
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            CheckBox {
+                                checked: root.include-unedited;
+                            }
+                        }
+
+                        Text {
+                            text: root.unedited-label;
+                            color: Tokens.fg;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                root.unedited-toggled(!root.include-unedited);
+                            }
+                        }
+                    }
+
+                    if root.copies-note != "": Text {
+                        text: root.copies-note;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "Copies note";
+                        accessible-value: self.text;
+                    }
+                }
+
+                // The changed-on-disk warning (9.1).
+                if root.changed-title != "": Rectangle {
+                    background: Tokens.warnbg;
+                    border-color: Tokens.warnline;
+                    border-width: 1px;
+                    border-radius: 8px;
+                    accessible-role: groupbox;
+                    accessible-label: "Changed on disk";
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "⚠";
+                                color: Tokens.warn;
+                                accessible-role: none;
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                Text {
+                                    text: root.changed-title;
+                                    color: Tokens.warn;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    accessible-label: "Changed on disk title";
+                                    accessible-value: self.text;
+                                }
+
+                                Text {
+                                    text: root.changed-text;
+                                    color: Tokens.warn;
+                                    font-size: Tokens.small-size;
+                                    wrap: word-wrap;
+                                    accessible-label: "Changed on disk files";
+                                    accessible-value: self.text;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            WarnButton {
+                                text: "Reload and re-apply edits";
+                                clicked => {
+                                    root.reload();
+                                }
+                            }
+
+                            // Copies overwrite no original: only a reload
+                            // settles a changed file.
+                            if !root.copies-mode: WarnButton {
+                                text: "Overwrite anyway";
+                                enabled: root.can-overwrite-anyway;
+                                clicked => {
+                                    root.overwrite-anyway();
+                                }
+                            }
+                        }
+
+                        if !root.copies-mode && root.overwrite-reason != "": Text {
+                            text: root.overwrite-reason;
+                            color: Tokens.warn;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-label: "Overwrite anyway unavailable";
+                            accessible-value: self.text;
+                        }
+                    }
+                }
+
+                // The edits a reload dropped.
+                if root.dropped.length > 0: VerticalLayout {
+                    spacing: 2px;
+                    accessible-role: AccessibleRole.list;
+                    accessible-label: "Edits not re-applied";
+
+                    Text {
+                        text: "Not re-applied, and no longer pending:";
+                        color: Tokens.warn;
+                        font-size: Tokens.small-size;
+                        accessible-role: none;
+                    }
+
+                    for line in root.dropped: Text {
+                        text: line;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        overflow: elide;
+                        accessible-role: AccessibleRole.list-item;
+                        accessible-label: line;
+                    }
+                }
+
+                // *UIDs* (6.2): keep them, or new SOP Instance UIDs for the
+                // edited files with their references updated.
+                VerticalLayout {
+                    spacing: 6px;
+                    accessible-role: radio-group;
+                    accessible-label: "UIDs";
+
+                    Text {
+                        text: "UIDs";
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        accessible-role: none;
+                    }
+
+                    RadioRow {
+                        text: "Keep existing UIDs (default)";
+                        chosen: !root.uid-new;
+                        clicked => {
+                            root.uid-choice-toggled(false);
+                        }
+                    }
+
+                    RadioRow {
+                        text: "New SOP Instance UIDs for edited files, references in loaded files updated";
+                        chosen: root.uid-new;
+                        clicked => {
+                            root.uid-choice-toggled(true);
+                        }
+                    }
+
+                    if root.uid-note != "": Text {
+                        text: root.uid-note;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "UIDs note";
+                        accessible-value: self.text;
+                    }
+                }
+
+                if !root.copies-mode && root.dicomdir-text != "": Text {
+                    text: root.dicomdir-text;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "DICOMDIR warning";
+                    accessible-value: self.text;
+                }
+
+                // *Rebuild DICOMDIR*: writes each DICOMDIR opened again,
+                // from the files as saved, in the same transaction.
+                if !root.copies-mode && root.can-rebuild-dicomdir: HorizontalLayout {
+                    spacing: 8px;
+                    accessible-role: checkbox;
+                    accessible-label: "Rebuild DICOMDIR";
+                    accessible-checkable: true;
+                    accessible-checked: root.rebuild-dicomdir;
+                    accessible-action-default => {
+                        root.rebuild-toggled(!root.rebuild-dicomdir);
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        CheckBox {
+                            checked: root.rebuild-dicomdir;
+                        }
+                    }
+
+                    Text {
+                        text: "Rebuild DICOMDIR";
+                        color: Tokens.fg;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.rebuild-toggled(!root.rebuild-dicomdir);
+                        }
+                    }
+                }
+
+                // The change log (9.5): always written; the checkbox only
+                // exports it.
+                VerticalLayout {
+                    spacing: 6px;
+
+                    Text {
+                        text: root.change-log-text;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "Change log";
+                        accessible-value: self.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        accessible-role: checkbox;
+                        accessible-label: "Also export it as CSV and JSON";
+                        accessible-checkable: true;
+                        accessible-checked: root.export-change-log;
+                        accessible-action-default => {
+                            root.export-toggled(!root.export-change-log);
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            CheckBox {
+                                checked: root.export-change-log;
+                            }
+                        }
+
+                        Text {
+                            text: "Also export it as CSV and JSON";
+                            color: Tokens.fg;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                root.export-toggled(!root.export-change-log);
+                            }
+                        }
+                    }
+                }
+
+                if root.error != "": Text {
+                    text: root.error;
+                    color: Tokens.err;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Save error";
+                    accessible-value: self.text;
+                }
+            }
+
+            // The dry run (9.4): beside the options, the full height of the
+            // body, or under them.
+            dry := DryRunColumn {
+                x: root.wide ? options.width : 0px;
+                y: root.wide ? 0px : options.preferred-height;
+                width: root.dry-width;
+                height: root.wide ? body.content-height : self.preferred-height;
+                status: root.dry-status;
+                files-written: root.files-written;
+                tags-changed: root.tags-changed;
+                stale-count: root.stale-count;
+                rows: root.dry-rows;
+                stale-notes: root.stale-notes;
+                agent-note: root.agent-note;
+                undo-note: root.undo-note;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        // The footer.
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            // Why the save is blocked; otherwise the all-or-nothing note.
+            if root.blocked != "": Text {
+                text: root.blocked;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-label: "Save blocked";
+                accessible-value: self.text;
+            }
+
+            if root.blocked == "": Text {
+                text: root.footer-note;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-label: "Save note";
+                accessible-value: self.text;
+            }
+
+            CardButton {
+                text: "Cancel";
+                enabled: !root.busy;
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+
+    // While busy, clicks on the dialog's controls stop here.
+    if root.busy: TouchArea { }
+}

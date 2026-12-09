@@ -1,0 +1,13 @@
+[package]
+name = "repo-rules"
+description = "Checks the SigilEdit repository's own rules: licence headers and the crate dependency graph. Not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

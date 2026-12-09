@@ -1,0 +1,15 @@
+[package]
+name = "macos-bundle"
+description = "Assembles the macOS app bundle, Sigil Edit.app, and writes its Info.plist, for the release pipeline. A build-time tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reads the version from the workspace's Cargo.toml, as the Windows
+# installer does, so the two packages never disagree on it.
+installer-meta = { path = "../installer-meta" }
+
+[lints]
+workspace = true

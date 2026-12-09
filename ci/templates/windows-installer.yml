@@ -1,0 +1,105 @@
+# The Windows installer, after the release build of `target`: generates the
+# icon, signs sigiledit.exe, builds the Inno Setup installer around it
+# (ci/windows/sigiledit.iss), signs the installer, verifies both signatures,
+# installs it silently on the agent, checks it and uninstalls it, and
+# publishes it as the artifact `sigiledit-windows`. The bare sigiledit.exe
+# is not published.
+#
+# `sign` decides, when the template expands, whether the signing steps are
+# in the job at all. ci/templates/desktop-job.yml passes true only on a
+# nightly or manual run of `main`; then, and only then, the job also has the
+# variable group `sigil-signing-windows`. Otherwise the job holds no
+# reference to the service connection `sigil-signing` (used only by
+# ci/templates/artifact-signing.yml), the variable group or the
+# signing task, and the installer is built unsigned.
+#
+# A pull request skips every step here, as it skips the release build. No
+# step prints a secret: the three signing variables are not secret, and no
+# step dumps the environment.
+
+parameters:
+  # The compilation target whose release build is packaged.
+  - name: target
+    type: string
+  # Whether to sign: see above.
+  - name: sign
+    type: boolean
+    default: false
+
+steps:
+  - pwsh: ./ci/windows/find-iscc.ps1
+    displayName: Find Inno Setup 6
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  # The .ico for the installer, from the same generator as the app's icons.
+  # The exe goes alone into its own folder, for the signing task.
+  - pwsh: |
+      $ErrorActionPreference = 'Stop'
+      $PSNativeCommandUseErrorActionPreference = $true
+      $staging = '$(Build.ArtifactStagingDirectory)'
+      cargo run --quiet --locked -p icon-gen -- assets/icon/sigiledit-icon.svg "$staging/icon"
+      New-Item -ItemType Directory -Force -Path "$staging/app" | Out-Null
+      Copy-Item -LiteralPath 'target/${{ parameters.target }}/release/sigiledit.exe' -Destination "$staging/app/"
+    displayName: Stage sigiledit.exe and the icon
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  # ci/templates/artifact-signing.yml signs as `sigil-signing` with the
+  # `TrustedSigning@0` task. That task is deprecated in favour of
+  # `AzureArtifactSigning`; moving to that is a later change, once its
+  # inputs are checked.
+  - ${{ if parameters.sign }}:
+      - template: artifact-signing.yml
+        parameters:
+          displayName: Sign sigiledit.exe (Azure Artifact Signing)
+          filesFolder: $(Build.ArtifactStagingDirectory)/app
+
+  - pwsh: >-
+      ./ci/windows/build-installer.ps1
+      -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+      -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
+      -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
+      -Iscc '$(ISCC)'
+    displayName: Build the installer
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - ${{ if parameters.sign }}:
+      - template: artifact-signing.yml
+        parameters:
+          displayName: Sign the installer (Azure Artifact Signing)
+          filesFolder: $(Build.ArtifactStagingDirectory)/installer
+
+      # Fails the build unless both files carry a valid, timestamped
+      # signature issued through Artifact Signing.
+      - pwsh: >-
+          ./ci/windows/verify-signatures.ps1
+          '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+          (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
+        displayName: Verify both signatures
+
+  - pwsh: >-
+      ./ci/windows/smoke-install.ps1
+      -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
+      -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
+    displayName: Install, check and uninstall
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  # If the check died before its own uninstall.
+  - pwsh: >-
+      ./ci/windows/smoke-install.ps1 -CleanUpOnly
+      -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
+    displayName: Clean up the install check
+    condition: and(always(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish the Windows installer
+    # Never from a pull request or a factory/* branch.
+    condition: >-
+      and(
+        succeeded(),
+        in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Schedule', 'Manual'),
+        not(startsWith(variables['Build.SourceBranch'], 'refs/heads/factory/'))
+      )
+    inputs:
+      targetPath: $(Build.ArtifactStagingDirectory)/installer
+      artifact: sigiledit-windows
+      publishLocation: pipeline

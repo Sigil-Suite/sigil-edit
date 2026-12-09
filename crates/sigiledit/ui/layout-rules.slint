@@ -1,0 +1,52 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The layout rules (1.13), defined once in Rust (src/layout.rs) and connected
+// to these callbacks by `build_window`.
+
+// Which side panel a rule is about.
+export enum PanelSide { patient, inspector }
+
+// The widths the three panels are drawn at.
+export struct PanelWidths {
+    patient: length,
+    tag: length,
+    inspector: length,
+}
+
+// A tag table column with a border the user can drag: every column but
+// Value, which takes what is left.
+export enum TagColumn { name, vr, vm, length }
+
+// The widths of the tag table's columns before Value (src/columns.rs): the
+// user's preferred widths, the smallest widths, or the widths drawn.
+// `name` is *Tag · Name* in a top-level row.
+export struct ColumnWidths {
+    name: length,
+    vr: length,
+    vm: length,
+    length: length,
+}
+
+export global LayoutRules {
+    // The panel widths for a window `window-width` wide, given the side
+    // panels' preferred widths and whether each is collapsed.
+    pure callback fit(window-width: length, patient-width: length, patient-collapsed: bool,
+        inspector-width: length, inspector-collapsed: bool) -> PanelWidths;
+    // A side panel's new width after its splitter is dragged by `dx`.
+    pure callback drag-width(side: PanelSide, start-width: length, dx: length,
+        window-width: length, other-panel-width: length) -> length;
+    // Whether a tag header this wide moves its optional controls into the
+    // » overflow menu.
+    pure callback header-overflows(header-width: length) -> bool;
+    // The tag table's column widths in a table that leaves `available` to
+    // its five columns, given the preferred and the smallest widths.
+    pure callback fit-columns(available: length, prefs: ColumnWidths, mins: ColumnWidths) -> ColumnWidths;
+    // A column's new width after its border is dragged by `dx` from the
+    // widths drawn.
+    pure callback drag-column(column: TagColumn, dx: length, available: length,
+        fitted: ColumnWidths, mins: ColumnWidths) -> length;
+    // The columns' default widths.
+    pure callback default-columns() -> ColumnWidths;
+}

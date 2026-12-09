@@ -1,0 +1,82 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The design tokens the UI draws with: the Colour tokens table of the design
+// page, Light and Dark columns (1.12). Every colour in the UI comes from here.
+// Rust sets `dark` for the theme in effect (`src/theme.rs`); each colour is
+// written `dark value : light value`. The names are the table's without the
+// `--` and the hyphens. Where a pair failed WCAG 2.2 AA (text 4.5:1, control
+// borders 3:1), the value ships the nearest lightness that passes, with the
+// table's value in a comment beside it.
+
+// The three theme choices of the View menu.
+export enum ThemeChoice { dark, light, match-system }
+
+export global Tokens {
+    // Whether the dark palette is in effect.
+    in property <bool> dark: false;
+
+    // Purple accent: buttons, links, selection; its hover; text on it.
+    out property <color> accent: root.dark ? #DB8FDB : #800080;
+    out property <color> accenthover: root.dark ? #E9B5E9 : #5E005E;
+    out property <color> onaccent: root.dark ? #2A0A2A : #FFFFFF;
+    // Selected rows and chips, and the lighter variant.
+    out property <color> accentbg: root.dark ? #3A1F3A : #F5E6F5;
+    out property <color> accentbg2: root.dark ? #2C182C : #FAF1FA;
+
+    // Window background: the tag panel.
+    out property <color> bg: root.dark ? #161617 : #F4F4F5;
+    // Side panels, the top and view rows and the status bar.
+    out property <color> panel: root.dark ? #1F1F21 : #FFFFFF;
+    // Menus, popups and cards.
+    out property <color> raised: root.dark ? #26262A : #FFFFFF;
+    // Inset fields.
+    out property <color> sunk: root.dark ? #1A1A1C : #EFEFF1;
+
+    // Body text.
+    out property <color> fg: root.dark ? #EDEDEF : #1C1C1E;
+    // Secondary text. Light muted2 is #6E6E76 in the table (4.4:1 on sunk).
+    out property <color> muted: root.dark ? #A6A6AD : #5C5C63;
+    out property <color> muted2: root.dark ? #8E8E96 : #6C6C74;
+
+    // Splitters and row dividers.
+    out property <color> line: root.dark ? #36363A : #DDDDE0;
+    // Control borders. The table has #44444A dark and #CBCBD0 light, which
+    // are below 3:1 on bg, panel and raised.
+    out property <color> line2: root.dark ? #6F6F79 : #8C8C97;
+    // Faint dividers.
+    out property <color> line3: root.dark ? #232326 : #ECECEE;
+
+    // Compliance warnings: text, background, border, lighter background.
+    out property <color> warn: root.dark ? #F2B36B : #8A4B00;
+    out property <color> warnbg: root.dark ? #3A2A12 : #FAECD8;
+    out property <color> warnline: root.dark ? #4A3618 : #EBCB9C;
+    out property <color> warnbg2: root.dark ? #2A2012 : #FCF4E8;
+
+    // Blocked values and broken references: text, background, border, and
+    // text on err.
+    out property <color> err: root.dark ? #FF7A7A : #B42318;
+    out property <color> errbg: root.dark ? #3A1616 : #FDECEA;
+    out property <color> errline: root.dark ? #5A2424 : #F4C7C3;
+    out property <color> onerr: root.dark ? #2A0A0A : #FFFFFF;
+
+    // Passed and completed.
+    out property <color> ok: root.dark ? #7FD4A6 : #1B6B45;
+
+    // Image viewports stay dark in both themes: the dark bg (not in the
+    // table).
+    out property <color> viewport-bg: #161617;
+    // Drop shadows of popups (not in the table): stronger in dark, where a
+    // light one would not show.
+    out property <color> shadow: root.dark ? #00000066 : #00000026;
+
+    // IBM Plex Sans for UI text; IBM Plex Mono for tags, UIDs and values.
+    out property <string> sans-font: "IBM Plex Sans";
+    out property <string> mono-font: "IBM Plex Mono";
+
+    out property <length> body-size: 13px;
+    out property <length> small-size: 12px;
+    out property <length> heading-size: 11px;
+    out property <length> title-size: 15px;
+}

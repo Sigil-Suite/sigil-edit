@@ -1,0 +1,68 @@
+# Installs the stable Rust toolchain with rustfmt and clippy, plus the extra
+# compilation targets given, and restores cargo's build output from earlier
+# runs when `cache` names the job. Microsoft-hosted agents come with rustup.
+
+parameters:
+  - name: targets
+    type: object
+    default: []
+  # A name for the job's build cache, or empty for none.
+  - name: cache
+    type: string
+    default: ''
+  # The linker the job's clippy and test steps use instead of the default, or
+  # empty for the default; named in the cache key.
+  - name: linker
+    type: string
+    default: ''
+
+steps:
+  - bash: |
+      set -euo pipefail
+      rustup set profile minimal
+      rustup toolchain install stable --component rustfmt,clippy
+      rustup default stable
+      targets="${{ join(' ', parameters.targets) }}"
+      if [ -n "$targets" ]; then
+        rustup target add $targets
+      fi
+      rustc --version
+      cargo --version
+      # The exact compiler, for the build cache's key: a new Rust release
+      # invalidates everything cargo built.
+      rustc -vV > .ci-rustc-version
+      # The root manifest's [profile...] tables, for the key too: a profile
+      # change (PR 348's opt-level for third-party crates) also rebuilds every
+      # crate, so output built under the old profile is never restored.
+      awk '/^\[/ { p = ($0 ~ /^\[profile/) } p' Cargo.toml > .ci-cargo-profile
+    displayName: Install Rust
+
+  # cargo's build output from an earlier run with the same OS, job, compiler,
+  # profile settings and Cargo.lock, so that only the repo's own crates are
+  # compiled again. Pull requests restore what runs on main saved. A key that
+  # missed is saved at the end of a successful job, after the job's last step has
+  # removed the repo's own crates from it (ci/templates/trim-cache.yml): the cache
+  # holds the third-party crates only, as the repo's own are compiled again
+  # anyway. The key names the debug-info setting the pipeline's variables give
+  # (`line-tables-only`), so that output built with full debug info is never
+  # restored to be saved again beside the new output.
+  #
+  # When the job links with another linker (`linker`, the Windows job's
+  # `rust-lld.exe`), the key names it too. The cached `target` holds what was
+  # linked: the third-party build scripts' executables. Output linked by
+  # `link.exe` is then never restored, and saved again, beside output linked
+  # by `rust-lld`. With no linker the key is as it was, so the other jobs'
+  # caches stay valid.
+  - ${{ if ne(parameters.cache, '') }}:
+      - task: Cache@2
+        displayName: Restore cargo build output
+        inputs:
+          ${{ if eq(parameters.linker, '') }}:
+            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
+            restoreKeys: |
+              cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile
+          ${{ if ne(parameters.linker, '') }}:
+            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
+            restoreKeys: |
+              cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | .ci-rustc-version | .ci-cargo-profile
+          path: $(Build.SourcesDirectory)/target

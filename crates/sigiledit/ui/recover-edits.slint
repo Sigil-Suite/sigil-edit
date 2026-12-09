@@ -1,0 +1,114 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// The *Recover unsaved edits* card (Dialogs and states page, 9.7), shown at
+// launch when pending edits were autosaved and SigilEdit did not close
+// cleanly: the title, the muted message with the time and both counts, the
+// list of edits, one line each, in mono, muted, with a 1 px `line` border,
+// and *Discard* and *Restore edits* (primary, last). Drawn as the page's
+// shared card: `panel` background, 1 px `line2` border, 10 px radius, 16 px
+// padding and 10 px between rows. Rust fills in the texts
+// (`src/recovery.rs`).
+export component RecoverEditsCard inherits Rectangle {
+    in property <string> message;
+    // One line per unsaved edit, oldest first.
+    in property <[string]> lines;
+
+    callback discard();
+    callback restore();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Recover unsaved edits";
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Recover unsaved edits";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.message;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        // The edits. It scrolls past ten lines.
+        Rectangle {
+            height: min(root.lines.length * 24px + 2px, 242px);
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            clip: true;
+            accessible-role: list;
+            accessible-label: "Unsaved edits";
+
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+
+                for line in root.lines: Rectangle {
+                    height: 24px;
+                    accessible-role: list-item;
+                    accessible-label: line;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+
+                        Text {
+                            text: line;
+                            color: Tokens.muted;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            CardButton {
+                text: "Discard";
+                clicked => {
+                    root.discard();
+                }
+            }
+
+            CardButton {
+                text: "Restore edits";
+                primary: true;
+                clicked => {
+                    root.restore();
+                }
+            }
+        }
+    }
+}

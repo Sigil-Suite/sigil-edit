@@ -1,0 +1,373 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// One Frame of Reference group's box, in graph coordinates
+// (`src/reference_graph.rs`).
+export struct GraphGroupBox {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    // *Frame of Reference 2.25.…* or *(no Frame of Reference)*.
+    label: string,
+    // The label with the whole UID.
+    accessible: string,
+}
+
+// How a node's box is drawn (RT views page, Node state table).
+export enum GraphNodeState { normal, selected, broken, missing }
+
+// One node's box, in graph coordinates.
+export struct GraphNodeBox {
+    // Its place in the list, passed back on a click.
+    index: int,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    title: string,
+    // The line under the title; ends with *· selected* when selected.
+    line: string,
+    state: GraphNodeState,
+    accessible: string,
+}
+
+// One arrow: its line and its arrowhead as path commands in graph
+// coordinates, dashed when broken.
+export struct GraphArrow {
+    line: string,
+    head: string,
+    broken: bool,
+}
+
+// A tab of the view row: its title, and a × that closes it when
+// `closable`. The active tab is drawn with an `accent` line under it.
+export component ViewTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <bool> closable;
+    // The × button's accessible label.
+    in property <string> close-label;
+
+    callback clicked();
+    callback close();
+
+    min-width: row.preferred-width;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: root.closable ? 6px : 12px;
+        spacing: 6px;
+
+        Text {
+            text: root.text;
+            color: root.active ? Tokens.fg : Tokens.muted;
+            font-weight: root.active ? 600 : 400;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        if root.closable: VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: close-touch.has-hover ? Tokens.bg : transparent;
+                accessible-role: button;
+                accessible-label: root.close-label;
+                accessible-action-default => {
+                    root.close();
+                }
+
+                Text {
+                    text: "×";
+                    color: Tokens.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                close-touch := TouchArea {
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+        }
+    }
+
+    if root.active: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Tokens.accent;
+    }
+}
+
+// One node (RT views page, *Nodes*): a centred box, 8 px radius, 10 px
+// padding, its title in weight 600 and one muted 11 px line under it. A
+// missing target has a dashed `err` border, drawn as a path, no fill, its
+// title in `err` and its line, the UID, in IBM Plex Mono.
+component GraphNodeView inherits Rectangle {
+    in property <GraphNodeBox> data;
+    // The dashed border of a missing target, for the box's size.
+    in property <string> missing-border;
+
+    callback clicked();
+
+    x: root.data.x;
+    y: root.data.y;
+    width: root.data.width;
+    height: root.data.height;
+    border-radius: 8px;
+    border-width: root.data.state == GraphNodeState.missing ? 0px : 1px;
+    border-color: root.data.state == GraphNodeState.selected ? Tokens.accent
+        : root.data.state == GraphNodeState.broken ? Tokens.errline : Tokens.line2;
+    background: root.data.state == GraphNodeState.selected ? Tokens.accentbg
+        : root.data.state == GraphNodeState.broken ? Tokens.errbg
+        : root.data.state == GraphNodeState.missing ? transparent : Tokens.bg;
+    accessible-role: button;
+    accessible-label: root.data.accessible;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.data.state == GraphNodeState.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    if root.data.state == GraphNodeState.missing: Path {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        commands: root.missing-border;
+        stroke: Tokens.err;
+        stroke-width: 1px;
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        spacing: 2px;
+
+        Text {
+            text: root.data.title;
+            color: root.data.state == GraphNodeState.missing ? Tokens.err : Tokens.fg;
+            font-size: Tokens.body-size;
+            font-weight: 600;
+            horizontal-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.data.line;
+            color: Tokens.muted;
+            font-family: root.data.state == GraphNodeState.missing ? Tokens.mono-font : Tokens.sans-font;
+            font-size: 11px;
+            horizontal-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+// The reference graph (5.4; RT views page, *Reference graph*), a tab in the
+// main area beside the tag tree. The panel frame: `panel` background, 1 px
+// `line` border, 10 px radius. The header, with the number of broken
+// references at the right in `err`; the graph, which scrolls both ways;
+// and the muted footer line. Rust lays the graph out and sets everything
+// it shows (`src/reference_graph.rs`).
+export component ReferenceGraphView inherits Rectangle {
+    // *1 broken reference*, *N broken references*, or empty.
+    in property <string> count-text;
+    in property <string> footer;
+    in property <[GraphGroupBox]> groups;
+    in property <[GraphNodeBox]> nodes;
+    in property <[GraphArrow]> arrows;
+    in property <length> graph-width;
+    in property <length> graph-height;
+    in property <string> missing-border;
+
+    // A node's box was clicked.
+    callback node-clicked(int);
+
+    background: Tokens.panel;
+    border-color: Tokens.line;
+    border-width: 1px;
+    border-radius: 10px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Reference graph";
+
+    VerticalLayout {
+        padding: 1px;
+
+        // The header, with a `line` bottom border.
+        Rectangle {
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 12px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    spacing: 2px;
+
+                    Text {
+                        text: "Reference graph";
+                        color: Tokens.fg;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "What points at what · arrows run from the referencing object";
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        overflow: elide;
+                    }
+                }
+
+                if root.count-text != "": Text {
+                    text: root.count-text;
+                    color: Tokens.err;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            min-height: 120px;
+            content-width: max(root.graph-width, scroll.visible-width);
+            content-height: max(root.graph-height, scroll.visible-height);
+
+            for group in root.groups: Rectangle {
+                x: group.x;
+                y: group.y;
+                width: group.width;
+                height: group.height;
+                border-color: Tokens.line;
+                border-width: 1px;
+                border-radius: 10px;
+                accessible-role: groupbox;
+                accessible-label: group.accessible;
+
+                Text {
+                    x: 12px;
+                    y: 8px;
+                    width: parent.width - 24px;
+                    text: group.label;
+                    color: Tokens.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+
+            for arrow in root.arrows: Rectangle {
+                x: 0;
+                y: 0;
+                width: root.graph-width;
+                height: root.graph-height;
+
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: parent.width / 1px;
+                    viewbox-height: parent.height / 1px;
+                    commands: arrow.line;
+                    stroke: arrow.broken ? Tokens.err : Tokens.muted2;
+                    stroke-width: 2px;
+                }
+
+                Path {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: parent.width / 1px;
+                    viewbox-height: parent.height / 1px;
+                    commands: arrow.head;
+                    fill: arrow.broken ? Tokens.err : Tokens.muted2;
+                }
+            }
+
+            for node in root.nodes: GraphNodeView {
+                data: node;
+                missing-border: root.missing-border;
+                clicked => {
+                    root.node-clicked(node.index);
+                }
+            }
+        }
+
+        // The footer line, with a `line` top border.
+        Rectangle {
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Tokens.line;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+
+                Text {
+                    text: root.footer;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

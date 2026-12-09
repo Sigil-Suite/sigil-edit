@@ -1,0 +1,540 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton, ShellButton } from "controls.slint";
+
+// One match of the *Add element* panel, as Rust lists it
+// (`src/add_element.rs`).
+export struct AddMatchRow {
+    // `(0008,0080)`.
+    tag: string,
+    name: string,
+    // `LO`, or `US or SS`.
+    vr: string,
+    // *already present*, *retired*, or empty.
+    note: string,
+    // Already at the target: dimmed, and cannot be added.
+    present: bool,
+}
+
+// A small text field in the panel's style, which the *Add missing
+// attributes* panel shares: `sunk` background, `line2` border, `accent`
+// while focused, IBM Plex Mono.
+export component PanelField inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    in property <length> field-height: 28px;
+    // A disabled field is drawn faded and takes no input.
+    in property <bool> enabled: true;
+
+    callback edited(string);
+    callback accepted();
+    callback escaped();
+    // Up (-1) or Down (+1).
+    callback moved(int);
+
+    public function focus-field() {
+        input.focus();
+    }
+
+    height: root.field-height;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: input.has-focus ? Tokens.accent : Tokens.line2;
+    background: Tokens.sunk;
+    opacity: root.enabled ? 1 : 0.5;
+
+    if input.text == "": Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Tokens.muted;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Tokens.fg;
+        selection-background-color: Tokens.accentbg;
+        selection-foreground-color: Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        single-line: true;
+        enabled: root.enabled;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accessible-value: self.text;
+        edited => {
+            root.edited(self.text);
+        }
+        accepted => {
+            root.accepted();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.escaped();
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.moved(-1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.moved(1);
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// The *Add element* panel (Editing page, *Add element*; 4.7), opened by
+// Edit › Add Element… (Ins). Drawn as the app's dialog cards: `panel`
+// background, 1 px `line2` border, 10 px radius. Top to bottom: the title
+// and *Ins*, the target line, the *Tag or keyword* field, the matches, the
+// VR choice when the dictionary gives several, *Private element…*, and
+// *Cancel* and the primary button, which names the highlighted match.
+//
+// *Private element…* shows the private view in the same panel: the
+// creators reserved at the target and *New creator*, which asks for the
+// creator and its odd group; the VR; what the add reserves and adds; and
+// *Back*, *Cancel* and *Add private element*.
+//
+// Rust lists the matches and works out everything shown
+// (`src/add_element.rs`). Up and Down move the highlight, Enter adds, Esc
+// cancels.
+export component AddElementPanel inherits Rectangle {
+    in property <string> target-text;
+    // The text the field starts with, when the panel comes back from the
+    // private view.
+    in property <string> query;
+    in property <[AddMatchRow]> matches;
+    in property <int> highlight;
+    // The VRs to pick from, when the highlighted match has several; empty
+    // otherwise.
+    in property <[string]> vr-choices;
+    in property <string> chosen-vr;
+    in property <string> primary-text;
+    in property <bool> can-confirm;
+    // Why the last add was refused; empty when it was not.
+    in property <string> error;
+
+    in property <bool> private-view;
+    // `SIGIL CORPUS 1.0 · group 0009` for each creator reserved at the
+    // target, then *New creator*.
+    in property <[string]> creators;
+    in-out property <int> creator-index;
+    in property <bool> new-creator;
+    in property <string> private-creator;
+    in property <string> private-group;
+    in property <[string]> private-vrs;
+    in-out property <int> private-vr-index;
+    // *Reserves (0009,0011) · adds (0009,1100)*.
+    in property <string> private-preview;
+    in property <string> private-error;
+    in property <bool> private-can-confirm;
+
+    callback query-edited(string);
+    callback highlighted(int);
+    callback vr-chosen(string);
+    callback confirmed();
+    callback cancelled();
+    callback private-opened();
+    callback private-back();
+    callback creator-chosen(int);
+    callback creator-edited(string);
+    callback group-edited(string);
+    callback private-vr-chosen(int);
+    callback private-confirmed();
+
+    // Rows are 28 px; the list shows up to 7.
+    property <length> row-height: 28px;
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Add element";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: root.private-view ? "Add private element" : "Add element";
+                color: Tokens.fg;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            Text {
+                text: "Ins";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.target-text;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-label: "Target";
+            accessible-value: root.target-text;
+        }
+
+        if !root.private-view: VerticalLayout {
+            spacing: 10px;
+
+            query-field := PanelField {
+                label: "Tag or keyword";
+                placeholder: "Tag or keyword";
+                field-height: 32px;
+                border-color: Tokens.accent;
+                text: root.query;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.query-edited(text);
+                }
+                accepted => {
+                    root.confirmed();
+                }
+                escaped => {
+                    root.cancelled();
+                }
+                moved(delta) => {
+                    root.highlighted(root.highlight + delta);
+                }
+            }
+
+            list := Flickable {
+                height: min(7, max(1, root.matches.length)) * root.row-height;
+                content-height: root.matches.length * root.row-height;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Matches";
+
+                // Keeps the highlighted match in view.
+                property <int> shown: root.highlight;
+                changed shown => {
+                    if self.content-y < -self.shown * root.row-height {
+                        self.content-y = -self.shown * root.row-height;
+                    }
+                    if self.content-y > self.height - (self.shown + 1) * root.row-height {
+                        self.content-y = self.height - (self.shown + 1) * root.row-height;
+                    }
+                }
+
+                for match[index] in root.matches: Rectangle {
+                    y: index * root.row-height;
+                    height: root.row-height;
+                    width: parent.width;
+                    border-radius: 4px;
+                    background: index == root.highlight ? Tokens.accentbg : transparent;
+                    opacity: match.present ? 0.5 : 1;
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: match.tag + " " + match.name;
+                    accessible-value: match.vr;
+                    accessible-description: match.note;
+                    accessible-item-selected: index == root.highlight;
+                    accessible-action-default => {
+                        root.highlighted(index);
+                    }
+
+                    TouchArea {
+                        clicked => {
+                            root.highlighted(index);
+                        }
+                        double-clicked => {
+                            root.highlighted(index);
+                            root.confirmed();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 10px;
+
+                        Text {
+                            text: match.tag;
+                            color: Tokens.muted2;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: match.name;
+                            color: Tokens.fg;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: match.vr;
+                            color: Tokens.fg;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: match.note;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            min-width: 96px;
+                            horizontal-alignment: right;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+
+            if root.vr-choices.length > 0: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: "VR";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                }
+
+                for vr in root.vr-choices: ShellButton {
+                    text: vr;
+                    on: vr == root.chosen-vr;
+                    clicked => {
+                        root.vr-chosen(vr);
+                    }
+                }
+            }
+
+            if root.error != "": Text {
+                text: root.error;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                accessible-label: "Add element error";
+                accessible-value: self.text;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                private-button := Rectangle {
+                    accessible-role: button;
+                    accessible-label: "Private element…";
+                    accessible-action-default => {
+                        root.private-opened();
+                    }
+                    min-width: private-label.preferred-width;
+
+                    private-label := Text {
+                        text: "Private element…";
+                        color: private-touch.has-hover ? Tokens.accenthover : Tokens.accent;
+                        font-size: Tokens.body-size;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    private-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.private-opened();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                CardButton {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+
+                CardButton {
+                    text: root.primary-text;
+                    primary: true;
+                    enabled: root.can-confirm;
+                    clicked => {
+                        root.confirmed();
+                    }
+                }
+            }
+        }
+
+        if root.private-view: VerticalLayout {
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: "Private Creator";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    min-width: 96px;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.creators;
+                    current-index <=> root.creator-index;
+                    accessible-label: "Private Creator";
+                    selected => {
+                        root.creator-chosen(self.current-index);
+                    }
+                }
+            }
+
+            if root.new-creator: HorizontalLayout {
+                spacing: 8px;
+
+                PanelField {
+                    label: "Creator";
+                    placeholder: "Creator";
+                    text: root.private-creator;
+                    horizontal-stretch: 1;
+                    init => {
+                        self.focus-field();
+                    }
+                    edited(text) => {
+                        root.creator-edited(text);
+                    }
+                    accepted => {
+                        root.private-confirmed();
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+
+                PanelField {
+                    label: "Group";
+                    placeholder: "Group";
+                    text: root.private-group;
+                    width: 72px;
+                    edited(text) => {
+                        root.group-edited(text);
+                    }
+                    accepted => {
+                        root.private-confirmed();
+                    }
+                    escaped => {
+                        root.cancelled();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: "VR";
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    min-width: 96px;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.private-vrs;
+                    current-index <=> root.private-vr-index;
+                    accessible-label: "VR";
+                    selected => {
+                        root.private-vr-chosen(self.current-index);
+                    }
+                }
+            }
+
+            if root.private-preview != "": Text {
+                text: root.private-preview;
+                color: Tokens.muted;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                accessible-label: "Private element preview";
+                accessible-value: self.text;
+            }
+
+            if root.private-error != "": Text {
+                text: root.private-error;
+                color: Tokens.err;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                accessible-label: "Private element error";
+                accessible-value: self.text;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                CardButton {
+                    text: "Back";
+                    clicked => {
+                        root.private-back();
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                CardButton {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+
+                CardButton {
+                    text: "Add private element";
+                    primary: true;
+                    enabled: root.private-can-confirm;
+                    clicked => {
+                        root.private-confirmed();
+                    }
+                }
+            }
+        }
+    }
+}

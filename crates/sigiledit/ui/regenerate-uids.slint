@@ -1,0 +1,458 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { CheckBox } from "find-view.slint";
+import { DryRunColumn, DryRunRow } from "save-dialog.slint";
+
+// One SOP Instance UID of the set that several loaded files share: the
+// duplicate block's heading, *2 files share SOP Instance UID*, and the UID.
+export struct RegenerateDuplicate {
+    heading: string,
+    uid: string,
+}
+
+// One reference to a shared SOP Instance UID: its duplicate block, the
+// referencing object, its list (*Not picked*, then each sharing file by name
+// and location) and the entry chosen.
+export struct RegenerateReference {
+    group: int,
+    label: string,
+    options: [string],
+    choice: int,
+}
+
+// A Study, Series or Frame of Reference UID of the set that loaded files
+// outside it hold too: the box *Also give the N other loaded files with this
+// … UID the new UID*, unticked by default.
+export struct RegenerateShared {
+    text: string,
+    checked: bool,
+}
+
+// One of the four checkboxes: the box and its label, the whole row a click
+// target.
+component KindCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled(bool);
+
+    height: row.preferred-height;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggled(!root.checked);
+    }
+
+    row := HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+
+            CheckBox {
+                checked: root.checked;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// The *Regenerate UIDs* dialog (Dialogs and states page, *Regenerate UIDs*;
+// 6.1, 6.5), opened by Tools › Regenerate UIDs… or a tree row's context
+// menu, on a patient, study, series or the files selected. Drawn as the
+// board's card: `panel` background, 1 px `line2` border, 10 px radius, 16 px
+// padding, 10 px between rows. Top to bottom: the title; the muted scope
+// line; the four checkboxes, two per row; the muted note on references and
+// Media Storage SOP Instance UID; the warning box on files outside the
+// workspace with the link *Add a folder first…*; a checkbox for each UID
+// loaded files outside the set share, and a warning for each one unticked; the duplicate block (1 px
+// `line` border, 6 px radius) when files share a SOP Instance UID, with one
+// list per reference; the muted DICOMDIR and zip notes; the dry run, once
+// asked for; and *Cancel*, *Dry run* and *Add to pending changes* (primary,
+// last). The body scrolls, so the card fits the 1024 × 700 window.
+//
+// Rust works out everything shown (`src/regenerate_uids.rs`). Nothing is
+// staged until *Add to pending changes*; nothing is written to disk.
+export component RegenerateUidsPanel inherits Rectangle {
+    in property <string> scope;
+    in property <bool> study;
+    in property <bool> series;
+    in property <bool> sop;
+    in property <bool> frame;
+    in property <string> follow-note;
+    in property <string> unloaded-warning;
+    in property <string> add-folder-text;
+    in property <string> pick-note;
+    in property <[RegenerateShared]> shared;
+    // One per shared UID whose box is unticked.
+    in property <[string]> kept-notes;
+    in property <[RegenerateDuplicate]> duplicates;
+    in property <[RegenerateReference]> references;
+    in property <string> dicomdir-note;
+    in property <[string]> zip-notes;
+    in property <bool> can-confirm;
+    // Why the last regeneration was refused; empty when it was not.
+    in property <string> error;
+    in property <bool> dry-shown;
+    in property <string> dry-status;
+    in property <int> dry-files-written;
+    in property <int> dry-tags-changed;
+    in property <int> dry-stale-count;
+    in property <[DryRunRow]> dry-rows;
+    // The most the card may take, so it fits the window.
+    in property <length> max-body-height: 480px;
+
+    // Checkbox `index` (0 Study, 1 Series, 2 SOP Instance, 3 Frame of
+    // Reference) is now `on`.
+    callback kind-toggled(int, bool);
+    // Reference `index`'s list now has entry `choice` chosen.
+    callback picked(int, int);
+    // Shared UID `index`'s box is now `on`.
+    callback share-toggled(int, bool);
+    callback add-folder();
+    callback dry-run();
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Regenerate UIDs";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Regenerate UIDs";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.scope;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-label: "Regenerate scope";
+            accessible-value: self.text;
+        }
+
+        scroll := ScrollView {
+            height: min(body.preferred-height, root.max-body-height);
+            content-width: self.visible-width;
+            content-height: body.preferred-height;
+
+            body := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: scroll.visible-width;
+                spacing: 10px;
+
+                GridLayout {
+                    spacing-horizontal: 16px;
+                    spacing-vertical: 8px;
+
+                    Row {
+                        KindCheck {
+                            text: "Study Instance UID";
+                            checked: root.study;
+                            toggled(on) => {
+                                root.kind-toggled(0, on);
+                            }
+                        }
+
+                        KindCheck {
+                            text: "Series Instance UIDs";
+                            checked: root.series;
+                            toggled(on) => {
+                                root.kind-toggled(1, on);
+                            }
+                        }
+                    }
+
+                    Row {
+                        KindCheck {
+                            text: "SOP Instance UIDs";
+                            checked: root.sop;
+                            toggled(on) => {
+                                root.kind-toggled(2, on);
+                            }
+                        }
+
+                        KindCheck {
+                            text: "Frame of Reference UID";
+                            checked: root.frame;
+                            toggled(on) => {
+                                root.kind-toggled(3, on);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.follow-note;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Note";
+                    accessible-value: self.text;
+                }
+
+                // Files outside the workspace (6.5), and the link that adds a
+                // folder first.
+                Rectangle {
+                    background: Tokens.warnbg;
+                    border-color: Tokens.warnline;
+                    border-width: 1px;
+                    border-radius: 6px;
+                    accessible-role: none;
+
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 2px;
+
+                        Text {
+                            text: root.unloaded-warning;
+                            color: Tokens.warn;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-label: "Files not loaded";
+                            accessible-value: self.text;
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+
+                            Text {
+                                text: root.add-folder-text;
+                                color: Tokens.warn;
+                                font-size: Tokens.small-size;
+                                accessible-role: button;
+                                accessible-label: root.add-folder-text;
+                                accessible-action-default => {
+                                    root.add-folder();
+                                }
+
+                                Rectangle {
+                                    y: parent.height - 1px;
+                                    height: 1px;
+                                    background: Tokens.warn;
+                                }
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.add-folder();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Study, Series and Frame of Reference UIDs loaded files outside
+                // the set hold too (6.5).
+                for item[i] in root.shared: KindCheck {
+                    text: item.text;
+                    checked: item.checked;
+                    toggled(on) => {
+                        root.share-toggled(i, on);
+                    }
+                }
+
+                for note in root.kept-notes: Rectangle {
+                    background: Tokens.warnbg;
+                    border-color: Tokens.warnline;
+                    border-width: 1px;
+                    border-radius: 6px;
+                    accessible-role: none;
+
+                    VerticalLayout {
+                        padding: 8px;
+
+                        Text {
+                            text: note;
+                            color: Tokens.warn;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-label: "Old UID kept";
+                            accessible-value: note;
+                        }
+                    }
+                }
+
+                // The duplicate block (6.5, 2.7): one per shared SOP Instance
+                // UID, a list per reference to it.
+                for group[g] in root.duplicates: Rectangle {
+                    border-color: Tokens.line;
+                    border-width: 1px;
+                    border-radius: 6px;
+                    accessible-role: groupbox;
+                    accessible-label: group.heading;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+
+                            Text {
+                                text: group.heading;
+                                color: Tokens.fg;
+                                font-weight: 600;
+                                font-size: Tokens.small-size;
+                                accessible-label: "Duplicate heading";
+                                accessible-value: self.text;
+                            }
+
+                            Text {
+                                text: group.uid;
+                                color: Tokens.fg;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                accessible-label: "Shared UID";
+                                accessible-value: self.text;
+                            }
+                        }
+
+                        Text {
+                            text: root.pick-note;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
+
+                        for reference[r] in root.references: HorizontalLayout {
+                            visible: reference.group == g;
+                            height: reference.group == g ? self.preferred-height : 0px;
+                            spacing: 8px;
+
+                            Text {
+                                text: reference.label;
+                                color: Tokens.fg;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                accessible-role: none;
+                            }
+
+                            ComboBox {
+                                width: 55%;
+                                model: reference.options;
+                                current-index: reference.choice;
+                                accessible-label: reference.label;
+                                selected => {
+                                    root.picked(r, self.current-index);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.dicomdir-note != "": Text {
+                    text: root.dicomdir-note;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "DICOMDIR note";
+                    accessible-value: self.text;
+                }
+
+                for note in root.zip-notes: Text {
+                    text: note;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Zip note";
+                    accessible-value: note;
+                }
+
+                if root.dry-shown: DryRunColumn {
+                    border-radius: 6px;
+                    status: root.dry-status;
+                    files-written: root.dry-files-written;
+                    tags-changed: root.dry-tags-changed;
+                    stale-count: root.dry-stale-count;
+                    rows: root.dry-rows;
+                    stale-notes: [];
+                    agent-note: "";
+                    undo-note: "A dry run: nothing is staged or written.";
+                }
+            }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Regenerate UIDs error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: "Dry run";
+                enabled: root.can-confirm;
+                clicked => {
+                    root.dry-run();
+                }
+            }
+
+            CardButton {
+                text: "Add to pending changes";
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

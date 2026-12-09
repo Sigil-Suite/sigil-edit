@@ -1,0 +1,1048 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The Find in all files view (Find in all files page; requirement 3.7). It
+// replaces the Workspace's top row, view row and panels until *← Tags*.
+// From top to bottom: the search header on `panel`, with the search row and
+// the options row; the body, a 260 px filter panel and the results (at
+// least 420 px), which never wrap (1.13). Rust searches, groups and filters
+// (`src/find_view.rs`) and lists the rows; this file only draws them. Every
+// colour comes from `Tokens`, in the theme in effect (1.12).
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { ShellButton } from "controls.slint";
+
+// A *Match in* pill or a match option, for `toggle-option`.
+export enum FindOption { tag-numbers, keywords, values, private-tags, match-case, whole-word, regex }
+
+// The *Group by* segments.
+export enum FindGroupBy { value, series, file }
+
+// A results row: a group, or a file (or, grouped by file, a match) beneath
+// an open group.
+export enum FindRowKind { group, child }
+
+// One results row on screen, as Rust lists them.
+export struct FindRow {
+    // The row's place in the list, passed back on a click.
+    index: int,
+    kind: FindRowKind,
+    // Whether its checkbox is ticked: all of its matches are selected.
+    checked: bool,
+    // A group's caret: ▾ open, ▸ closed.
+    open: bool,
+    // *VALUE*: the value, *(empty)*, a file name or a match.
+    value: string,
+    // *FILES*: how many files; empty for a child.
+    files: string,
+    // *MODALITY*; empty for a child.
+    modality: string,
+    // *SERIES*: the study and series, or a file's place in its series.
+    series: string,
+    // A match in it has a pending edit: `warnbg` fill.
+    pending: bool,
+}
+
+// What a filter panel row is.
+export enum FindFilterKind { heading, option }
+
+// One filter panel row: a group's heading, or a checkbox with its count.
+export struct FindFilterOption {
+    kind: FindFilterKind,
+    // The group (0 modality, 1 study, 2 VR, 3 state) and the option's place
+    // in it, passed back when it is ticked or unticked.
+    group: int,
+    index: int,
+    label: string,
+    // The count of matches it covers, grouped by thousands.
+    count: string,
+    ticked: bool,
+}
+
+// A checkbox drawn from `Tokens`: 14 px, `accent` when ticked. Compare files
+// draws its *Differences only* with it too.
+export component CheckBox inherits Rectangle {
+    in property <bool> checked;
+
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: root.checked ? Tokens.accent : Tokens.line2;
+    background: root.checked ? Tokens.accent : Tokens.panel;
+
+    if root.checked: Path {
+        width: 10px;
+        height: 10px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.onaccent;
+        stroke-width: 2px;
+        commands: "M 2.5 6.2 L 5 8.7 L 9.5 3.5";
+    }
+}
+
+// A toggle button of the search row: *Aa*, *ab* or *.\**, with its tooltip.
+// The *Find and replace* dialog draws its match options with it too.
+export component OptionToggle inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip;
+    in property <bool> on;
+
+    callback toggled();
+
+    width: 36px;
+    height: 30px;
+    background: root.on ? Tokens.accentbg : (touch.has-hover ? Tokens.bg : transparent);
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        root.toggled();
+    }
+
+    Text {
+        text: root.text;
+        color: root.on ? Tokens.accent : Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.toggled();
+        }
+    }
+
+    if touch.has-hover: Rectangle {
+        x: root.width - self.width;
+        y: root.height + 4px;
+        width: tip.preferred-width + 12px;
+        height: tip.preferred-height + 8px;
+        background: Tokens.raised;
+        border-color: Tokens.line2;
+        border-width: 1px;
+        border-radius: 4px;
+
+        tip := Text {
+            text: root.tooltip;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            accessible-role: none;
+        }
+    }
+}
+
+// A *Match in* pill: fully rounded; on, an `accent` border, `accentbg` fill
+// and `accent` text.
+export component Pill inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+
+    callback toggled();
+
+    height: 24px;
+    min-width: label.preferred-width + 22px;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: root.on ? Tokens.accent : Tokens.line2;
+    background: root.on ? Tokens.accentbg : (touch.has-hover ? Tokens.bg : transparent);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        root.toggled();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.on ? Tokens.accent : Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// One segment of *Group by*.
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+
+    callback chosen-clicked();
+
+    min-width: label.preferred-width + 20px;
+    background: root.chosen ? Tokens.accentbg : (touch.has-hover ? Tokens.bg : transparent);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => {
+        root.chosen-clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.chosen ? Tokens.accent : Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.chosen-clicked();
+        }
+    }
+}
+
+// A small primary button: `accent` fill and `onaccent` text; disabled, on
+// `line2` with muted text, ignoring clicks.
+component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    height: 28px;
+    min-width: label.preferred-width + 24px;
+    border-radius: 6px;
+    background: !root.enabled ? Tokens.line2 : touch.has-hover ? Tokens.accenthover : Tokens.accent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.enabled ? Tokens.onaccent : Tokens.muted;
+        font-size: Tokens.small-size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// The results columns' widths. *VALUE* and *SERIES* share what is left.
+global FindColumns {
+    out property <length> check: 36px;
+    out property <length> files: 72px;
+    out property <length> modality: 110px;
+    out property <length> pad: 12px;
+    out property <length> gap: 12px;
+}
+
+// A results cell, cut with an ellipsis.
+component Cell inherits Text {
+    color: Tokens.fg;
+    font-size: Tokens.small-size;
+    vertical-alignment: center;
+    overflow: elide;
+    min-width: 0;
+    accessible-role: none;
+}
+
+// One results row. A group row is 30 px in mono `fg` with a caret; a child
+// row is 28 px, smaller and muted. Selected rows have the `accentbg2` fill,
+// pending ones `warnbg`.
+component FindRowView inherits Rectangle {
+    in property <FindRow> data;
+
+    callback checked();
+    callback caret();
+    callback double-clicked();
+
+    property <bool> is-group: root.data.kind == FindRowKind.group;
+
+    height: root.is-group ? 30px : 28px;
+    background: root.data.pending ? Tokens.warnbg : root.data.checked ? Tokens.accentbg2 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.value;
+    accessible-description: root.data.series;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.data.checked;
+
+    TouchArea {
+        clicked => {
+            if root.is-group {
+                root.caret();
+            }
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-right: FindColumns.pad;
+        spacing: FindColumns.gap;
+
+        // The checkbox, named *Select value*.
+        Rectangle {
+            width: FindColumns.check;
+            accessible-role: checkbox;
+            accessible-label: "Select value";
+            accessible-description: root.data.value;
+            accessible-checkable: true;
+            accessible-checked: root.data.checked;
+            accessible-action-default => {
+                root.checked();
+            }
+
+            CheckBox {
+                x: FindColumns.pad + 2px;
+                checked: root.data.checked;
+            }
+
+            TouchArea {
+                clicked => {
+                    root.checked();
+                }
+            }
+        }
+
+        // *VALUE*: a group's caret, then its value in mono.
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+            spacing: 6px;
+            padding-left: root.is-group ? 0px : 20px;
+
+            if root.is-group: Rectangle {
+                width: 10px;
+                accessible-role: button;
+                accessible-label: (root.data.open ? "Collapse " : "Expand ") + root.data.value;
+                accessible-action-default => {
+                    root.caret();
+                }
+
+                Path {
+                    width: 8px;
+                    height: 8px;
+                    viewbox-width: 8;
+                    viewbox-height: 8;
+                    fill: Tokens.muted;
+                    commands: root.data.open ? "M 0.5 2 L 7.5 2 L 4 6.5 Z" : "M 2 0.5 L 6.5 4 L 2 7.5 Z";
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.caret();
+                    }
+                }
+            }
+
+            Cell {
+                horizontal-stretch: 1;
+                text: root.data.value;
+                color: root.is-group ? Tokens.fg : Tokens.muted;
+                font-family: Tokens.mono-font;
+                font-size: root.is-group ? Tokens.small-size : 11px;
+            }
+        }
+
+        Cell {
+            width: FindColumns.files;
+            text: root.data.files;
+            font-family: Tokens.mono-font;
+        }
+
+        Cell {
+            width: FindColumns.modality;
+            text: root.data.modality;
+            color: Tokens.muted;
+        }
+
+        Cell {
+            horizontal-stretch: 1;
+            text: root.data.series;
+            color: root.data.pending ? Tokens.warn : Tokens.muted;
+            font-size: root.is-group ? Tokens.small-size : 11px;
+        }
+    }
+
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+// One filter panel row: a heading in capitals, or a checkbox with its
+// label and, at the right in mono, its count.
+component FilterRow inherits Rectangle {
+    in property <FindFilterOption> data;
+
+    callback toggled();
+
+    property <bool> is-heading: root.data.kind == FindFilterKind.heading;
+
+    height: root.is-heading ? 32px : 26px;
+
+    if root.is-heading: Text {
+        x: 14px;
+        y: 12px;
+        width: root.width - 28px;
+        height: 20px;
+        text: root.data.label;
+        color: Tokens.muted;
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: text;
+        accessible-label: root.data.label;
+    }
+
+    if !root.is-heading: Rectangle {
+        accessible-role: checkbox;
+        accessible-label: root.data.label;
+        accessible-value: root.data.count;
+        accessible-checkable: true;
+        accessible-checked: root.data.ticked;
+        accessible-action-default => {
+            root.toggled();
+        }
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 10px;
+
+            VerticalLayout {
+                alignment: center;
+
+                CheckBox {
+                    checked: root.data.ticked;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0;
+                text: root.data.label;
+                color: Tokens.fg;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.data.count;
+                color: Tokens.muted;
+                font-family: Tokens.mono-font;
+                font-size: 11px;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                accessible-role: none;
+            }
+        }
+
+        TouchArea {
+            clicked => {
+                root.toggled();
+            }
+        }
+    }
+}
+
+// The view. Rust sets what it shows and handles every callback.
+export component FindView inherits Rectangle {
+    // The *Match in* pills and match options, as the query has them.
+    in property <bool> tag-numbers: true;
+    in property <bool> keywords: true;
+    in property <bool> values: true;
+    in property <bool> private-tags: false;
+    in property <bool> match-case: false;
+    in property <bool> whole-word: false;
+    in property <bool> regex: false;
+    in property <FindGroupBy> group-by: FindGroupBy.value;
+
+    // The results rows on screen and the filter panel's rows.
+    in property <[FindRow]> rows;
+    in property <[FindFilterOption]> filters;
+    // The summary row: the lead in bold, then the counts.
+    in property <string> summary-lead;
+    in property <string> summary-counts;
+    // Shown in place of the table: before a search, with no matches, or an
+    // invalid regular expression (`message-warn`). Empty when there are
+    // results.
+    in property <string> message;
+    in property <bool> message-warn: false;
+    // How many values are selected, for *Edit N selected values…*, and
+    // whether *Export CSV* and *Select in tree* can act.
+    in property <string> edit-label: "Edit 0 selected values…";
+    in property <bool> can-export: false;
+    in property <bool> can-select: false;
+    // Whether *Edit N selected values…* can act: a result that shows is
+    // selected.
+    in property <bool> can-edit: false;
+
+    callback back();
+    callback search(string);
+    callback toggle-option(FindOption);
+    callback choose-group-by(FindGroupBy);
+    callback filter-toggled(int, int);
+    callback clear-filters();
+    callback row-checked(int);
+    callback row-caret(int);
+    callback row-double-clicked(int);
+    callback export-csv();
+    callback select-in-tree();
+    // *Edit N selected values…*: bulk edit on the selected results.
+    callback edit-selected();
+
+    // Puts the focus in the search field.
+    public function focus-search() {
+        input.focus();
+    }
+    // Whether the search field has the focus: it keeps its own editing
+    // shortcuts, such as Ctrl+Z.
+    out property <bool> search-focused: input.has-focus;
+
+    background: Tokens.bg;
+    accessible-role: groupbox;
+    accessible-label: "Find in all files";
+
+    VerticalLayout {
+        // The search header: the search row and the options row.
+        Rectangle {
+            background: Tokens.panel;
+
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    height: 32px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        ShellButton {
+                            text: "← Tags";
+                            height: 30px;
+                            clicked => {
+                                root.back();
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Find in all files";
+                        color: Tokens.fg;
+                        font-size: Tokens.title-size;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: "Find in all files";
+                    }
+
+                    // The search field, with an `accent` border and a
+                    // search icon. Enter searches.
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 160px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Tokens.accent;
+                        background: Tokens.sunk;
+
+                        Path {
+                            x: 10px;
+                            width: 14px;
+                            height: 14px;
+                            viewbox-width: 14;
+                            viewbox-height: 14;
+                            stroke: Tokens.muted;
+                            stroke-width: 1.5px;
+                            commands: "M 9.5 5.75 A 3.75 3.75 0 1 1 2 5.75 A 3.75 3.75 0 1 1 9.5 5.75 Z M 8.5 8.5 L 12.5 12.5";
+                        }
+
+                        if input.text == "": Text {
+                            x: 32px;
+                            width: parent.width - 40px;
+                            height: parent.height;
+                            text: "Tag number, keyword or value";
+                            color: Tokens.muted;
+                            font-size: Tokens.body-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        input := TextInput {
+                            x: 32px;
+                            width: parent.width - 40px;
+                            height: parent.height;
+                            color: Tokens.fg;
+                            selection-background-color: Tokens.accentbg;
+                            selection-foreground-color: Tokens.fg;
+                            font-size: Tokens.body-size;
+                            vertical-alignment: center;
+                            single-line: true;
+                            accessible-role: text-input;
+                            accessible-label: "Search all open files";
+                            accessible-value: self.text;
+                            accepted => {
+                                root.search(self.text);
+                            }
+                        }
+                    }
+
+                    // The match options, one group.
+                    Rectangle {
+                        width: 3 * 36px + 2px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Tokens.line2;
+                        clip: true;
+                        accessible-role: groupbox;
+                        accessible-label: "Match options";
+
+                        HorizontalLayout {
+                            padding: 1px;
+
+                            OptionToggle {
+                                text: "Aa";
+                                tooltip: "Match case";
+                                on: root.match-case;
+                                toggled => {
+                                    root.toggle-option(FindOption.match-case);
+                                }
+                            }
+
+                            OptionToggle {
+                                text: "ab";
+                                tooltip: "Whole word";
+                                on: root.whole-word;
+                                toggled => {
+                                    root.toggle-option(FindOption.whole-word);
+                                }
+                            }
+
+                            OptionToggle {
+                                text: ".*";
+                                tooltip: "Regular expression";
+                                on: root.regex;
+                                toggled => {
+                                    root.toggle-option(FindOption.regex);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    height: 28px;
+
+                    Text {
+                        text: "Match in";
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Pill {
+                            text: "Tag numbers";
+                            on: root.tag-numbers;
+                            toggled => {
+                                root.toggle-option(FindOption.tag-numbers);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Pill {
+                            text: "Keywords";
+                            on: root.keywords;
+                            toggled => {
+                                root.toggle-option(FindOption.keywords);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Pill {
+                            text: "Values";
+                            on: root.values;
+                            toggled => {
+                                root.toggle-option(FindOption.values);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Pill {
+                            text: "Private tags";
+                            on: root.private-tags;
+                            toggled => {
+                                root.toggle-option(FindOption.private-tags);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 12px;
+                    }
+
+                    Text {
+                        text: "Group by";
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                    }
+
+                    // *Group by*: one segment always chosen.
+                    VerticalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Tokens.line2;
+                            clip: true;
+                            accessible-role: groupbox;
+                            accessible-label: "Group results";
+
+                            HorizontalLayout {
+                                padding: 1px;
+
+                                Segment {
+                                    text: "Value";
+                                    chosen: root.group-by == FindGroupBy.value;
+                                    chosen-clicked => {
+                                        root.choose-group-by(FindGroupBy.value);
+                                    }
+                                }
+
+                                Segment {
+                                    text: "Series";
+                                    chosen: root.group-by == FindGroupBy.series;
+                                    chosen-clicked => {
+                                        root.choose-group-by(FindGroupBy.series);
+                                    }
+                                }
+
+                                Segment {
+                                    text: "File";
+                                    chosen: root.group-by == FindGroupBy.file;
+                                    chosen-clicked => {
+                                        root.choose-group-by(FindGroupBy.file);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // The filter panel, 260 px.
+            Rectangle {
+                width: 260px;
+                background: Tokens.panel;
+                accessible-role: groupbox;
+                accessible-label: "Filters";
+
+                VerticalLayout {
+                    padding-bottom: 12px;
+
+                    ListView {
+                        vertical-stretch: 1;
+
+                        for option in root.filters: FilterRow {
+                            data: option;
+                            toggled => {
+                                root.filter-toggled(option.group, option.index);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-top: 8px;
+                        alignment: start;
+
+                        ShellButton {
+                            text: "Clear filters";
+                            height: 28px;
+                            clicked => {
+                                root.clear-filters();
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Tokens.line;
+                }
+            }
+
+            // The results, at least 420 px.
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 420px;
+                background: Tokens.panel;
+                clip: true;
+
+                VerticalLayout {
+                    // The summary row and its buttons.
+                    Rectangle {
+                        height: 48px;
+                        background: Tokens.bg;
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                accessible-role: text;
+                                accessible-label: root.summary-lead == "" ? "" : root.summary-lead + " · " + root.summary-counts;
+
+                                HorizontalLayout {
+                                    Text {
+                                        text: root.summary-lead;
+                                        color: Tokens.fg;
+                                        font-size: Tokens.small-size;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        min-width: 0;
+                                        horizontal-stretch: 0;
+                                        accessible-role: none;
+                                    }
+
+                                    Text {
+                                        text: root.summary-lead == "" ? "" : " · " + root.summary-counts;
+                                        color: Tokens.fg;
+                                        font-size: Tokens.small-size;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        min-width: 0;
+                                        horizontal-stretch: 1;
+                                        accessible-role: none;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                ShellButton {
+                                    text: "Export CSV";
+                                    height: 28px;
+                                    enabled: root.can-export;
+                                    clicked => {
+                                        root.export-csv();
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                ShellButton {
+                                    text: "Select in tree";
+                                    height: 28px;
+                                    enabled: root.can-select;
+                                    clicked => {
+                                        root.select-in-tree();
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                PrimaryButton {
+                                    text: root.edit-label;
+                                    enabled: root.can-edit;
+                                    clicked => {
+                                        root.edit-selected();
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Tokens.line;
+                        }
+                    }
+
+                    // The table: its header stays in place while the rows
+                    // scroll.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        accessible-role: AccessibleRole.list;
+                        accessible-label: "Search results";
+
+                        VerticalLayout {
+                            Rectangle {
+                                height: 28px;
+                                accessible-role: none;
+
+                                HorizontalLayout {
+                                    padding-left: FindColumns.check;
+                                    padding-right: FindColumns.pad;
+                                    spacing: FindColumns.gap;
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        text: "VALUE";
+                                        color: Tokens.muted;
+                                        font-size: Tokens.heading-size;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        accessible-label: "Value";
+                                    }
+
+                                    Text {
+                                        width: FindColumns.files;
+                                        text: "FILES";
+                                        color: Tokens.muted;
+                                        font-size: Tokens.heading-size;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        accessible-label: "Files";
+                                    }
+
+                                    Text {
+                                        width: FindColumns.modality;
+                                        text: "MODALITY";
+                                        color: Tokens.muted;
+                                        font-size: Tokens.heading-size;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        accessible-label: "Modality";
+                                    }
+
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0;
+                                        text: "SERIES";
+                                        color: Tokens.muted;
+                                        font-size: Tokens.heading-size;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        accessible-label: "Series";
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: parent.height - 1px;
+                                    height: 1px;
+                                    background: Tokens.line;
+                                }
+                            }
+
+                            Rectangle {
+                                vertical-stretch: 1;
+
+                                ListView {
+                                    width: parent.width;
+                                    height: parent.height;
+
+                                    for row in root.rows: FindRowView {
+                                        data: row;
+                                        checked => {
+                                            root.row-checked(row.index);
+                                        }
+                                        caret => {
+                                            root.row-caret(row.index);
+                                        }
+                                        double-clicked => {
+                                            root.row-double-clicked(row.index);
+                                        }
+                                    }
+                                }
+
+                                // Before a search, with no matches, or an
+                                // invalid regular expression.
+                                if root.message != "": Rectangle {
+                                    background: Tokens.panel;
+
+                                    TouchArea { }
+
+                                    Text {
+                                        x: 16px;
+                                        width: parent.width - 32px;
+                                        height: parent.height;
+                                        text: root.message;
+                                        color: root.message-warn ? Tokens.warn : Tokens.muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        accessible-role: text;
+                                        accessible-label: root.message;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

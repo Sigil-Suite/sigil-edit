@@ -1,0 +1,62 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+
+// The top row's search field (Workspace page, Top row; 3.3): 240 px wide,
+// named *Search tags*, with the placeholder *Search tag, keyword or value
+// Ctrl+F* while it is empty. Every keystroke raises `edited` with the text,
+// and Rust filters the tag tree. Drawn from `Tokens` rather than with
+// std-widgets' LineEdit, which takes its colours from `Palette`.
+export component SearchField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+
+    callback edited(string);
+
+    // Whether the field has the focus: it keeps its own editing shortcuts,
+    // such as Ctrl+Z.
+    out property <bool> focused: input.has-focus;
+
+    // Puts the focus in the field: Edit › Search Tags (Ctrl+F).
+    public function focus-field() {
+        input.focus();
+    }
+
+    width: 240px;
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: input.has-focus ? Tokens.accent : Tokens.line2;
+    background: Tokens.sunk;
+
+    // Under the input, so the caret draws over it.
+    if input.text == "": Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: "Search tag, keyword or value  Ctrl+F";
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Tokens.fg;
+        selection-background-color: Tokens.accentbg;
+        selection-foreground-color: Tokens.fg;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-role: text-input;
+        accessible-label: "Search tags";
+        accessible-value: self.text;
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}

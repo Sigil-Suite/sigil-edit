@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sigiledit-dicom",
+    "crates/sigiledit-standard",
+    "crates/sigiledit-model",
+    "crates/sigiledit-save",
+    "crates/sigiledit-render",
+    "crates/sigiledit-mcp",
+    "crates/sigiledit",
+    "crates/web-smoke",
+    "tools/icon-gen",
+    "tools/installer-meta",
+    "tools/macos-bundle",
+    "tools/repo-rules",
+    "tools/standard-extract",
+    "tools/test-corpus",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+# Lints shared by the crates. The app crate keeps its own copy, with
+# `unsafe_code` denied rather than forbidden: Slint's generated code allows it.
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+# Third-party crates are optimised a little in dev and test builds (the test
+# profile inherits dev); the workspace's own crates are not. The tests drive
+# the app's window through Slint, whose unoptimised layout and property code
+# took most of their time: optimised, sigiledit's unit tests ran about ten
+# times faster, and a cold build took no longer. Debug assertions and
+# overflow checks stay on, so the crates behave as in any dev build.
+[profile.dev.package."*"]
+opt-level = 1

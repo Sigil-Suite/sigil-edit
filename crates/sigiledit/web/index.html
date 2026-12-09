@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+-->
+<!--
+  The web build's page (requirement 1.3). `ci/web/package.sh` copies it
+  beside the JavaScript glue, the WebAssembly and the icons; together they
+  are static files, served as they are, with no server code. The policy
+  below lets the page load only its own files, and connect to nothing but
+  its own origin, which it does only to fetch the WebAssembly: no request
+  carries file content.
+
+  It holds both things the page can show (requirement 1.4): the editor's
+  canvas, and the unsupported-browser page, hidden until `start.js` finds
+  the browser lacks the File System Access API. The links leave the page;
+  nothing on it opens the editor. A browser with JavaScript turned off
+  never runs `start.js`, and shows the page's `<noscript>` copy instead,
+  with the same text and the same link targets as `unsupported.js` sets (a
+  unit test in `src/web_support.rs` keeps the two the same).
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#800080">
+    <title>Sigil Edit</title>
+    <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+    <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="manifest" href="site.webmanifest">
+    <style>
+      html, body {
+        margin: 0;
+        min-height: 100%;
+        background: Canvas;
+      }
+      /* The editor fills the window and draws everything on its canvas. */
+      html.editor, html.editor body {
+        height: 100%;
+        overflow: hidden;
+      }
+      canvas {
+        display: none;
+      }
+      html.editor canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        outline: none;
+      }
+
+      /* The unsupported-browser page (design page "Unsupported browser"),
+         in the colours of ui/tokens.slint. No font is fetched: IBM Plex
+         Sans shows where it is installed. */
+      .unsupported {
+        --bg: #F4F4F5;
+        --panel: #FFFFFF;
+        --line2: #8C8C97;
+        --fg: #1C1C1E;
+        --muted: #5C5C63;
+        --accent: #800080;
+        --accenthover: #5E005E;
+      }
+      @media (prefers-color-scheme: dark) {
+        .unsupported {
+          --bg: #161617;
+          --panel: #1F1F21;
+          --line2: #6F6F79;
+          --fg: #EDEDEF;
+          --muted: #A6A6AD;
+          --accent: #DB8FDB;
+          --accenthover: #E9B5E9;
+        }
+      }
+      .unsupported {
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 100vh;
+        padding: 32px 24px;
+        background: var(--bg);
+        color: var(--fg);
+        font: 15px/1.5 "IBM Plex Sans", system-ui, sans-serif;
+      }
+      .unsupported[hidden] {
+        display: none;
+      }
+      .unsupported .column {
+        width: 100%;
+        max-width: 560px;
+        overflow-wrap: anywhere;
+      }
+      .unsupported .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .unsupported .brand img {
+        width: 36px;
+        height: 36px;
+      }
+      .unsupported h1 {
+        margin: 20px 0 16px;
+        font-size: 28px;
+        font-weight: 600;
+        line-height: 1.25;
+      }
+      .unsupported .muted {
+        color: var(--muted);
+      }
+      .unsupported .explanation {
+        margin: 0 0 20px;
+      }
+      .unsupported .cards {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .unsupported .card {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 14px 16px;
+        border: 1px solid var(--line2);
+        border-radius: 10px;
+        background: var(--panel);
+        color: var(--fg);
+        text-decoration: none;
+      }
+      .unsupported .card:hover {
+        border-color: var(--accent);
+      }
+      .unsupported a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .unsupported .card .text {
+        flex: 1;
+        min-width: 0;
+      }
+      .unsupported .card .title {
+        display: block;
+        font-weight: 600;
+      }
+      .unsupported .card .line {
+        display: block;
+        font-size: 13px;
+      }
+      .unsupported .card .arrow {
+        color: var(--accent);
+      }
+      .unsupported footer {
+        margin-top: 20px;
+        font-size: 13px;
+      }
+      .unsupported footer a {
+        color: var(--accent);
+      }
+      .unsupported footer a:hover {
+        color: var(--accenthover);
+      }
+    </style>
+    <script type="module" src="start.js"></script>
+  </head>
+  <body>
+    <!-- Slint draws the app on the canvas with this id; nothing shows until
+         the WebAssembly has loaded. -->
+    <canvas id="canvas"></canvas>
+
+    <!-- The unsupported-browser page (requirement 1.4). `unsupported.js`
+         sets its links' targets and shows it. -->
+    <main id="unsupported" class="unsupported" hidden>
+      <div class="column">
+        <div class="brand">
+          <img src="icon-192.png" alt="">
+          <span>SigilEdit</span>
+        </div>
+        <h1>This browser can't open and save your files</h1>
+        <p class="explanation muted">SigilEdit on the web needs the File System Access feature, which this browser doesn't provide. Nothing has been loaded and no files have been read.</p>
+        <ul class="cards">
+          <li>
+            <a class="card" data-link="desktop">
+              <span class="text">
+                <span class="title">Download SigilEdit for Mac or Windows</span>
+                <span class="line muted">Works with local files, no browser needed</span>
+              </span>
+              <span class="arrow" aria-hidden="true">→</span>
+            </a>
+          </li>
+          <li>
+            <a class="card" data-link="chrome">
+              <span class="text">
+                <span class="title">Get Google Chrome</span>
+                <span class="line muted">Then open this page in Chrome</span>
+              </span>
+              <span class="arrow" aria-hidden="true">→</span>
+            </a>
+          </li>
+          <li>
+            <a class="card" data-link="edge">
+              <span class="text">
+                <span class="title">Get Microsoft Edge</span>
+                <span class="line muted">Then open this page in Edge</span>
+              </span>
+              <span class="arrow" aria-hidden="true">→</span>
+            </a>
+          </li>
+        </ul>
+        <footer class="muted">Not for clinical use. <a data-link="statement">Read the statement</a></footer>
+      </div>
+    </main>
+
+    <!-- The same page, for a browser with JavaScript turned off, which
+         never runs `start.js`. Its link targets are those of `LINKS` in
+         `unsupported.js`. -->
+    <noscript>
+      <main class="unsupported">
+        <div class="column">
+          <div class="brand">
+            <img src="icon-192.png" alt="">
+            <span>SigilEdit</span>
+          </div>
+          <h1>This browser can't open and save your files</h1>
+          <p class="explanation muted">SigilEdit on the web needs the File System Access feature, which this browser doesn't provide. Nothing has been loaded and no files have been read.</p>
+          <ul class="cards">
+            <li>
+              <a class="card" data-link="desktop" href="https://sigil-suite.com/sigiledit/" rel="noopener noreferrer">
+                <span class="text">
+                  <span class="title">Download SigilEdit for Mac or Windows</span>
+                  <span class="line muted">Works with local files, no browser needed</span>
+                </span>
+                <span class="arrow" aria-hidden="true">→</span>
+              </a>
+            </li>
+            <li>
+              <a class="card" data-link="chrome" href="https://www.google.com/chrome/" rel="noopener noreferrer">
+                <span class="text">
+                  <span class="title">Get Google Chrome</span>
+                  <span class="line muted">Then open this page in Chrome</span>
+                </span>
+                <span class="arrow" aria-hidden="true">→</span>
+              </a>
+            </li>
+            <li>
+              <a class="card" data-link="edge" href="https://www.microsoft.com/edge" rel="noopener noreferrer">
+                <span class="text">
+                  <span class="title">Get Microsoft Edge</span>
+                  <span class="line muted">Then open this page in Edge</span>
+                </span>
+                <span class="arrow" aria-hidden="true">→</span>
+              </a>
+            </li>
+          </ul>
+          <footer class="muted">Not for clinical use. <a data-link="statement" href="https://sigil-suite.com/sigiledit/#not-for-clinical-use" rel="noopener noreferrer">Read the statement</a></footer>
+        </div>
+      </main>
+    </noscript>
+  </body>
+</html>

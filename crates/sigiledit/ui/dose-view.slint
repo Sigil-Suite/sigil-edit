@@ -1,0 +1,111 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// One field of the dose view, as Rust lists them (`src/dose_view.rs`).
+export struct DoseField {
+    label: string,
+    value: string,
+    accessible: string,
+    // Whether the value shows in the error colour: a referenced plan that
+    // is not loaded.
+    error: bool,
+}
+
+// A field row: the label in a muted 140 px column, the value in IBM Plex
+// Mono, each cut with an ellipsis when too long.
+component DoseFieldView inherits HorizontalLayout {
+    in property <DoseField> data;
+
+    height: 24px;
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 8px;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+
+    Text {
+        width: 140px;
+        text: root.data.label;
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0;
+        text: root.data.value;
+        color: root.data.error ? Tokens.err : Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// The dose view (requirement 5.3), read-only, in the panel frame of the RT
+// views page: `panel`, a `line` border and a 10 px radius; a header with
+// the title and one muted line. Its fields scroll in the view's share of
+// the inspector. It has no edit controls and no selection.
+export component DoseView inherits Rectangle {
+    // *RTDOSE · <name>*.
+    in property <string> subtitle;
+    in property <[DoseField]> fields;
+
+    background: Tokens.panel;
+    border-color: Tokens.line;
+    border-width: 1px;
+    border-radius: 10px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Dose view";
+
+    VerticalLayout {
+        // The header, with a `line` border under it.
+        Rectangle {
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 2px;
+
+                Text {
+                    text: "Dose view";
+                    color: Tokens.fg;
+                    font-size: Tokens.body-size;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.subtitle;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+
+            for field in root.fields: DoseFieldView {
+                data: field;
+            }
+        }
+    }
+}

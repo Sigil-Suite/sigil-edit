@@ -1,0 +1,346 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The Compare files view (Dialogs and states page, *Compare files*;
+// requirement 3.6). It replaces the Workspace's top row, view row and panels
+// until *← Tags*, as Find in all files does. From top to bottom: the header
+// on `panel`, with *← Tags* and the title, then the header line (the two
+// files, the number of differences and *Differences only*); then the table,
+// with a 1 px `line` border, 6 px radius and no header row. Rust compares
+// the files (`src/compare_view.rs`) and lists the rows; this file only draws
+// them. The view changes nothing. Every colour comes from `Tokens`, in the
+// theme in effect (1.12).
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { ShellButton } from "controls.slint";
+import { CheckBox } from "find-view.slint";
+
+// How a row compares. `added` is only in the second file, `removed` only in
+// the first.
+export enum CompareStatus { same, changed, added, removed }
+
+// How one side's value is drawn: as the tag table draws a Value cell, or
+// *(absent)* when the element is not in that file. *(empty)*, *—* and
+// *(absent)* are in muted italics; a summary is muted.
+export enum CompareValueKind { plain, empty, summary, dash, absent }
+
+// One row on screen, as Rust lists them.
+export struct CompareRow {
+    status: CompareStatus,
+    // The tag, `(gggg,eeee)`.
+    tag: string,
+    // The name with its place in a sequence: *Gantry Angle [beam 1, cp 1]*.
+    name: string,
+    // The first file's value, and the second's.
+    left: string,
+    left-kind: CompareValueKind,
+    right: string,
+    right-kind: CompareValueKind,
+    // The accessible label: the status (*Same*, *Changed*, *Added* or
+    // *Removed*), the tag and name, and both values.
+    accessible: string,
+}
+
+// A value cell, in mono, cut with an ellipsis.
+component ValueCell inherits Text {
+    in property <CompareValueKind> kind;
+
+    color: root.kind == CompareValueKind.plain ? Tokens.fg : Tokens.muted;
+    font-italic: root.kind == CompareValueKind.empty || root.kind == CompareValueKind.dash || root.kind == CompareValueKind.absent;
+    font-family: Tokens.mono-font;
+    vertical-alignment: center;
+    overflow: elide;
+    min-width: 0;
+    horizontal-stretch: 1;
+    accessible-role: none;
+}
+
+// The 14 px glyph before the tag: `+` in `ok` for added, `−` in `err` for
+// removed, `≠` in `warn` for changed; none for a row that is the same. Drawn
+// as paths, so the glyphs do not depend on the font.
+component StatusGlyph inherits Rectangle {
+    in property <CompareStatus> status;
+
+    width: 14px;
+    height: 14px;
+
+    if root.status == CompareStatus.added: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.ok;
+        stroke-width: 2px;
+        commands: "M 6 1.5 L 6 10.5 M 1.5 6 L 10.5 6";
+    }
+    if root.status == CompareStatus.removed: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.err;
+        stroke-width: 2px;
+        commands: "M 1.5 6 L 10.5 6";
+    }
+    if root.status == CompareStatus.changed: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.warn;
+        stroke-width: 1.6px;
+        commands: "M 1.5 4 L 10.5 4 M 1.5 8 L 10.5 8 M 8 1 L 4 11";
+    }
+}
+
+// One row: at least 30 px high, divided by `line3`. A row that differs has
+// the `warnbg` fill. Columns: the glyph, the tag in `muted2`, the name in
+// sans, then the first and the second file's values in mono.
+component CompareRowView inherits Rectangle {
+    in property <CompareRow> data;
+
+    height: 30px;
+    background: root.data.status == CompareStatus.same ? transparent : Tokens.warnbg;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+
+            StatusGlyph {
+                status: root.data.status;
+            }
+        }
+
+        Text {
+            width: 104px;
+            text: root.data.tag;
+            color: Tokens.muted2;
+            font-family: Tokens.mono-font;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.data.name;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        ValueCell {
+            text: root.data.left;
+            kind: root.data.left-kind;
+        }
+
+        ValueCell {
+            text: root.data.right;
+            kind: root.data.right-kind;
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+export component CompareView inherits Rectangle {
+    // `<name> (<location>) vs <name> (<location>)`.
+    in property <string> header;
+    // *N differences*.
+    in property <string> count;
+    // Shown in place of the table: what to select, or that nothing
+    // differs. Empty when there are rows.
+    in property <string> message;
+    in property <bool> differences-only: true;
+    in property <[CompareRow]> rows;
+
+    callback back();
+    callback toggle-differences-only();
+
+    background: Tokens.bg;
+    accessible-role: groupbox;
+    accessible-label: "Compare files";
+
+    VerticalLayout {
+        Rectangle {
+            background: Tokens.panel;
+
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    height: 32px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        ShellButton {
+                            text: "← Tags";
+                            height: 30px;
+                            clicked => {
+                                root.back();
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Compare files";
+                        color: Tokens.fg;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: "Compare files";
+                    }
+                }
+
+                // The header line, in muted 12 px: the files, the count and
+                // the checkbox. The files' names give way first.
+                if root.header != "": HorizontalLayout {
+                    height: 20px;
+
+                    files := Text {
+                        horizontal-stretch: 1;
+                        min-width: 0;
+                        max-width: self.preferred-width;
+                        text: root.header;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: text;
+                        accessible-label: root.header;
+                    }
+
+                    Text {
+                        text: " · " + root.count + " · ";
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: root.count;
+                    }
+
+                    Rectangle {
+                        width: only.preferred-width;
+                        accessible-role: checkbox;
+                        accessible-label: "Differences only";
+                        accessible-checkable: true;
+                        accessible-checked: root.differences-only;
+                        accessible-action-default => {
+                            root.toggle-differences-only();
+                        }
+
+                        only := HorizontalLayout {
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                CheckBox {
+                                    checked: root.differences-only;
+                                }
+                            }
+
+                            Text {
+                                text: "Differences only";
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+
+                        TouchArea {
+                            clicked => {
+                                root.toggle-differences-only();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        // The table: no header row, the rows virtualized.
+        Rectangle {
+            vertical-stretch: 1;
+
+            Rectangle {
+                x: 16px;
+                y: 12px;
+                width: parent.width - 32px;
+                height: parent.height - 24px;
+                background: Tokens.panel;
+                border-color: Tokens.line;
+                border-width: 1px;
+                border-radius: 6px;
+                clip: true;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Compared elements";
+
+                ListView {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+
+                    for row in root.rows: CompareRowView {
+                        data: row;
+                    }
+                }
+
+                // What to select, or that nothing differs.
+                if root.message != "": Rectangle {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    background: Tokens.panel;
+
+                    TouchArea { }
+
+                    Text {
+                        x: 16px;
+                        width: parent.width - 32px;
+                        height: parent.height;
+                        text: root.message;
+                        color: Tokens.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: root.message;
+                    }
+                }
+            }
+        }
+    }
+}

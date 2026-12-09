@@ -1,0 +1,116 @@
+# The macOS app, after the release builds of every target: joins them into
+# one universal `sigiledit` with `lipo`, generates the `.icns`, assembles
+# `Sigil Edit.app`, puts it in a `.dmg` with an Applications link, checks
+# the `.dmg`, and publishes it as the artifact `sigiledit-macos`. The bare
+# `sigiledit` binaries are not published. Scripts are in ci/macos.
+#
+# Unlike the Windows installer, which packages each target's build inside
+# the job's per-target loop, this runs once per job, after the loop, as the
+# one bundle holds every target.
+#
+# The steps, in order. Those marked (signed) are in the job only on a signed
+# run:
+#   1. Build the unsigned app bundle (build-universal.sh).
+#   2. (signed) Download sigil-developer-id.p12 and sigil-notary-key.p8.
+#   3. (signed) Sign the app with the hardened runtime, notarize it and
+#      staple it (sign-and-notarize.sh).
+#   4. Build the `.dmg` around the app (make-dmg.sh).
+#   5. (signed) Sign, notarize and staple the `.dmg`.
+#   6. (signed) Verify both: `codesign --verify --strict`, `spctl --assess`
+#      and `stapler validate` must pass, or the build fails
+#      (verify-signed.sh).
+#   7. Check the `.dmg` as a user gets it (smoke-bundle.sh).
+#   8. Publish the `.dmg`.
+#
+# `sign` decides, when the template expands, whether the signing steps are
+# in the job at all. ci/templates/desktop-job.yml passes true only on a
+# nightly or manual run of `main`; then, and only then, the job also has the
+# variable group `sigil-signing-macos`. Otherwise the job references neither
+# secure file nor the variable group, and the `.dmg` is built unsigned.
+#
+# A pull request skips every step here, as it skips the release builds (and
+# the macOS job does not run on a pull request at all). No step prints a
+# secret: `APPLE_CERT_PASSWORD` is mapped into the one step that needs it,
+# and the scripts never echo it, never run with `set -x` and dump no
+# environment.
+
+parameters:
+  # The compilation targets whose release builds make the universal binary.
+  - name: targets
+    type: object
+  # Whether to sign: see above.
+  - name: sign
+    type: boolean
+    default: false
+
+steps:
+  - bash: |
+      set -euo pipefail
+      app=$(bash ci/macos/build-universal.sh '$(Build.ArtifactStagingDirectory)/macos' ${{ join(' ', parameters.targets) }} | tee /dev/stderr | tail -n 1)
+      echo "##vso[task.setvariable variable=MACOS_APP]$app"
+    displayName: Build Sigil Edit.app (universal)
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - ${{ if parameters.sign }}:
+      - task: DownloadSecureFile@1
+        name: developerId
+        displayName: Download sigil-developer-id.p12
+        inputs:
+          secureFile: sigil-developer-id.p12
+
+      - task: DownloadSecureFile@1
+        name: notaryKey
+        displayName: Download sigil-notary-key.p8
+        inputs:
+          secureFile: sigil-notary-key.p8
+
+      - bash: bash ci/macos/sign-and-notarize.sh "$MACOS_APP"
+        displayName: Sign, notarize and staple Sigil Edit.app
+        env:
+          CERT_P12_PATH: $(developerId.secureFilePath)
+          NOTARY_KEY_PATH: $(notaryKey.secureFilePath)
+          # Secret: a secret variable reaches a script only when mapped.
+          APPLE_CERT_PASSWORD: $(APPLE_CERT_PASSWORD)
+          APPLE_TEAM_ID: $(APPLE_TEAM_ID)
+          APPLE_NOTARY_KEY_ID: $(APPLE_NOTARY_KEY_ID)
+          APPLE_NOTARY_ISSUER_ID: $(APPLE_NOTARY_ISSUER_ID)
+
+  - bash: |
+      set -euo pipefail
+      dmg=$(bash ci/macos/make-dmg.sh "$MACOS_APP" '$(Build.ArtifactStagingDirectory)/macos/dmg' | tee /dev/stderr | tail -n 1)
+      echo "##vso[task.setvariable variable=MACOS_DMG]$dmg"
+    displayName: Build the .dmg
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - ${{ if parameters.sign }}:
+      - bash: bash ci/macos/sign-and-notarize.sh "$MACOS_DMG"
+        displayName: Sign, notarize and staple the .dmg
+        env:
+          CERT_P12_PATH: $(developerId.secureFilePath)
+          NOTARY_KEY_PATH: $(notaryKey.secureFilePath)
+          # Secret: a secret variable reaches a script only when mapped.
+          APPLE_CERT_PASSWORD: $(APPLE_CERT_PASSWORD)
+          APPLE_TEAM_ID: $(APPLE_TEAM_ID)
+          APPLE_NOTARY_KEY_ID: $(APPLE_NOTARY_KEY_ID)
+          APPLE_NOTARY_ISSUER_ID: $(APPLE_NOTARY_ISSUER_ID)
+
+      - bash: bash ci/macos/verify-signed.sh "$MACOS_APP" "$MACOS_DMG"
+        displayName: Verify the signatures (codesign, spctl, stapler)
+
+  - bash: bash ci/macos/smoke-bundle.sh "$MACOS_DMG"
+    displayName: Check the .dmg
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish the macOS .dmg
+    # Never from a pull request or a factory/* branch.
+    condition: >-
+      and(
+        succeeded(),
+        in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Schedule', 'Manual'),
+        not(startsWith(variables['Build.SourceBranch'], 'refs/heads/factory/'))
+      )
+    inputs:
+      targetPath: $(Build.ArtifactStagingDirectory)/macos/dmg
+      artifact: sigiledit-macos
+      publishLocation: pipeline

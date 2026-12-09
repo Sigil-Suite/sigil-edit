@@ -1,0 +1,98 @@
+[package]
+name = "sigiledit"
+description = "SigilEdit, a local DICOM tag editor with RT-aware graphics. The desktop and web app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The app is the only crate in the workspace that may depend on Slint.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = "1"
+# The workspace of open files and the rules for opening them.
+sigiledit-model = { path = "../sigiledit-model" }
+# The save engine: what a save writes, and writing it (9.1).
+sigiledit-save = { path = "../sigiledit-save" }
+# The DICOM library's writer and reader types, which the web build's files
+# (`src/web_fs.rs`) take to implement the save engine's disk. Also parses
+# the session's files, for what the tag tree end-to-end tests expect.
+sigiledit-dicom = { path = "../sigiledit-dicom" }
+# The bundled DICOM Standard: the edition and the facts the tag info card
+# (3.8) and the Compliance view show. Without its `standard-text` feature,
+# off by default in every build, the release and web builds included.
+sigiledit-standard = { path = "../sigiledit-standard", default-features = false }
+
+# The desktop builds only. The web build opens files another way, so it has
+# no file dialog and no drag and drop from the system.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The native file dialogs of File › Open File…, Open Folder… and Open
+# DICOMDIR….
+rfd = "0.18"
+# Files dropped onto the window: Slint does not report drops from outside the
+# app, so they are read from winit's window events. Outside Slint's semver:
+# keep it on the `slint` version in Cargo.lock.
+slint = { version = "1", features = ["unstable-winit-030"] }
+# Opens the tag info card's links to the Standard in the system browser,
+# when the user clicks one. The app itself makes no network request.
+open = "5"
+# Shows the time SigilEdit closed in the *Recover unsaved edits* dialog
+# (9.7) in local time, which the standard library cannot do. Already in the
+# build through Slint.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# The web build only (requirement 1.3; `src/web.rs`), each MIT OR
+# Apache-2.0 and already in Cargo.lock through Slint: the bindings to the
+# browser's JavaScript, the futures its File System Access API answers with,
+# and the browser's objects the app reaches. `ci/web/package.sh` builds the
+# library as a `cdylib` for the browser with `cargo rustc --crate-type
+# cdylib`, so the desktop builds link no extra library.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console", "Document", "Element", "Node", "Window"] }
+
+[features]
+# The text quoted from the DICOM Standard and the IHE-RO Technical
+# Framework, kept in `crates/sigiledit-standard/text`: with it, the tag info
+# card shows each attribute's definition and condition, and the IHE-RO
+# checks the requirements' wording, as the documents write them. Off by
+# default, in every build: the folder is left out of the public repository,
+# and a binary built with it reproduces the text. Without it, each shows a
+# citation of the Standard with a link to its page.
+standard-text = ["sigiledit-model/standard-text", "sigiledit-standard/standard-text"]
+
+# The smoke test's hook (`src/web.rs`): a folder the test page gives is
+# used in place of the browser's folder picker, and the test drives the app
+# through a few `test…` functions. Only the smoke test's build of the web
+# app has it; the published build does not.
+web-test-hook = []
+
+# Slint's headless testing backend, for the UI tests, and Slint's core, whose
+# context lets the theme tests play the operating system switching between
+# light and dark. Both are internal Slint crates outside semver: keep them
+# pinned to the exact `slint` version in Cargo.lock and upgrade all together.
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
+i-slint-core = "=1.19.1"
+# The synthetic sessions the open tests write to a temporary folder.
+test-corpus = { path = "../../tools/test-corpus" }
+
+[build-dependencies]
+slint-build = "1"
+# Generates the app icon from assets/icon/sigiledit-icon.svg before the UI
+# compiles.
+icon-gen = { path = "../../tools/icon-gen" }
+# Compiles the generated `.ico` into `sigiledit.exe` as its resource icon,
+# with the version info, in Windows builds (MIT). Built on every host so the
+# build script is checked everywhere; it runs only for a Windows target. No
+# default features: the `toml` feature reads `package.metadata`, unused here.
+winresource = { version = "0.1.34", default-features = false }
+
+# The workspace lints, with `unsafe_code` denied rather than forbidden: Slint's
+# generated code allows it for itself.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"

@@ -1,0 +1,152 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// One skipped file: its name, from the folder opened, and why.
+export struct SkippedRow {
+    name: string,
+    reason: string,
+}
+
+// The Files skipped card (Dialogs and states page, 2.1), shown after an
+// open when some files were not opened: the count as the title, the
+// summary, the list of files with their reasons, and *Copy list* and *OK*.
+// Drawn as the page's shared card: `panel` background, 1 px `line2` border,
+// 10 px radius, 16 px padding and 10 px between rows. Rust fills in the
+// texts (`src/skipped.rs`).
+export component FilesSkippedCard inherits Rectangle {
+    in property <string> title;
+    in property <string> summary;
+    in property <[SkippedRow]> rows;
+    // What *Copy list* puts on the clipboard.
+    in property <string> list-text;
+
+    // OK was pressed.
+    callback close();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Files skipped";
+
+    // Copies through a text field, so the platform's clipboard is used
+    // without another dependency. Never shown.
+    clip := TextInput {
+        visible: false;
+        width: 0;
+        height: 0;
+        read-only: true;
+        accessible-role: none;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.summary;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        // The list: a 1 px `line` border, rows divided by `line3`, the
+        // file name in mono and the reason muted. It scrolls past ten rows.
+        Rectangle {
+            height: min(root.rows.length * 30px + 2px, 242px);
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            clip: true;
+            accessible-role: list;
+            accessible-label: "Skipped files";
+
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+
+                for row[index] in root.rows: Rectangle {
+                    height: 30px;
+                    accessible-role: list-item;
+                    accessible-label: row.name + ": " + row.reason;
+
+                    if index > 0: Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Tokens.line3;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        Text {
+                            text: row.name;
+                            color: Tokens.fg;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.reason;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            CardButton {
+                text: "Copy list";
+                clicked => {
+                    clip.text = root.list-text;
+                    clip.select-all();
+                    clip.copy();
+                }
+            }
+
+            ok := CardButton {
+                text: "OK";
+                primary: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+}

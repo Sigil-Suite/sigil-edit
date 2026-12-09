@@ -1,0 +1,402 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// The kind of a patient tree row.
+export enum TreeRowKind { patient, group, study, series, instance }
+
+// The dot of a series or instance row: `muted2` for an image series,
+// `accent` for an RT or REG series, `warn` for a series with a pending edit.
+export enum TreeDot { none, image, rt, pending }
+
+// One row on screen, as Rust lists them (`src/patient_tree.rs`).
+export struct PatientTreeRow {
+    // The row's place in the list, passed back on a click.
+    index: int,
+    kind: TreeRowKind,
+    // 0 for a patient, up to 3 for an instance.
+    depth: int,
+    label: string,
+    // Where a file that shares its SOP Instance UID is, in muted text.
+    location: string,
+    // The Patient ID, modality code or *n of N* at the right.
+    right: string,
+    dot: TreeDot,
+    has-caret: bool,
+    open: bool,
+    selected: bool,
+    // Carries the *Same UID* pill.
+    same-uid: bool,
+    // Carries the *(no Patient ID)* group's warning.
+    group-warning: bool,
+    // A series' compliance issues (13.0): the pill's count, 0 for none,
+    // and its tooltip, *3 compliance issues*.
+    issues: int,
+    issues-tooltip: string,
+    accessible: string,
+}
+
+// The pills' texts, set from Rust (`labels.rs` in sigiledit-model) when
+// the session starts, so they are written in one place.
+export global TreeTexts {
+    // The pill on each file that shares its SOP Instance UID, and its
+    // accessible description.
+    in property <string> same-uid;
+    in property <string> same-uid-tooltip;
+    // The *(no Patient ID)* group's pill, and its tooltip and accessible
+    // description.
+    in property <string> group-warning;
+    in property <string> group-warning-tooltip;
+}
+
+// A warning pill (Dialogs and states page): 18 px high, fully rounded,
+// 11 px `warn` text on `warnbg`.
+component WarningPill inherits Rectangle {
+    in property <string> text;
+    // Read out with the pill, and shown by the tree while hovered.
+    in property <string> description;
+    out property <bool> hovered: touch.has-hover;
+
+    height: 18px;
+    width: label.preferred-width + 14px;
+    border-radius: self.height / 2;
+    background: Tokens.warnbg;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    accessible-description: root.description;
+
+    label := Text {
+        text: root.text;
+        color: Tokens.warn;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea { }
+}
+
+// A series' compliance pill (Workspace page, Patient panel): `warn` on
+// `warnbg`, a warning triangle and the count.
+component IssuesPill inherits Rectangle {
+    in property <int> count;
+    // Read out with the pill, and shown by the tree while hovered.
+    in property <string> description;
+    out property <bool> hovered: touch.has-hover;
+
+    height: 18px;
+    width: content.preferred-width + 14px;
+    border-radius: self.height / 2;
+    background: Tokens.warnbg;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.count;
+    accessible-description: root.description;
+
+    content := HorizontalLayout {
+        x: 7px;
+        spacing: 4px;
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+
+            Path {
+                width: 10px;
+                height: 9px;
+                viewbox-width: 10;
+                viewbox-height: 9;
+                fill: Tokens.warn;
+                fill-rule: evenodd;
+                commands: "M 5 0 L 10 9 L 0 9 Z M 4.4 3 L 5.6 3 L 5.4 6 L 4.6 6 Z M 4.5 7 L 5.5 7 L 5.5 8 L 4.5 8 Z";
+                accessible-role: none;
+            }
+        }
+
+        Text {
+            text: root.count;
+            color: Tokens.warn;
+            font-size: 11px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea { }
+}
+
+// One row (Workspace page, Patient panel): 28 px high, indented 16 px per
+// level, `accentbg` when selected. A series row has a caret in the indent
+// before its dot. Long labels end in an ellipsis. A click with Ctrl, or Cmd
+// on macOS, raises `ctrl-clicked` in place of `clicked`.
+component TreeRow inherits Rectangle {
+    in property <PatientTreeRow> data;
+
+    callback clicked();
+    callback ctrl-clicked();
+    callback caret-clicked();
+    // Whether Ctrl or Cmd was held when the pointer went down.
+    property <bool> ctrl-held: false;
+    // The pointer moved onto or off the group's warning pill.
+    callback warning-hovered(bool);
+    // The pointer moved onto or off the series' compliance pill.
+    callback issues-hovered(bool);
+    // The context menu's *Bulk Edit Patient…*, *Study…* or *Series…*.
+    callback bulk-edit-clicked();
+    // The context menu's *Regenerate UIDs…* (6.1).
+    callback regenerate-clicked();
+
+    height: 28px;
+    background: root.data.selected ? Tokens.accentbg : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+    accessible-description: root.data.issues-tooltip;
+    accessible-item-selectable: root.data.kind == TreeRowKind.series || root.data.kind == TreeRowKind.instance;
+    accessible-item-selected: root.data.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    // Right-click on a patient, study or series: bulk edit on its files
+    // (4.4), or regenerate its UIDs (6.1). The *(no Patient ID)* group is not a patient, and an instance
+    // is bulk-edited through the selection, so neither has the menu.
+    ContextMenuArea {
+        enabled: root.data.kind == TreeRowKind.patient || root.data.kind == TreeRowKind.study
+            || root.data.kind == TreeRowKind.series;
+
+        Menu {
+            MenuItem {
+                title: root.data.kind == TreeRowKind.patient ? "Bulk Edit Patient…"
+                    : root.data.kind == TreeRowKind.study ? "Bulk Edit Study…" : "Bulk Edit Series…";
+                activated => {
+                    root.bulk-edit-clicked();
+                }
+            }
+            MenuItem {
+                title: "Regenerate UIDs…";
+                activated => {
+                    root.regenerate-clicked();
+                }
+            }
+        }
+
+        TouchArea {
+            // Slint reports Cmd as `meta` on macOS and Ctrl as `control`
+            // everywhere: either adds to the selection.
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    root.ctrl-held = event.modifiers.control || event.modifiers.meta;
+                }
+            }
+            clicked => {
+                if root.ctrl-held {
+                    root.ctrl-clicked();
+                } else {
+                    root.clicked();
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.data.depth * 16px + 4px;
+        padding-right: 4px;
+        spacing: 6px;
+
+        if root.data.dot != TreeDot.none: VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.data.dot == TreeDot.pending ? Tokens.warn : root.data.dot == TreeDot.rt ? Tokens.accent : Tokens.muted2;
+            }
+        }
+
+        Text {
+            text: root.data.label;
+            color: root.data.kind == TreeRowKind.study ? Tokens.muted : Tokens.fg;
+            font-weight: root.data.kind == TreeRowKind.patient || root.data.kind == TreeRowKind.group ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+
+        if root.data.location != "": Text {
+            text: root.data.location;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            max-width: 96px;
+            accessible-role: none;
+        }
+
+        if root.data.same-uid: VerticalLayout {
+            alignment: center;
+
+            WarningPill {
+                text: TreeTexts.same-uid;
+                description: TreeTexts.same-uid-tooltip;
+            }
+        }
+
+        if root.data.group-warning: VerticalLayout {
+            alignment: center;
+
+            WarningPill {
+                text: TreeTexts.group-warning;
+                description: TreeTexts.group-warning-tooltip;
+                changed hovered => {
+                    root.warning-hovered(self.hovered);
+                }
+            }
+        }
+
+        if root.data.issues > 0: VerticalLayout {
+            alignment: center;
+
+            IssuesPill {
+                count: root.data.issues;
+                description: root.data.issues-tooltip;
+                changed hovered => {
+                    root.issues-hovered(self.hovered);
+                }
+            }
+        }
+
+        if root.data.right != "": Text {
+            text: root.data.right;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            accessible-role: none;
+        }
+    }
+
+    // The caret, in the indent before the dot: ▾ open, ▸ closed. Drawn as
+    // paths, as IBM Plex Sans has no such glyphs. Over the row's own touch
+    // area, so a click on it only opens or closes the series.
+    if root.data.has-caret: Rectangle {
+        x: root.data.depth * 16px - 12px;
+        width: 14px;
+        height: root.height;
+        accessible-role: button;
+        accessible-label: (root.data.open ? "Collapse " : "Expand ") + root.data.label;
+        accessible-action-default => {
+            root.caret-clicked();
+        }
+
+        Path {
+            width: 8px;
+            height: 8px;
+            viewbox-width: 8;
+            viewbox-height: 8;
+            fill: Tokens.muted;
+            commands: root.data.open ? "M 0.5 2 L 7.5 2 L 4 6.5 Z" : "M 2 0.5 L 6.5 4 L 2 7.5 Z";
+        }
+
+        TouchArea {
+            clicked => {
+                root.caret-clicked();
+            }
+        }
+    }
+}
+
+// The patient tree (Workspace page, Patient panel; requirement 2.2): every
+// open file as Patient → Study → Series → Instance. Rust lists the rows on
+// screen; the list is virtualized, so only the rows in view are built.
+export component PatientTree inherits Rectangle {
+    in property <[PatientTreeRow]> rows;
+
+    // A row was clicked: select it, if it is a series or an instance.
+    callback row-clicked(int);
+    // A row was clicked with Ctrl (Cmd on macOS): add the instance to the
+    // selection, or take it out.
+    callback row-ctrl-clicked(int);
+    // A series' caret was clicked: open or close it.
+    callback caret-clicked(int);
+    // *Bulk Edit Patient…*, *Study…* or *Series…* was chosen in a row's
+    // context menu.
+    callback bulk-edit-clicked(int);
+    // *Regenerate UIDs…* was chosen in a row's context menu.
+    callback regenerate-clicked(int);
+
+    // Where the group warning's or a compliance pill's tooltip shows, while
+    // its pill is hovered, and its text.
+    property <length> tip-y: -1px;
+    property <string> tip-text;
+
+    accessible-role: list;
+    accessible-label: "Patient tree";
+
+    ListView {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        for row in root.rows: tree-row := TreeRow {
+            data: row;
+            clicked => {
+                root.row-clicked(row.index);
+            }
+            ctrl-clicked => {
+                root.row-ctrl-clicked(row.index);
+            }
+            caret-clicked => {
+                root.caret-clicked(row.index);
+            }
+            bulk-edit-clicked => {
+                root.bulk-edit-clicked(row.index);
+            }
+            regenerate-clicked => {
+                root.regenerate-clicked(row.index);
+            }
+            warning-hovered(hovered) => {
+                root.tip-text = TreeTexts.group-warning-tooltip;
+                root.tip-y = hovered
+                    ? self.absolute-position.y - root.absolute-position.y + self.height
+                    : -1px;
+            }
+            issues-hovered(hovered) => {
+                root.tip-text = row.issues-tooltip;
+                root.tip-y = hovered
+                    ? self.absolute-position.y - root.absolute-position.y + self.height
+                    : -1px;
+            }
+        }
+    }
+
+    // The hovered pill's tooltip, drawn over the list as `ShellButton`
+    // draws its own, and wrapped to the panel's width.
+    if root.tip-y >= 0: Rectangle {
+        x: 0;
+        y: root.tip-y;
+        width: root.width;
+        height: tip.preferred-height + 8px;
+        background: Tokens.raised;
+        border-color: Tokens.line2;
+        border-width: 1px;
+        border-radius: 4px;
+
+        tip := Text {
+            x: 6px;
+            width: parent.width - 12px;
+            text: root.tip-text;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}

@@ -1,0 +1,334 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// One changed element of a command, on a line of its own.
+export struct PendingLine {
+    text: string,
+    // Written against a warning: shown in `err`.
+    overridden: bool,
+}
+
+// One command in pending changes, as Rust lists them (`src/pending.rs`).
+export struct PendingCard {
+    // *YOU* or *AGENT*.
+    badge: string,
+    // Whether an agent asked for it: the badge is `warn` on `warnbg`, else
+    // `accent` on `accentbg`.
+    agent: bool,
+    // Where the edit is.
+    place: string,
+    // What changed.
+    title: string,
+    lines: [PendingLine],
+    // The patients it touches.
+    patients: string,
+}
+
+// A button of the inspector, 30 px high, 6 px radius: primary, filled with
+// the accent, or outlined with `line2`. Disabled, it is drawn at 50% opacity
+// and ignores clicks.
+component PanelButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    min-width: label.preferred-width + 24px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Tokens.line2;
+    background: root.primary ? (touch.has-hover && root.enabled ? Tokens.accenthover : Tokens.accent)
+        : (touch.has-hover && root.enabled ? Tokens.bg : transparent);
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.onaccent : Tokens.fg;
+        font-size: Tokens.body-size;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// One command's card (Workspace page, Pending changes): `bg`, a `line`
+// border, 8 px radius. The source badge in capitals and where the edit is,
+// what changed, one muted line per changed element, and the patients.
+component PendingCardView inherits Rectangle {
+    in property <PendingCard> data;
+
+    background: Tokens.bg;
+    border-color: Tokens.line;
+    border-width: 1px;
+    border-radius: 8px;
+    accessible-role: groupbox;
+    accessible-label: root.data.title;
+    accessible-description: root.data.badge + ", " + root.data.place + ", " + root.data.patients;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                width: badge-text.preferred-width + 10px;
+                height: 18px;
+                border-radius: 4px;
+                background: root.data.agent ? Tokens.warnbg : Tokens.accentbg;
+
+                badge-text := Text {
+                    text: root.data.badge;
+                    color: root.data.agent ? Tokens.warn : Tokens.accent;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: root.data.place;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+
+        Text {
+            text: root.data.title;
+            color: Tokens.fg;
+            wrap: word-wrap;
+        }
+
+        for line in root.data.lines: Text {
+            text: line.text;
+            color: line.overridden ? Tokens.err : Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.data.patients;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            overflow: elide;
+        }
+    }
+}
+
+// The inspector's *Pending changes* section (Workspace page; 2.4, 4.3): the
+// one list of pending edits for the whole workspace. The heading and the
+// totals, the *Patient* select that filters the cards, one card per command,
+// and *Review & save…* and *Discard*. It scrolls as one column.
+export component PendingChanges inherits Rectangle {
+    // *N edits · M tags*.
+    in property <string> totals;
+    // *All patients (N)*, then one entry per patient.
+    in property <[string]> patients;
+    in-out property <int> patient-index: 0;
+    in property <[PendingCard]> cards;
+    // How many commands are pending, in every patient.
+    in property <int> count: 0;
+    // Whether *Review & save…* opens the *Save changes* dialog: edits are
+    // pending.
+    in property <bool> can-save: false;
+
+    // A *Patient* entry was chosen.
+    callback patient-chosen(int);
+    // *Review & save…* was pressed.
+    callback review-clicked();
+    // *Discard* was pressed: the window asks first.
+    callback discard-clicked();
+
+    accessible-role: groupbox;
+    accessible-label: "Pending changes";
+
+    scroll := ScrollView {
+        width: root.width;
+        height: root.height;
+
+        VerticalLayout {
+            width: scroll.visible-width;
+            spacing: 8px;
+            padding-bottom: 12px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: "Pending changes";
+                    color: Tokens.fg;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.totals;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: "Patient";
+                    color: Tokens.fg;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.patients;
+                    current-index <=> root.patient-index;
+                    accessible-label: "Patient";
+                    selected => {
+                        root.patient-chosen(self.current-index);
+                    }
+                }
+            }
+
+            if root.count == 0: Text {
+                text: "No pending changes";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+            }
+
+            for card in root.cards: PendingCardView {
+                data: card;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                PanelButton {
+                    text: "Review & save…";
+                    primary: true;
+                    enabled: root.can-save;
+                    clicked => {
+                        root.review-clicked();
+                    }
+                }
+
+                PanelButton {
+                    text: "Discard";
+                    enabled: root.count > 0;
+                    clicked => {
+                        root.discard-clicked();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A card that asks before an action that cannot be undone (Dialogs and
+// states page's shared card): the title, the text, *Cancel* and the action,
+// which is primary and last.
+export component ConfirmCard inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    in property <string> action;
+    // A second action, shown between *Cancel* and the primary one, when it
+    // is not empty.
+    in property <string> secondary-action;
+    // A confirmation of something risky: an `errline` border and the
+    // action button in `err`.
+    in property <bool> danger: false;
+
+    callback cancel();
+    callback secondary();
+    callback confirm();
+
+    background: Tokens.panel;
+    border-color: root.danger ? Tokens.errline : Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancel();
+                }
+            }
+
+            if root.secondary-action != "": CardButton {
+                text: root.secondary-action;
+                clicked => {
+                    root.secondary();
+                }
+            }
+
+            CardButton {
+                text: root.action;
+                primary: true;
+                danger: root.danger;
+                clicked => {
+                    root.confirm();
+                }
+            }
+        }
+    }
+}

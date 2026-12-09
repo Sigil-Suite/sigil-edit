@@ -1,0 +1,307 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { ShellButton } from "controls.slint";
+
+// One item of the » overflow menu: a ✓ column and a label.
+component MenuItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+
+    callback activated();
+
+    height: 28px;
+    background: touch.has-hover && root.enabled ? Tokens.accentbg : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.activated();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.activated();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        Text {
+            width: 16px;
+            text: root.checked ? "✓" : "";
+            color: Tokens.accent;
+            font-size: Tokens.body-size;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            font-size: Tokens.body-size;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MenuSeparator inherits Rectangle {
+    height: 9px;
+
+    Rectangle {
+        height: 1px;
+        background: Tokens.line;
+    }
+}
+
+// The tag panel's header: the selected object's title and SOP class name on
+// the left, the optional view controls on the right. When `overflowing`,
+// as at a header width of 760 px or less, the controls leave the header and
+// a » button opens a menu holding the same items, with the same state.
+export component TagHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> sop-class;
+    // Whether the optional controls are in the overflow menu.
+    in property <bool> overflowing;
+    // The instance stepper. Both buttons stay disabled until a series with
+    // more than one instance is selected.
+    in property <int> instance-index;
+    in property <int> instance-count;
+    // Show keywords instead of dictionary names.
+    in-out property <bool> show-keywords: false;
+    // Open the tag info card when a row is selected.
+    in-out property <bool> auto-open-info: true;
+    // Show only the tags whose values differ between instances.
+    in-out property <bool> varying-only: false;
+
+    property <bool> can-step: root.instance-count > 1;
+    property <bool> can-vary: root.instance-count > 1;
+    property <string> instance-text: "Instance \{root.instance-index} of \{root.instance-count}";
+
+    height: 44px;
+    background: Tokens.bg;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: stretch;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: Tokens.title-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            horizontal-stretch: 0;
+        }
+
+        Text {
+            text: root.sop-class;
+            color: Tokens.muted;
+            font-size: Tokens.body-size;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            horizontal-stretch: 1;
+        }
+
+        if !root.overflowing: HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 10px;
+            padding-bottom: 10px;
+
+            HorizontalLayout {
+                spacing: 4px;
+
+                ShellButton {
+                    text: "‹";
+                    enabled: root.can-step;
+                    accessible-label: "Previous instance";
+                }
+
+                Text {
+                    text: root.instance-text;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                }
+
+                ShellButton {
+                    text: "›";
+                    enabled: root.can-step;
+                    accessible-label: "Next instance";
+                }
+            }
+
+            ShellButton {
+                text: "Varying tags only";
+                enabled: root.can-vary;
+                on: root.varying-only;
+                tooltip: root.can-vary ? "" : "Needs more than one instance";
+                accessible-checkable: true;
+                accessible-checked: root.varying-only;
+                clicked => {
+                    root.varying-only = !root.varying-only;
+                }
+            }
+
+            Rectangle {
+                border-width: 1px;
+                border-radius: 6px;
+                border-color: Tokens.line2;
+
+                HorizontalLayout {
+                    ShellButton {
+                        text: "Names";
+                        bordered: false;
+                        on: !root.show-keywords;
+                        accessible-checkable: true;
+                        accessible-checked: !root.show-keywords;
+                        clicked => {
+                            root.show-keywords = false;
+                        }
+                    }
+
+                    ShellButton {
+                        text: "Keywords";
+                        bordered: false;
+                        on: root.show-keywords;
+                        accessible-checkable: true;
+                        accessible-checked: root.show-keywords;
+                        clicked => {
+                            root.show-keywords = true;
+                        }
+                    }
+                }
+            }
+
+            ShellButton {
+                text: "Auto-open info";
+                on: root.auto-open-info;
+                accessible-checkable: true;
+                accessible-checked: root.auto-open-info;
+                clicked => {
+                    root.auto-open-info = !root.auto-open-info;
+                }
+            }
+        }
+
+        if root.overflowing: VerticalLayout {
+            alignment: center;
+
+            more := ShellButton {
+                text: "»";
+                accessible-label: "More view options";
+                clicked => {
+                    menu.show();
+                }
+            }
+        }
+    }
+
+    menu := PopupWindow {
+        width: max(240px, items.preferred-width);
+        x: root.width - self.width - 12px;
+        y: root.height - 4px;
+
+        Rectangle {
+            background: Tokens.raised;
+            border-color: Tokens.line2;
+            border-width: 1px;
+            border-radius: 8px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Tokens.shadow;
+        }
+
+        items := VerticalLayout {
+            padding: 4px;
+
+            HorizontalLayout {
+                height: 32px;
+                padding-left: 8px;
+                padding-right: 4px;
+                spacing: 4px;
+
+                Text {
+                    text: root.instance-text;
+                    color: Tokens.fg;
+                    font-size: Tokens.body-size;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    ShellButton {
+                        text: "‹";
+                        enabled: root.can-step;
+                        accessible-label: "Previous instance";
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    ShellButton {
+                        text: "›";
+                        enabled: root.can-step;
+                        accessible-label: "Next instance";
+                    }
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                text: "Varying tags only";
+                checked: root.varying-only;
+                enabled: root.can-vary;
+                activated => {
+                    root.varying-only = !root.varying-only;
+                }
+            }
+
+            MenuItem {
+                text: "Show names";
+                checked: !root.show-keywords;
+                activated => {
+                    root.show-keywords = false;
+                }
+            }
+
+            MenuItem {
+                text: "Show keywords";
+                checked: root.show-keywords;
+                activated => {
+                    root.show-keywords = true;
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                text: "Auto-open info";
+                checked: root.auto-open-info;
+                activated => {
+                    root.auto-open-info = !root.auto-open-info;
+                }
+            }
+        }
+    }
+}

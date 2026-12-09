@@ -1,0 +1,1265 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The Compliance view (Compliance page; requirement 13.3). It fills the
+// space between the menu bar and the status bar, as Find in all files does.
+// From top to bottom: the header bar, 48 px on `panel` with a `line` bottom
+// border: the view tabs, a divider, the Check and Scope menu buttons, the
+// *Failed only* / *All rules* switch, then *Re-check* and *Export report…*
+// at the right edge. The controls need about 1,290 px in one row; in a
+// narrower window the Check and Scope buttons and the switch move to a
+// second 40 px row under the tabs, their text cut with an ellipsis, so
+// every control stays in the window down to 1024 px. Then the body: the
+// summary panel, 280 px on `panel` with a `line` right border, and the
+// results table on `bg`, each scrolling by itself. Rust makes the report
+// (`src/compliance_view.rs`); this file only draws it. Every colour comes
+// from `Tokens`, in the theme in effect (1.12).
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { ViewTab } from "reference-graph.slint";
+import { CheckBox } from "find-view.slint";
+
+// What a rule came to in a file. A rule not checked is never counted as
+// met.
+export enum ComplianceResult { passed, failed, not-checked }
+
+// A row of the results table, as Rust lists them.
+export struct ComplianceRow {
+    result: ComplianceResult,
+    // *Passed*, *Failed* or *Not checked*.
+    result-text: string,
+    // The file's object: *RTPLAN · PELVIS_VMAT*.
+    object: string,
+    // *DICOM* or the profile: *BRTO-II*.
+    origin: string,
+    // The rule in one line.
+    rule: string,
+    // Its source: *PS3.3 2026c · Table C.7-1*, or an IHE-RO section.
+    section: string,
+    // Whether the source has a link.
+    has-link: bool,
+    // The attribute's tag, `(gggg,eeee)`, and name.
+    tag: string,
+    attribute: string,
+    // Why: the warnings' labels of a failed rule, the reason a rule was not
+    // checked.
+    reason: string,
+    // The fix button's label (*Add empty*), empty when there is none.
+    fix: string,
+    // The row as read out.
+    accessible: string,
+}
+
+// One object of the summary panel.
+export struct ComplianceObject {
+    // *RTPLAN · PELVIS_VMAT*.
+    label: string,
+    // Rules passed over rules checked: *78/81*.
+    score: string,
+    // Whether it has a failed rule: a `warn` dot, else `ok`.
+    failed: bool,
+}
+
+// A 32 px header button: secondary (`raised`, `line2` border) or primary
+// (`accent` fill, `onaccent` text, weight 600). Disabled, it is faded and
+// ignores clicks.
+component HeaderButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <string> tooltip;
+
+    callback clicked();
+
+    min-width: label.preferred-width + 24px;
+    height: 32px;
+    border-radius: 6px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Tokens.line2;
+    background: !root.primary ? (touch.has-hover && root.enabled ? Tokens.bg : Tokens.raised)
+        : !root.enabled ? Tokens.line2
+        : touch.has-hover ? Tokens.accenthover : Tokens.accent;
+    opacity: root.enabled ? 1 : 0.6;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-description: root.tooltip;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: !root.primary ? Tokens.fg : (root.enabled ? Tokens.onaccent : Tokens.muted);
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// One row of the Check or Scope menu: a ✓ column and the text. A row that
+// only shows a state is drawn at full strength and takes no clicks.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> clickable: true;
+
+    callback activated();
+
+    height: 28px;
+    background: touch.has-hover && root.clickable ? Tokens.accentbg : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.clickable;
+    accessible-action-default => {
+        if root.clickable {
+            root.activated();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.clickable;
+        clicked => {
+            root.activated();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        Text {
+            width: 16px;
+            text: root.checked ? "✓" : "";
+            color: Tokens.accent;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+}
+
+// The card a menu button opens.
+component MenuCard inherits Rectangle {
+    background: Tokens.raised;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 8px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+}
+
+// A 32 px menu button with a down chevron: its text is cut with an
+// ellipsis when the header is narrow.
+component MenuButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+
+    callback clicked();
+
+    min-width: 80px;
+    preferred-width: row.preferred-width;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    background: touch.has-hover ? Tokens.bg : Tokens.raised;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Path {
+                width: 10px;
+                height: 6px;
+                viewbox-width: 10;
+                viewbox-height: 6;
+                stroke: Tokens.fg;
+                stroke-width: 1.5px;
+                commands: "M 1 1 L 5 5 L 9 1";
+            }
+        }
+    }
+}
+
+// The Check menu button and its menu: the bundled DICOM edition, always
+// ticked, then each IHE-RO profile, ticked when it is selected in Tools ›
+// Compliance Profiles. The menu only shows the selection; it does not
+// change it.
+component CheckMenu inherits Rectangle {
+    in property <string> text;
+    in property <string> edition;
+    in property <bool> brto-ii;
+    in property <bool> mmro-iii;
+    in property <bool> tppc;
+
+    min-width: button.min-width;
+    preferred-width: button.preferred-width;
+    height: 32px;
+
+    button := MenuButton {
+        width: root.width;
+        text: root.text;
+        label: "Check";
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: max(280px, items.preferred-width);
+
+        MenuCard { }
+
+        items := VerticalLayout {
+            padding: 4px;
+
+            MenuRow {
+                text: root.edition + " (always checked)";
+                checked: true;
+                clickable: false;
+            }
+
+            MenuRow {
+                text: "BRTO-II";
+                checked: root.brto-ii;
+                clickable: false;
+            }
+
+            MenuRow {
+                text: "MMRO-III";
+                checked: root.mmro-iii;
+                clickable: false;
+            }
+
+            MenuRow {
+                text: "TPPC";
+                checked: root.tppc;
+                clickable: false;
+            }
+
+            Text {
+                height: 28px;
+                text: "Choose profiles in Tools › Compliance Profiles";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+// The Scope menu button and its menu: one row per set of objects, the one
+// in effect ticked.
+component ScopeMenu inherits Rectangle {
+    in property <string> text;
+    in property <[string]> scopes;
+    in property <int> index;
+
+    callback chosen(int);
+
+    min-width: button.min-width;
+    preferred-width: button.preferred-width;
+    height: 32px;
+
+    button := MenuButton {
+        width: root.width;
+        text: root.text;
+        label: "Scope";
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: 360px;
+        height: min(root.scopes.length * 28px, 336px) + 8px;
+
+        MenuCard { }
+
+        ListView {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+
+            for scope[index] in root.scopes: MenuRow {
+                text: scope;
+                checked: index == root.index;
+                activated => {
+                    root.chosen(index);
+                    popup.close();
+                }
+            }
+        }
+    }
+}
+
+// The *Failed only* / *All rules* switch: one part pressed at a time, on
+// `accentbg` with `accent` text; the other `muted` on no fill.
+component ShowSwitch inherits Rectangle {
+    in property <bool> failed-only;
+
+    callback chosen(bool);
+
+    min-width: parts.preferred-width;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Show";
+
+    parts := HorizontalLayout {
+        for part[index] in ["Failed only", "All rules"]: segment := Rectangle {
+            property <bool> pressed: (index == 0) == root.failed-only;
+
+            min-width: segment-text.preferred-width + 24px;
+            background: segment.pressed ? Tokens.accentbg : transparent;
+            accessible-role: button;
+            accessible-label: part;
+            accessible-checkable: true;
+            accessible-checked: segment.pressed;
+            accessible-action-default => {
+                root.chosen(index == 0);
+            }
+
+            segment-text := Text {
+                text: part;
+                color: segment.pressed ? Tokens.accent : Tokens.muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            TouchArea {
+                clicked => {
+                    root.chosen(index == 0);
+                }
+            }
+        }
+    }
+}
+
+// A link in `accent`, underlined, cut with an ellipsis; muted text, and no
+// clicks, when it cannot open.
+component LinkText inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: Tokens.small-size;
+    in property <bool> enabled: true;
+
+    callback clicked();
+
+    min-width: 0;
+    preferred-width: label.preferred-width;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: root.font-size;
+        color: root.enabled ? (touch.has-hover ? Tokens.accenthover : Tokens.accent) : Tokens.muted;
+        overflow: elide;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    // The underline.
+    if root.enabled: Rectangle {
+        y: parent.height / 2 + root.font-size / 2 + 1px;
+        width: min(label.preferred-width, parent.width);
+        height: 1px;
+        background: label.color;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A row of the results table: at least 48 px, a `line3` bottom border; a
+// failed row on `warnbg2`.
+component ResultRowView inherits Rectangle {
+    in property <ComplianceRow> data;
+    // The width of one part of the stretching columns.
+    in property <length> part;
+    in property <bool> can-open-links;
+
+    callback go-to-tag();
+    callback fix();
+    callback open-link();
+
+    height: 48px;
+    background: root.data.result == ComplianceResult.failed ? Tokens.warnbg2 : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.accessible;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        Text {
+            width: 72px;
+            text: root.data.result-text;
+            color: root.data.result == ComplianceResult.failed ? Tokens.warn
+                : root.data.result == ComplianceResult.passed ? Tokens.ok : Tokens.muted;
+            font-size: Tokens.small-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            width: root.part;
+
+            Text {
+                text: root.data.object;
+                color: Tokens.fg;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0;
+                max-width: self.preferred-width;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+
+            Text {
+                text: " · " + root.data.origin;
+                color: Tokens.muted;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            Rectangle {
+                horizontal-stretch: 0.001;
+            }
+        }
+
+        VerticalLayout {
+            width: root.part * 2.4;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.data.rule;
+                color: Tokens.fg;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            HorizontalLayout {
+                height: 16px;
+                spacing: 6px;
+
+                LinkText {
+                    text: root.data.section;
+                    font-size: 11px;
+                    enabled: root.data.has-link && root.can-open-links;
+                    max-width: self.preferred-width;
+                    horizontal-stretch: 1;
+                    clicked => {
+                        root.open-link();
+                    }
+                }
+
+                if root.data.result == ComplianceResult.not-checked && root.data.reason != "": Text {
+                    text: "· " + root.data.reason;
+                    color: Tokens.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    min-width: 0;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 0.001;
+                }
+            }
+        }
+
+        Text {
+            width: root.part * 1.4;
+            text: root.data.tag + " " + root.data.attribute;
+            color: Tokens.muted;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            width: 180px;
+            spacing: 10px;
+            alignment: start;
+
+            if root.data.fix != "": VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    height: 26px;
+                    min-width: fix-label.preferred-width + 20px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Tokens.warn;
+                    background: fix-touch.has-hover ? Tokens.warnbg : transparent;
+                    accessible-role: button;
+                    accessible-label: root.data.fix;
+                    accessible-description: root.data.tag + " " + root.data.attribute;
+                    accessible-action-default => {
+                        root.fix();
+                    }
+
+                    fix-label := Text {
+                        text: root.data.fix;
+                        color: Tokens.warn;
+                        font-size: Tokens.small-size;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    fix-touch := TouchArea {
+                        clicked => {
+                            root.fix();
+                        }
+                    }
+                }
+            }
+
+            LinkText {
+                text: "Go to tag";
+                accessible-description: root.data.tag + " " + root.data.attribute;
+                clicked => {
+                    root.go-to-tag();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+// A count tile of the summary panel: a number over a label.
+component CountTile inherits Rectangle {
+    in property <string> number;
+    in property <string> label;
+    in property <bool> warn;
+
+    horizontal-stretch: 1;
+    min-width: 0;
+    height: 56px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.warn ? Tokens.warnline : Tokens.line;
+    background: root.warn ? Tokens.warnbg : Tokens.bg;
+    accessible-role: text;
+    accessible-label: root.label;
+    accessible-value: root.number;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.number;
+            color: root.warn ? Tokens.warn : Tokens.fg;
+            font-size: 18px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Text {
+            text: root.label;
+            color: Tokens.muted;
+            font-size: 11px;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+// The *Export report* dialog, drawn as the app's other dialog cards:
+// `panel` background, 1 px `line2` border, 10 px radius. It warns that a
+// report can contain patient identifiers and offers *Leave out patient
+// identifiers*, ticked each time it opens; *Choose folder…* asks where to
+// write, then writes. Esc or *Cancel* writes nothing.
+export component ComplianceExportPanel inherits Rectangle {
+    in property <string> warning;
+    in-out property <bool> leave-out: true;
+
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Export report";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            if event.text == Key.Return {
+                root.confirmed();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        Text {
+            text: "Export report";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            accessible-role: none;
+        }
+
+        Text {
+            text: "The report is written as an HTML file and a CSV file to a folder you choose. No file there is replaced.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+
+        Rectangle {
+            background: Tokens.warnbg;
+            border-color: Tokens.warnline;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalLayout {
+                padding: 10px;
+
+                Text {
+                    text: root.warning;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: "Patient identifiers warning";
+                    accessible-value: self.text;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 24px;
+            accessible-role: checkbox;
+            accessible-label: "Leave out patient identifiers";
+            accessible-checkable: true;
+            accessible-checked: root.leave-out;
+            accessible-action-default => {
+                root.leave-out = !root.leave-out;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    CheckBox {
+                        checked: root.leave-out;
+                    }
+                }
+
+                Text {
+                    text: "Leave out patient identifiers";
+                    color: Tokens.fg;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            TouchArea {
+                clicked => {
+                    root.leave-out = !root.leave-out;
+                }
+            }
+        }
+
+        Text {
+            text: root.leave-out
+                ? "Objects are named by labels such as RT Plan 1; no patient name, ID, birth date, UID, file name or value is written."
+                : "Objects, patients and files are named as the view names them.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: "Choose folder…";
+                primary: true;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}
+
+export component ComplianceView inherits Rectangle {
+    // The Check menu: its button's text (*Check: DICOM 2026c + BRTO-II*),
+    // the bundled edition (*DICOM 2026c*) and the profiles selected.
+    in property <string> check-text;
+    in property <string> edition;
+    in property <bool> brto-ii;
+    in property <bool> mmro-iii;
+    in property <bool> tppc;
+    // The Scope menu: its button's text, its entries and the one in
+    // effect.
+    in property <string> scope-text;
+    in property <[string]> scopes;
+    in property <int> scope-index;
+    in property <bool> failed-only;
+    // The summary panel.
+    in property <string> headline;
+    in property <bool> headline-ok;
+    in property <string> subline;
+    in property <string> passed;
+    in property <string> failed;
+    in property <string> not-checked;
+    in property <[ComplianceObject]> objects;
+    in property <string> note;
+    // The table: its rows, or what it says in their place.
+    in property <[ComplianceRow]> rows;
+    in property <string> message;
+    // Whether a check is under way: the rows are dimmed.
+    in property <bool> checking;
+    in property <bool> can-export;
+    // Why *Export report…* is disabled, when it is whatever the rows.
+    in property <string> export-reason;
+    in property <bool> can-open-links: true;
+    // Whether the reference graph's tab is open.
+    in property <bool> graph-open;
+
+    callback tags-tab();
+    callback graph-tab();
+    callback choose-scope(int);
+    callback show-failed-only(bool);
+    callback recheck();
+    callback export();
+    callback go-to-tag(int);
+    callback fix(int);
+    callback open-link(int);
+
+    // Below about 1,290 px the Check and Scope buttons and the switch move
+    // to a second row.
+    property <bool> narrow: root.width < 1290px;
+
+    background: Tokens.bg;
+    accessible-role: groupbox;
+    accessible-label: "Compliance";
+
+    VerticalLayout {
+        // The header bar.
+        Rectangle {
+            height: root.narrow ? 88px : 48px;
+            background: Tokens.panel;
+
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 48px;
+                    padding-left: 8px;
+                    padding-right: 12px;
+                    spacing: 8px;
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        accessible-role: tab-list;
+                        accessible-label: "Views";
+
+                        ViewTab {
+                            text: "Tag tree";
+                            active: false;
+                            clicked => {
+                                root.tags-tab();
+                            }
+                        }
+
+                        if root.graph-open: ViewTab {
+                            text: "Reference graph";
+                            active: false;
+                            clicked => {
+                                root.graph-tab();
+                            }
+                        }
+
+                        ViewTab {
+                            text: "Compliance";
+                            active: true;
+                        }
+                    }
+
+                    if !root.narrow: HorizontalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 1px;
+                                height: 20px;
+                                background: Tokens.line2;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            CheckMenu {
+                                text: root.check-text;
+                                edition: root.edition;
+                                brto-ii: root.brto-ii;
+                                mmro-iii: root.mmro-iii;
+                                tppc: root.tppc;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            ScopeMenu {
+                                text: root.scope-text;
+                                scopes: root.scopes;
+                                index: root.scope-index;
+                                chosen(index) => {
+                                    root.choose-scope(index);
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            ShowSwitch {
+                                failed-only: root.failed-only;
+                                chosen(failed-only) => {
+                                    root.show-failed-only(failed-only);
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        HeaderButton {
+                            text: "Re-check";
+                            clicked => {
+                                root.recheck();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        HeaderButton {
+                            text: "Export report…";
+                            primary: true;
+                            enabled: root.can-export;
+                            tooltip: root.export-reason;
+                            clicked => {
+                                root.export();
+                            }
+                        }
+                    }
+                }
+
+                // The second row of a narrow header.
+                if root.narrow: HorizontalLayout {
+                    height: 40px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+
+                    CheckMenu {
+                        max-width: 340px;
+                        horizontal-stretch: 1;
+                        text: root.check-text;
+                        edition: root.edition;
+                        brto-ii: root.brto-ii;
+                        mmro-iii: root.mmro-iii;
+                        tppc: root.tppc;
+                    }
+
+                    ScopeMenu {
+                        max-width: 400px;
+                        horizontal-stretch: 1;
+                        text: root.scope-text;
+                        scopes: root.scopes;
+                        index: root.scope-index;
+                        chosen(index) => {
+                            root.choose-scope(index);
+                        }
+                    }
+
+                    ShowSwitch {
+                        failed-only: root.failed-only;
+                        chosen(failed-only) => {
+                            root.show-failed-only(failed-only);
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 0.001;
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        // The body: the summary panel and the table, side by side.
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: 280px;
+                background: Tokens.panel;
+                accessible-role: groupbox;
+                accessible-label: "Summary";
+
+                summary := ScrollView {
+                    width: parent.width - 1px;
+                    height: parent.height;
+
+                    VerticalLayout {
+                        width: summary.visible-width;
+                        padding: 16px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "RESULT";
+                            color: Tokens.muted;
+                            font-size: Tokens.heading-size;
+                            font-weight: 600;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: root.headline;
+                            color: root.headline-ok ? Tokens.ok : Tokens.warn;
+                            font-size: 22px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: "Result";
+                            accessible-value: self.text;
+                        }
+
+                        Text {
+                            text: root.checking ? "Checking…" : root.subline;
+                            color: Tokens.muted;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 4px;
+
+                            CountTile {
+                                number: root.passed;
+                                label: "passed";
+                            }
+
+                            CountTile {
+                                number: root.failed;
+                                label: "failed";
+                                warn: true;
+                            }
+
+                            CountTile {
+                                number: root.not-checked;
+                                label: "not checked";
+                            }
+                        }
+
+                        Text {
+                            text: "OBJECTS";
+                            color: Tokens.muted;
+                            font-size: Tokens.heading-size;
+                            font-weight: 600;
+                            accessible-role: none;
+                        }
+
+                        VerticalLayout {
+                            accessible-role: AccessibleRole.list;
+                            accessible-label: "Objects";
+
+                            for object in root.objects: HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                accessible-role: AccessibleRole.list-item;
+                                accessible-label: object.label + ", " + object.score;
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: object.failed ? Tokens.warn : Tokens.ok;
+                                    }
+                                }
+
+                                Text {
+                                    text: object.label;
+                                    color: Tokens.fg;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    min-width: 0;
+                                    horizontal-stretch: 1;
+                                    accessible-role: none;
+                                }
+
+                                Text {
+                                    text: object.score;
+                                    color: Tokens.muted;
+                                    font-family: Tokens.mono-font;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.note;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Tokens.line;
+                }
+            }
+
+            // The table: its header row stays while the rows scroll.
+            table := Rectangle {
+                min-width: 420px;
+                horizontal-stretch: 1;
+                accessible-role: AccessibleRole.table;
+                accessible-label: "Compliance results";
+
+                property <length> part: max(0px, (self.width - 16px - 12px - 72px - 180px - 4 * 12px) / 4.8);
+
+                // Placed, so the columns, which follow the table's width,
+                // do not size it.
+                VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+
+                    Rectangle {
+                        height: 32px;
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 12px;
+                            spacing: 12px;
+
+                            for heading[index] in ["RESULT", "OBJECT · PROFILE", "RULE", "ATTRIBUTE", "ACTION"]: Text {
+                                width: index == 0 ? 72px : index == 1 ? table.part : index == 2 ? table.part * 2.4 : index == 3 ? table.part * 1.4 : 180px;
+                                text: heading;
+                                color: Tokens.muted;
+                                font-size: Tokens.heading-size;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Tokens.line;
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+
+                        ListView {
+                            width: parent.width;
+                            height: parent.height;
+                            opacity: root.checking ? 0.5 : 1;
+
+                            for row[index] in root.rows: ResultRowView {
+                                data: row;
+                                part: table.part;
+                                can-open-links: root.can-open-links;
+                                go-to-tag => {
+                                    root.go-to-tag(index);
+                                }
+                                fix => {
+                                    root.fix(index);
+                                }
+                                open-link => {
+                                    root.open-link(index);
+                                }
+                            }
+                        }
+
+                        // No files, checking, an empty scope, or nothing
+                        // failed under *Failed only*.
+                        if root.message != "": Rectangle {
+                            background: Tokens.bg;
+
+                            TouchArea { }
+
+                            Text {
+                                x: 16px;
+                                width: parent.width - 32px;
+                                height: parent.height;
+                                text: root.message;
+                                color: Tokens.muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.message;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

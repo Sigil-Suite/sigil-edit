@@ -1,0 +1,45 @@
+# Makes the checkout the public tree: deletes each path `PUBLIC-EXCLUDE`
+# lists, the paths left out of the public copy of the repository (the text
+# quoted from the DICOM Standard and the IHE-RO Technical Framework, in
+# `crates/sigiledit-standard/text/`), so the job's later steps build and test
+# exactly what the public copy holds. It fails if `PUBLIC-EXCLUDE` is
+# missing, or lists a path that is absolute or leaves the checkout.
+#
+# Each line is a git pathspec; only plain paths, such as a folder, are
+# supported here. If the file ever lists a glob, use
+# `git rm -r --pathspec-from-file=PUBLIC-EXCLUDE` instead.
+#
+# `nightly`: whether to delete on nightly and manual runs too. The Desktop
+# jobs keep the text there (`nightly: false`), so that the `standard-text`
+# feature is built and tested; the Web job deletes on every run, as the web
+# build is published.
+
+parameters:
+  - name: nightly
+    type: boolean
+    default: false
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if [ ! -f PUBLIC-EXCLUDE ]; then
+        echo "##[error]PUBLIC-EXCLUDE is missing: it lists the paths left out of the public tree"
+        exit 1
+      fi
+      while IFS= read -r path || [ -n "$path" ]; do
+        path="${path%$'\r'}"
+        [ -z "$path" ] && continue
+        case "$path" in
+          /* | *..* | *'*'* | *'?'* | *'['* | :*)
+            echo "##[error]PUBLIC-EXCLUDE: $path is not a plain path inside the checkout"
+            exit 1
+            ;;
+        esac
+        echo "Leaving out $path"
+        rm -rf -- "$path"
+      done < PUBLIC-EXCLUDE
+    displayName: Leave out the PUBLIC-EXCLUDE paths (the public tree)
+    ${{ if parameters.nightly }}:
+      condition: succeeded()
+    ${{ else }}:
+      condition: and(succeeded(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))

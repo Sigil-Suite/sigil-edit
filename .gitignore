@@ -1,0 +1,4 @@
+/target
+# Third-party and donated DICOM files: never committed, only their README.
+/corpus/third-party/*
+!/corpus/third-party/README.md

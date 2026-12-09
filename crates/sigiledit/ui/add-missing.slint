@@ -1,0 +1,314 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// One row of the *Add missing attributes* panel, as Rust lists it
+// (`src/add_missing.rs`).
+export struct AddMissingRow {
+    // `(300A,0006)`.
+    tag: string,
+    name: string,
+    // *DICOM Type 1* or *DICOM Type 2*.
+    reason: string,
+    // *Type 1: needs a value*, or empty.
+    note: string,
+    // Why the value typed cannot be stored, or empty.
+    error: string,
+    // A sequence, or a VR with no text form, has no value field.
+    takes-value: bool,
+    value: string,
+    ticked: bool,
+}
+
+// The row's checkbox: 16 px, 3 px radius, `accent` when ticked. Space or a
+// click toggles it.
+component MissingCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <string> label;
+
+    callback toggled(bool);
+
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Tokens.fg : root.checked ? Tokens.accent : Tokens.line2;
+    background: root.checked ? Tokens.accent : Tokens.panel;
+
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggled(!root.checked);
+    }
+
+    if root.checked: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.onaccent;
+        stroke-width: 2px;
+        commands: "M 2.5 6.2 L 5 8.7 L 9.5 3.5";
+        accessible-role: none;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// The *Add missing attributes* panel (Editing page, *Add missing
+// attributes*; 4.7), opened by Edit › Add Missing Attributes…. Drawn as the
+// *Add element* panel: `panel` background, 1 px `line2` border, 10 px
+// radius. Top to bottom: the title, the line naming the modules (12 px,
+// `muted`), one checkbox row per attribute (tag, name, the reason in
+// `muted`, and a 72 px mono value field, placeholder *empty*), the note,
+// and *Cancel* and the primary button, which counts the ticked rows. When
+// nothing is missing it says so and offers only *Close*.
+//
+// The rows scroll inside `max-list-height`, so the panel fits the 1024 ×
+// 700 window. Rust lists the rows and works out everything shown
+// (`src/add_missing.rs`). Enter in a value field adds, Esc cancels.
+export component AddMissingPanel inherits Rectangle {
+    in property <string> modules-text;
+    in property <[AddMissingRow]> rows;
+    in property <string> primary-text;
+    in property <bool> can-confirm;
+    // Nothing is missing at the place.
+    in property <bool> nothing;
+    // Why the last add was refused; empty when it was not.
+    in property <string> error;
+    in property <length> max-list-height: 300px;
+
+    callback ticked(int, bool);
+    callback value-edited(int, string);
+    callback confirmed();
+    callback cancelled();
+
+    property <length> row-height: 34px;
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Add missing attributes";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    // Esc while no value field has the focus.
+    keys := FocusScope {
+        width: 0;
+        height: 0;
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Add missing attributes";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        if !root.nothing: Text {
+            text: root.modules-text;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Modules";
+            accessible-value: root.modules-text;
+        }
+
+        if root.nothing: Text {
+            text: "Nothing required is missing at this location.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Nothing missing";
+            accessible-value: self.text;
+        }
+
+        if !root.nothing: Flickable {
+            height: min(root.max-list-height, list.preferred-height);
+            content-height: list.preferred-height;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Missing attributes";
+
+            list := VerticalLayout {
+                width: parent.width;
+                alignment: start;
+
+                for row[index] in root.rows: VerticalLayout {
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: row.tag + " " + row.name;
+                    accessible-value: row.value;
+                    accessible-description: row.reason;
+
+                    HorizontalLayout {
+                        height: root.row-height;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            MissingCheck {
+                                checked: row.ticked;
+                                label: row.tag + " " + row.name;
+                                toggled(on) => {
+                                    root.ticked(index, on);
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: row.tag;
+                            color: Tokens.muted2;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.name;
+                            color: Tokens.fg;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.reason;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            width: 72px;
+
+                            if row.takes-value: PanelField {
+                                label: "Value of " + row.name;
+                                placeholder: "empty";
+                                text: row.value;
+                                edited(text) => {
+                                    root.value-edited(index, text);
+                                }
+                                accepted => {
+                                    root.confirmed();
+                                }
+                                escaped => {
+                                    root.cancelled();
+                                }
+                            }
+                        }
+                    }
+
+                    if row.error != "": Text {
+                        text: row.error;
+                        color: Tokens.err;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "Value error";
+                        accessible-value: self.text;
+                    }
+
+                    if row.error == "" && row.note != "": Text {
+                        text: row.note;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        horizontal-alignment: right;
+                        accessible-label: "Value note";
+                        accessible-value: self.text;
+                    }
+                }
+            }
+        }
+
+        if !root.nothing: Text {
+            text: "Type a value, or leave it blank to add the attribute empty.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Add missing attributes error";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            if !root.nothing: CardButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            if !root.nothing: CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-confirm;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+
+            if root.nothing: CardButton {
+                text: "Close";
+                primary: true;
+                clicked => {
+                    root.cancelled();
+                }
+            }
+        }
+    }
+}

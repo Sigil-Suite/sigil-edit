@@ -1,0 +1,282 @@
+# SigilEdit CI: builds the macOS and Windows desktop targets and the wasm32
+# web target, gates formatting and lints, and runs the tests by tier (14.2–14.5).
+#
+# | Run                              | Tests                                       |
+# | -------------------------------- | ------------------------------------------- |
+# | Pull request                     | Unit, integration and smoke                 |
+# | Nightly schedule, manual release | Unit, integration and the full end-to-end   |
+#
+# | Job               | Pull request | Nightly schedule, manual run |
+# | ----------------- | ------------ | ---------------------------- |
+# | Format            | Yes          | Yes                          |
+# | Desktop (Windows) | Yes          | Yes                          |
+# | Web (wasm32)      | Yes          | Yes                          |
+# | Desktop (macOS)   | No           | Yes                          |
+#
+# Clippy runs on the Windows job (the workspace, and on nightly and manual
+# runs the workspace with the `standard-text` feature too) and the Web job
+# (the workspace, and the app's library with the smoke test's hook, for
+# wasm32); the macOS job runs no clippy. The jobs run one after another on
+# the one parallel job, so a pull request leaves out the slowest platform.
+#
+# The public tree: the Desktop jobs, on every run but the nightly and manual
+# ones, and the Web job, on every run, first delete the paths
+# `PUBLIC-EXCLUDE` lists (the text quoted from the DICOM Standard and the
+# IHE-RO Technical Framework), so a pull request builds and tests exactly
+# what the public copy of the repository holds, on Windows and for the web
+# (ci/templates/public-tree.yml). The nightly and manual Desktop runs keep
+# the text; the Windows job lints and unit-tests the `standard-text` feature
+# with it, as the text does not depend on the platform. No
+# build turns that feature on: the release and web builds leave the text
+# out.
+#
+# Azure Repos ignores the `pr:` keyword: pull-request builds come from the build
+# validation branch policy on `main`, which runs this pipeline.
+#
+# A merge into `main` starts no build. `main` is built once a night, and only
+# when it has changed since the last successful nightly run; run the pipeline
+# by hand for a build sooner.
+#
+# Artifacts are published only by nightly runs and manual runs, and never from
+# a `factory/*` branch or a pull request. A pull request skips the release
+# builds too, and every build job restores cargo's build output from earlier
+# runs (ci/templates/install-rust.yml).
+#
+# The Windows artifact is the installer, `sigiledit-windows`, holding
+# SigilEdit-<version>-x64-setup.exe (ci/templates/windows-installer.yml);
+# the bare sigiledit.exe is not published. Every run that builds it also
+# installs it silently on the agent, checks it and uninstalls it. It is
+# signed through Azure Artifact Signing only on nightly and manual runs of
+# `main`: only those runs' Windows job holds the signing steps and the
+# variable group `sigil-signing-windows`, decided when the templates expand
+# (ci/templates/desktop-job.yml).
+#
+# The macOS artifact is `sigiledit-macos`, holding
+# SigilEdit-<version>-macos-universal.dmg: one universal Sigil Edit.app
+# (Apple Silicon and Intel) and an Applications link
+# (ci/templates/macos-package.yml); the bare sigiledit binaries are not
+# published. It is signed with the Developer ID Application certificate,
+# notarized and stapled only on nightly and manual runs of `main`: only
+# those runs' macOS job holds the signing steps, the secure files
+# `sigil-developer-id.p12` and `sigil-notary-key.p8`, and the variable group
+# `sigil-signing-macos`, decided the same way.
+#
+# The web artifact is `sigiledit-web`: the web build as one folder of static
+# files, ready to serve, with no server code (ci/web/package.sh). It is
+# published only by nightly and manual runs of `main`, and deployed nowhere.
+# Every run of the Web job also packages the build with the smoke test's
+# hook and runs the smoke test in headless Chrome.
+#
+# No `variables:` group is declared here, so no other run references a
+# signing resource.
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+
+schedules:
+  - cron: "0 2 * * *"
+    displayName: Nightly full end-to-end suite
+    branches:
+      include:
+        - main
+    always: false
+
+variables:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Line tables only, not full debug info: backtraces keep their file and line,
+  # and the cached `target` folder stays small enough for the hosted agents'
+  # disk. With full debug info, Windows' PDBs for every test binary outgrew the
+  # disk, and the cache task failed to write its archive (`tar: Write error`).
+  # The cache key in ci/templates/install-rust.yml names this setting.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  - job: Format
+    displayName: Format
+    pool:
+      vmImage: ubuntu-latest
+    timeoutInMinutes: 15
+    steps:
+      - template: ci/templates/install-rust.yml
+      - bash: cargo fmt --all --check
+        displayName: cargo fmt --check
+
+  - template: ci/templates/desktop-job.yml
+    parameters:
+      name: macOS
+      vmImage: macOS-latest
+      binary: sigiledit
+      # Nightly and manual runs only: a pull request skips it. No clippy: the
+      # Windows and Web jobs run it. `succeeded()` makes a cancelled run skip
+      # it: a condition without a status check is evaluated again on
+      # cancellation, so run 20261209.2, cancelled while it was queued,
+      # still ran this job.
+      condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+      # Apple Silicon and Intel (1.2). Tests run on the agent's own architecture.
+      targets:
+        - aarch64-apple-darwin
+        - x86_64-apple-darwin
+      # One universal, signed and notarized Sigil Edit.app in a .dmg instead
+      # of the bare sigiledit binaries.
+      package: macos
+
+  - template: ci/templates/desktop-job.yml
+    parameters:
+      name: Windows
+      vmImage: windows-latest
+      binary: sigiledit.exe
+      targets:
+        - x86_64-pc-windows-msvc
+      # Clippy and the tests link with the LLVM linker that ships with Rust,
+      # which links the many test binaries faster than link.exe; the release
+      # build keeps link.exe (ci/templates/desktop-job.yml).
+      linker: rust-lld.exe
+      clippy: true
+      # On nightly and manual runs, the unit tests of the crates that read the
+      # Standard's text, with `standard-text`: here only, as the text does not
+      # depend on the platform.
+      standardText: true
+      # The signed Inno Setup installer instead of the bare sigiledit.exe.
+      package: windows
+
+  - job: Web
+    displayName: Web (wasm32)
+    pool:
+      vmImage: ubuntu-latest
+    timeoutInMinutes: 60
+    steps:
+      # Room for the build cache. This job's `target` holds the wasm32 clippy
+      # output, the release wasm and its native build tools, and the smoke
+      # test's native build, and in build 615 (20261208.16) saving it after a
+      # cache miss filled the disk (`tar: ... Wrote only 2048 of 10240
+      # bytes`). So first remove toolsets on the image that the job never
+      # uses: Android, .NET, Haskell, Swift and CodeQL. Rust, Chrome,
+      # ChromeDriver and apt are left alone. The last step also trims the
+      # workspace's own crates from `target` before it is saved
+      # (ci/templates/trim-cache.yml); this stays as a margin.
+      - bash: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+        displayName: Free disk space
+      # The web build is the public tree on every run, as it is published.
+      - template: ci/templates/public-tree.yml
+        parameters:
+          nightly: true
+      - template: ci/templates/install-rust.yml
+        parameters:
+          targets:
+            - wasm32-unknown-unknown
+          cache: Web
+      # The workspace for wasm32, then a configuration it leaves out: the
+      # app's library with the smoke test's hook. The hook is library code
+      # only (`src/web.rs`), so the second pass lints the library alone; it
+      # keeps `--workspace` so that every dependency is built with the
+      # features of the first pass, and only the app is checked again.
+      - bash: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --workspace --lib --features sigiledit/web-test-hook --locked --target wasm32-unknown-unknown -- -D warnings
+        displayName: cargo clippy -D warnings (wasm32)
+      # The web build has no agent access: the MCP bridge is not in it.
+      - bash: |
+          set -euo pipefail
+          if cargo tree -p sigiledit --locked --target wasm32-unknown-unknown --edges normal | grep -q sigiledit-mcp; then
+            echo "##[error]the web build depends on sigiledit-mcp"
+            exit 1
+          fi
+        displayName: No MCP bridge in the web build
+      # wasm-bindgen-cli at exactly the version of wasm-bindgen in Cargo.lock,
+      # as the prebuilt release from wasm-bindgen's GitHub releases, checked
+      # against the SHA-256 published beside it. Seconds, where building it
+      # from source took three minutes on every run the cache did not hold it.
+      - bash: |
+          set -euo pipefail
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          name="wasm-bindgen-$version-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$name"
+          dir="$(Agent.TempDirectory)/wasm-bindgen-cli"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$name" "$url"
+          curl -fsSL --retry 3 -o "$dir/$name.sha256sum" "$url.sha256sum"
+          expected=$(cut -d ' ' -f 1 "$dir/$name.sha256sum")
+          actual=$(sha256sum "$dir/$name" | cut -d ' ' -f 1)
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo "##[error]$name: SHA-256 $actual, but the release publishes ${expected:-none}"
+            exit 1
+          fi
+          tar -xzf "$dir/$name" -C "$dir"
+          bin=$(dirname "$(find "$dir" -type f -name wasm-bindgen | head -n 1)")
+          "$bin/wasm-bindgen" --version
+          echo "##vso[task.prependpath]$bin"
+        displayName: Install wasm-bindgen-cli
+      # The smoke test's build, with its hook, served and driven in headless
+      # Chrome through the ChromeDriver on the image ($CHROMEWEBDRIVER).
+      # Every run, as the smoke test is in every run's gate.
+      - bash: ci/web/package.sh "$(Agent.TempDirectory)/sigiledit-web-test" --test-hook
+        displayName: Package the web build for the smoke test
+      # The test is its own crate, `web-smoke`, which needs nothing of the app:
+      # it builds natively in seconds, without Slint or its Linux packages.
+      - bash: |
+          set -euo pipefail
+          test -n "$SIGILEDIT_WEB_DIST"
+          # Off the step's output and stopped on exit, so it cannot hold the
+          # step open; its log is printed if the step fails.
+          log="$(Agent.TempDirectory)/chromedriver.log"
+          "$CHROMEWEBDRIVER/chromedriver" --port=9515 > "$log" 2>&1 &
+          driver=$!
+          trap 'status=$?; kill "$driver" 2>/dev/null || true; if [ "$status" -ne 0 ]; then cat "$log"; fi' EXIT
+          ready=
+          for _ in $(seq 30); do
+            if curl -sf http://localhost:9515/status > /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$ready" ]; then
+            echo "##[error]ChromeDriver did not answer on port 9515 within 30 seconds"
+            exit 1
+          fi
+          # Built first, outside the limit below, so that a cold cache's
+          # build cannot use up the time the tests are given.
+          cargo test -p web-smoke --locked --test e2e --no-run
+          # Under a limit well inside the step's own, so that a hang ends
+          # the script itself and the trap above still prints the driver's
+          # log (the agent's kill at the step's timeout prints nothing).
+          timeout --kill-after=1m 20m \
+            cargo test -p web-smoke --locked --test e2e -- smoke_
+        displayName: Web smoke test (headless Chrome)
+        timeoutInMinutes: 30
+        env:
+          SIGILEDIT_WEB_DIST: $(Agent.TempDirectory)/sigiledit-web-test
+          SIGILEDIT_CHROMEDRIVER: http://localhost:9515
+      # The web build as published: one folder of static files, ready to
+      # serve, without the test hook. A pull request skips it, as it
+      # publishes nothing.
+      - bash: ci/web/package.sh "$(Build.ArtifactStagingDirectory)/sigiledit-web"
+        displayName: Package the web build
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+      # Published only by nightly and manual runs of `main`; nothing is
+      # deployed.
+      - task: PublishPipelineArtifact@1
+        displayName: Publish sigiledit-web
+        condition: >-
+          and(
+            succeeded(),
+            in(variables['Build.Reason'], 'Schedule', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/main')
+          )
+        inputs:
+          targetPath: $(Build.ArtifactStagingDirectory)/sigiledit-web
+          artifact: sigiledit-web
+          publishLocation: pipeline
+      - template: ci/templates/trim-cache.yml
+        parameters:
+          targets:
+            - wasm32-unknown-unknown

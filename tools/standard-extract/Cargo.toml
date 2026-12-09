@@ -1,0 +1,24 @@
+[package]
+name = "standard-extract"
+description = "Extracts SigilEdit's bundled DICOM Standard datasets from the pinned edition's DocBook XML. A build-time tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Builds against the text quoted from the Standard (`sigiledit-standard`'s
+# `standard-text`), for the tests that check the text folder. Off by
+# default: the folder is left out of the public repository. The tool itself
+# writes the text folder without it.
+standard-text = ["sigiledit-standard/standard-text"]
+
+[dependencies]
+roxmltree = "0.21"
+serde = "1"
+serde_json = "1"
+sha2 = "0.11"
+sigiledit-standard = { path = "../../crates/sigiledit-standard" }
+
+[lints]
+workspace = true

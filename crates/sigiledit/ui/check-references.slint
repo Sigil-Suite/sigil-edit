@@ -1,0 +1,156 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// One row of the list: a broken object, named as its box in the reference
+// graph, or one target it misses, under it (`src/check_references.rs`).
+export struct CheckReferenceRow {
+    // A missing target, rather than an object.
+    target: bool,
+    // An object's title and line.
+    title: string,
+    line: string,
+    // A target's whole UID, and *instance* or *series* with its modality.
+    uid: string,
+    kind: string,
+    accessible: string,
+}
+
+// Tools › Check References… (6.3): the summary, then every open object
+// with a broken reference and, under each, every target it points at that
+// is not open; and *Close*. Drawn as the Dialogs and states page's shared
+// card: `panel` background, 1 px `line2` border, 10 px radius, 16 px
+// padding. The list scrolls, so the card fits the 1024 × 700 window.
+export component CheckReferencesCard inherits Rectangle {
+    in property <string> summary;
+    in property <[CheckReferenceRow]> rows;
+    // The most the list may take.
+    in property <length> max-list-height: 320px;
+
+    callback close();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Check references";
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Check references";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.summary;
+            color: root.rows.length > 0 ? Tokens.err : Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        if root.rows.length > 0: Rectangle {
+            height: min(root.rows.length * 30px + 2px, root.max-list-height);
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            clip: true;
+            accessible-role: list;
+            accessible-label: "Broken references";
+
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+
+                for row[index] in root.rows: Rectangle {
+                    height: 30px;
+                    accessible-role: list-item;
+                    accessible-label: row.accessible;
+
+                    if index > 0 && !row.target: Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Tokens.line3;
+                    }
+
+                    if !row.target: HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+
+                        Text {
+                            text: row.title;
+                            color: Tokens.fg;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.line;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+                    }
+
+                    if row.target: HorizontalLayout {
+                        padding-left: 26px;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        Text {
+                            text: row.uid;
+                            color: Tokens.err;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            text: row.kind;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+
+            CardButton {
+                text: "Close";
+                primary: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+}

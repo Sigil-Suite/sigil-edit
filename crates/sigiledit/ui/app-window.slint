@@ -1,0 +1,2980 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The workspace window (Workspace and Minimum window pages). The menu bar
+// (1.11) is Slint's `MenuBar`: native in the system menu bar on macOS and in
+// the window on Windows. Below it, from top to bottom: the top row and the
+// view row, which later stories fill; the patient panel, tag panel
+// and inspector in one row that never wraps (1.13); and the status bar.
+// Everything is drawn from `Tokens` in the theme in effect (1.12).
+
+import { AboutSlint, Palette } from "std-widgets.slint";
+import { Tokens, ThemeChoice } from "tokens.slint";
+import { ShellButton, SigilMark, ThemeSwitch } from "controls.slint";
+import { AppIcon } from "app-icon.slint";
+import { SystemScheme } from "system-scheme.slint";
+import { LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn } from "layout-rules.slint";
+import { Splitter } from "splitter.slint";
+import { SidePanel } from "side-panel.slint";
+import { TagHeader } from "tag-header.slint";
+import { StatusBar } from "status-bar.slint";
+import { StatementWindow } from "statement-window.slint";
+import { FilesSkippedCard, SkippedRow } from "files-skipped.slint";
+import { RecoverEditsCard } from "recover-edits.slint";
+import { PatientTree, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts } from "patient-tree.slint";
+import { TagTable, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix } from "tag-table.slint";
+import { DictionaryErrorCard } from "private-dictionaries.slint";
+import { SearchField } from "search-field.slint";
+import { FindView, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy } from "find-view.slint";
+import { CompareView, CompareRow, CompareStatus, CompareValueKind } from "compare-view.slint";
+import { ComplianceView, ComplianceExportPanel, ComplianceRow, ComplianceResult, ComplianceObject } from "compliance-view.slint";
+import { PendingChanges, PendingCard, PendingLine, ConfirmCard } from "pending-changes.slint";
+import { StructureSetView, StructureRow, InspectorView } from "structure-view.slint";
+import { PlanView, PlanRow, PlanRowKind, PlanField } from "plan-view.slint";
+import { DoseView, DoseField } from "dose-view.slint";
+import { AddElementPanel, AddMatchRow } from "add-element.slint";
+import { AddMissingPanel, AddMissingRow } from "add-missing.slint";
+import { BulkEditPanel } from "bulk-edit.slint";
+import { EditUidPanel } from "edit-uid.slint";
+import { RegenerateUidsPanel, RegenerateDuplicate, RegenerateReference, RegenerateShared } from "regenerate-uids.slint";
+import { FindReplacePanel } from "find-replace.slint";
+import { PatientCommandsPanel, PatientChoiceRow, PatientPreviewRow, PatientDialogMode } from "patient-commands.slint";
+import { SaveDialog, DryRunRow } from "save-dialog.slint";
+import { ReferenceGraphView, ViewTab, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
+import { CheckReferencesCard, CheckReferenceRow } from "check-references.slint";
+
+// IBM Plex Sans for UI text and IBM Plex Mono for tags, UIDs and values
+// (`Tokens.sans-font`, `Tokens.mono-font`), embedded by `build.rs`. Their
+// licence is `fonts/OFL.txt`.
+import "fonts/IBMPlexSans-Regular.ttf";
+import "fonts/IBMPlexSans-SemiBold.ttf";
+import "fonts/IBMPlexMono-Regular.ttf";
+import "fonts/IBMPlexMono-SemiBold.ttf";
+import "fonts/IBMPlexMono-Italic.ttf";
+
+export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, DoseField, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference }
+
+// What fills the space between the menu bar and the status bar: the
+// Workspace's view tabs and panels, Find in all files, Compare files, or
+// the Compliance view.
+export enum MainView { tags, find, compare, compliance }
+
+export component AppWindow inherits Window {
+    in property <string> about-text;
+    // The "Not for clinical use" statement, for Help › Not for Clinical Use
+    // Statement.
+    in property <string> statement-text;
+
+    // The side panels' preferred widths and collapsed states, as the user
+    // left them. Rust restores them at start and saves them on
+    // `layout-changed`.
+    in-out property <length> patient-width: 268px;
+    in-out property <length> inspector-width: 340px;
+    in-out property <bool> patient-collapsed: false;
+    in-out property <bool> inspector-collapsed: false;
+    // The tag table's preferred column widths, as the user left them, kept
+    // and restored with the side panels' (src/columns.rs has the defaults).
+    in-out property <ColumnWidths> tag-columns: { name: 212px, vr: 44px, vm: 44px, length: 72px };
+
+    // Open the tag info card when a row is selected: the tag header's
+    // Auto-open info and View › Auto-open Tag Info.
+    in-out property <bool> auto-open-info: true;
+
+    // A drag ended, a side panel was collapsed or expanded, or a tag table
+    // column's width was set.
+    callback layout-changed();
+    // Window › Reset Panel Layout.
+    callback reset-panel-layout();
+    // Window › Minimize.
+    callback minimize();
+
+    // Opening files (2.1). File › Open File…, Open Folder… and Open
+    // DICOMDIR… ask Rust to show the file dialog (the browser's picker in
+    // the web build) and open what is picked.
+    in property <bool> can-open: true;
+    // Whether this is the web build, in the browser: its menus leave out
+    // what only the desktop has (`src/menus.rs`), and Private
+    // Dictionaries… is disabled.
+    in property <bool> web: false;
+    callback open-file();
+    callback open-folder();
+    callback open-dicomdir();
+    // Files read in the background are ready to add to the workspace.
+    callback batches-arrived();
+    // The compliance checks run in the background are done (13.0).
+    callback compliance-arrived();
+    // The status bar's left text: the workspace counts, or *Opening…*.
+    in property <string> status-left;
+
+    // The patient tree (2.2): the rows on screen, which Rust lists. A click
+    // on a row selects it, and a Ctrl-click (Cmd-click on macOS) adds an
+    // instance to the selection or takes it out; a click on a series' caret
+    // opens or closes it.
+    in property <[PatientTreeRow]> tree-rows;
+    callback tree-row-clicked(int);
+    callback tree-row-ctrl-clicked(int);
+    callback tree-caret-clicked(int);
+
+    // The tag table (3.1): the rows on screen of the file shown, which Rust
+    // lists. A click on a caret opens or closes one sequence or item; View ›
+    // Expand All Sequences and Collapse All Sequences open or close them all
+    // (3.2).
+    in property <[TagTableRow]> tag-rows;
+    // The depth of the deepest element or sequence row listed, which the
+    // table's columns make room for: see `TagTable`.
+    in property <int> tag-deepest;
+    // Show keywords in place of dictionary names: the tag header's *Names /
+    // Keywords* switch.
+    in-out property <bool> show-keywords: false;
+    callback tag-caret-clicked(int);
+    // A click on a row selects it and, with `auto-open-info`, opens its info
+    // card (3.8) under it; a click on the selected row closes or reopens
+    // the card; a double-click opens it. Rust lists the card as a row of
+    // kind `card` and sets `tag-card`. A click on a card's link raises
+    // `open-link`, which Rust opens in the system browser when
+    // `can-open-links` (not in the web build).
+    callback tag-row-clicked(int);
+    callback tag-row-double-clicked(int);
+    in property <TagCardData> tag-card;
+    in property <bool> can-open-links: true;
+    callback open-link(string);
+    // Fix actions (13.2): a warning's Fix on the card, by its entry, adds
+    // it to pending changes. Its "Fix all of this kind" asks first: Rust
+    // sets `fix-all-text`, the count of elements, files and patients, and
+    // shows the confirmation; its *Fix all* raises `fix-all-confirmed`.
+    callback tag-fix(int);
+    callback tag-fix-all(int);
+    callback fix-all-confirmed();
+    in property <string> fix-all-text;
+    public function show-fix-all-confirm() {
+        fix-all-confirm.show();
+    }
+    callback expand-all-sequences();
+    callback collapse-all-sequences();
+    public function scroll-tag-table-to-top() {
+        tag-table.scroll-to-top();
+    }
+    // Scrolls the tag table so row `index` is in view: a match revealed
+    // from Find in all files.
+    public function scroll-tag-table-to-row(index: int) {
+        tag-table.scroll-to-row(index);
+    }
+
+    // The top row's *Search tags* field (3.3): every keystroke raises
+    // `tag-filter-edited` with the text, and Rust lists only the rows that
+    // match and the sequences above them. When a file is shown and nothing
+    // matches, Rust sets `tag-no-matches`, and the tag panel says so with
+    // `tag-filter-text`, the text trimmed.
+    callback tag-filter-edited(string);
+    in property <bool> tag-no-matches: false;
+    in property <string> tag-filter-text;
+    // Edit › Search Tags (Ctrl+F): the *Search tags* field, or in Find in
+    // all files its own search field.
+    public function focus-search() {
+        if root.main-view == MainView.find {
+            find-view.focus-search();
+        } else {
+            search.focus-field();
+        }
+    }
+
+    // What is shown between the menu bar and the status bar.
+    in-out property <MainView> main-view: MainView.tags;
+
+    // Find in all files (3.7). Edit › Find in All Files… (Ctrl+Shift+F)
+    // raises `open-find`, and Rust shows the view and focuses its field;
+    // *← Tags* raises `find-back`. Rust searches, groups and filters, and
+    // sets everything the view shows (`src/find_view.rs`).
+    callback open-find();
+    public function focus-find-search() {
+        find-view.focus-search();
+    }
+    in property <bool> find-tag-numbers: true;
+    in property <bool> find-keywords: true;
+    in property <bool> find-values: true;
+    in property <bool> find-private-tags: false;
+    in property <bool> find-match-case: false;
+    in property <bool> find-whole-word: false;
+    in property <bool> find-regex: false;
+    in property <FindGroupBy> find-group-by: FindGroupBy.value;
+    in property <[FindRow]> find-rows;
+    in property <[FindFilterOption]> find-filters;
+    in property <string> find-summary-lead;
+    in property <string> find-summary-counts;
+    in property <string> find-message;
+    in property <bool> find-message-warn: false;
+    in property <string> find-edit-label: "Edit 0 selected values…";
+    in property <bool> find-can-export: false;
+    in property <bool> find-can-select: false;
+    // The status bar while the view is shown: what was searched, the
+    // values with pending edits (in the warn colour), and the hint.
+    in property <string> find-status;
+    in property <string> find-pending;
+    callback find-back();
+    callback find-search(string);
+    callback find-toggle-option(FindOption);
+    callback find-choose-group-by(FindGroupBy);
+    callback find-filter-toggled(int, int);
+    callback find-clear-filters();
+    callback find-row-checked(int);
+    callback find-row-caret(int);
+    callback find-row-double-clicked(int);
+    callback find-export-csv();
+    callback find-select-in-tree();
+
+    // Compare files (3.6). View › Compare Files… raises `open-compare`, and
+    // Rust compares the two files selected in the patient tree and shows the
+    // view; *← Tags* raises `compare-back`. Rust sets everything the view
+    // shows (`src/compare_view.rs`). The status bar keeps its counts.
+    callback open-compare();
+    in property <string> compare-header;
+    in property <string> compare-count;
+    in property <string> compare-message;
+    in property <bool> compare-differences-only: true;
+    in property <[CompareRow]> compare-rows;
+    callback compare-back();
+    callback compare-toggle-differences-only();
+
+    // The Compliance view (13.3; Compliance page). View › Compliance
+    // (Ctrl+4) and its view tab raise `open-compliance`; Tools › Check
+    // Compliance… (F7) raises `check-compliance`, which also checks again.
+    // Rust shows the view and sets everything it shows
+    // (`src/compliance_view.rs`). The Check menu shows the profiles of
+    // Tools › Compliance Profiles by their ticks below. *Export report…*
+    // opens the export dialog, `compliance-export-open`, with *Leave out
+    // patient identifiers* ticked; its *Choose folder…* raises
+    // `compliance-export` with the tick, and Rust closes it, asks for a
+    // folder and writes. Esc, *Cancel* or a click outside closes it, and
+    // nothing is written.
+    callback open-compliance();
+    callback check-compliance();
+    in property <string> compliance-check-text;
+    in property <string> compliance-edition;
+    in property <string> compliance-scope-text;
+    in property <[string]> compliance-scopes;
+    in property <int> compliance-scope-index;
+    in property <bool> compliance-failed-only;
+    in property <string> compliance-headline;
+    in property <bool> compliance-headline-ok;
+    in property <string> compliance-subline;
+    in property <string> compliance-passed;
+    in property <string> compliance-failed;
+    in property <string> compliance-not-checked;
+    in property <[ComplianceObject]> compliance-objects;
+    in property <string> compliance-note;
+    in property <[ComplianceRow]> compliance-rows;
+    in property <string> compliance-message;
+    in property <bool> compliance-checking;
+    in property <bool> compliance-can-export;
+    in property <string> compliance-export-reason;
+    in property <string> compliance-identifiers-warning;
+    in-out property <bool> compliance-export-open: false;
+    in-out property <bool> compliance-leave-out: true;
+    callback compliance-choose-scope(int);
+    callback compliance-show-failed-only(bool);
+    callback compliance-recheck();
+    callback compliance-export(bool);
+    callback compliance-go-to-tag(int);
+    callback compliance-fix(int);
+    callback compliance-open-link(int);
+
+    // Undo and redo (4.3): Edit › Undo and Edit › Redo raise `undo` and
+    // `redo`, and are enabled while Rust says there is something to undo or
+    // redo.
+    // While a text field has the focus they are disabled, so the field
+    // keeps Ctrl+Z and Ctrl+Y for its own text.
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    callback undo();
+    callback redo();
+    // The *Add element* panel's fields count too: while it is open, its
+    // field keeps Enter, Ins, Del, Ctrl+Z and Ctrl+Y.
+    property <bool> text-focused: search.focused || find-view.search-focused || root.value-editing || root.add-open || root.add-missing-open || root.bulk-open || root.edit-uid-open || root.regenerate-open || root.replace-open || root.patient-dialog-open || root.save-open || root.compliance-export-open;
+
+    // Editing values in place (4.1, 8.4; Editing page). Edit › Edit Value
+    // (Enter) and Delete Element (Del) act on the selected row, and are
+    // enabled while Rust says it can be edited or deleted; the row's context
+    // menu and a double-click on its Value cell do the same for that row.
+    // While a value is edited, `value-editing` is set: the field keeps
+    // Enter, Del, Ctrl+Z and Ctrl+Y.
+    in property <bool> can-edit-value: false;
+    in property <bool> can-delete-element: false;
+    in property <bool> value-editing: false;
+    callback edit-value();
+    callback delete-element();
+    callback tag-row-value-double-clicked(int);
+    callback tag-row-context-edit(int);
+    callback tag-row-context-delete(int);
+    // The field: each keystroke, Enter, and Esc or *Cancel*.
+    callback value-edited(string);
+    callback value-enter();
+    callback value-cancel();
+    // *Write invalid value anyway…*: Rust sets `override-text` and shows the
+    // confirmation; its *Write invalid value* raises
+    // `value-force-confirmed`.
+    callback value-force();
+    callback value-force-confirmed();
+    in property <string> override-text;
+    // The row being edited and its field: see `TagTable`.
+    in property <int> tag-editing-index: -1;
+    in property <string> tag-edit-text;
+    in property <bool> tag-edit-blocked;
+    in property <bool> tag-edit-warning;
+    in property <string> tag-edit-label;
+    public function show-override-confirm() {
+        override-confirm.show();
+    }
+    // *Switch file to UTF-8 (ISO_IR 192)* (8.5), from a character-set block
+    // or Edit › Switch File to UTF-8…, enabled while Rust says the file
+    // shown can be switched. Rust sets `utf8-confirm-text` and shows the
+    // confirmation; its *Switch to UTF-8* raises `switch-to-utf8-confirmed`.
+    in property <bool> can-switch-to-utf8: false;
+    callback switch-to-utf8-requested();
+    callback switch-to-utf8-confirmed();
+    in property <string> utf8-confirm-text;
+    public function show-utf8-confirm() {
+        utf8-confirm.show();
+    }
+
+    // Copy and paste (4.2, 4.7) and sequence items (4.2). Edit › Copy
+    // (Ctrl+C) and Paste (Ctrl+V) act on the selected row of the tag table,
+    // through the app's own clipboard; Add Item, Remove Item, Move Item Up
+    // and Move Item Down on the selected sequence or item. Each is enabled
+    // while Rust says the selection allows it, and disabled while a text
+    // field has the focus, so the field keeps its own keys. A paste between
+    // files not known to be one patient asks first: Rust sets
+    // `paste-warning-text` and shows the warning; its *Paste anyway* raises
+    // `paste-confirmed`. A refused paste shows its reason in the error
+    // dialog.
+    in property <bool> can-copy: false;
+    in property <bool> can-paste: false;
+    in property <bool> can-add-item: false;
+    in property <bool> can-remove-item: false;
+    in property <bool> can-move-item-up: false;
+    in property <bool> can-move-item-down: false;
+    callback copy-requested();
+    callback paste-requested();
+    callback paste-confirmed();
+    callback add-item();
+    callback remove-item();
+    callback move-item-up();
+    callback move-item-down();
+    in property <string> paste-warning-text;
+    public function show-paste-warning() {
+        paste-warning.show();
+    }
+
+    // *Add element* (4.7; Editing page). Edit › Add Element… (Ins) raises
+    // `add-element-requested`, enabled while Rust says an element can be
+    // added where the selection is. Rust fills the panel's properties
+    // (`src/add_element.rs`) and sets `add-open`; Esc, *Cancel* or a click
+    // outside the panel clears it. The panel's callbacks go to Rust, which
+    // clears `add-open` once an element is added.
+    in property <bool> can-add-element: false;
+    in-out property <bool> add-open: false;
+    callback add-element-requested();
+    in property <string> add-target-text;
+    in property <string> add-query;
+    in property <[AddMatchRow]> add-matches;
+    in property <int> add-highlight;
+    in property <[string]> add-vr-choices;
+    in property <string> add-chosen-vr;
+    in property <string> add-primary-text: "Add";
+    in property <bool> add-can-confirm;
+    in property <string> add-error;
+    in property <bool> add-private-view;
+    in property <[string]> add-creators;
+    in-out property <int> add-creator-index;
+    in property <bool> add-new-creator;
+    in property <string> add-private-creator;
+    in property <string> add-private-group;
+    in property <[string]> add-private-vrs;
+    in-out property <int> add-private-vr-index;
+    in property <string> add-private-preview;
+    in property <string> add-private-error;
+    in property <bool> add-private-can-confirm;
+    callback add-query-edited(string);
+    callback add-highlighted(int);
+    callback add-vr-chosen(string);
+    callback add-confirmed();
+    callback add-private-opened();
+    callback add-private-back();
+    callback add-creator-chosen(int);
+    callback add-creator-edited(string);
+    callback add-group-edited(string);
+    callback add-private-vr-chosen(int);
+    callback add-private-confirmed();
+
+    // *Add missing attributes* (4.7; Editing page). Edit › Add Missing
+    // Attributes… raises `add-missing-requested`, enabled while Rust says
+    // the file shown has an IOD in the bundled standard and an element can
+    // be added where the selection is. Rust fills the panel's properties
+    // (`src/add_missing.rs`) and sets `add-missing-open`; Esc, *Cancel*,
+    // *Close* or a click outside the panel clears it. Rust clears it once
+    // the attributes are added.
+    in property <bool> can-add-missing: false;
+    in-out property <bool> add-missing-open: false;
+    callback add-missing-requested();
+    in property <string> add-missing-modules-text;
+    in property <[AddMissingRow]> add-missing-rows;
+    in property <string> add-missing-primary-text: "Add";
+    in property <bool> add-missing-can-confirm;
+    in property <bool> add-missing-nothing;
+    in property <string> add-missing-error;
+    callback add-missing-ticked(int, bool);
+    callback add-missing-value-edited(int, string);
+    callback add-missing-confirmed();
+
+    // Bulk edit (4.4, 3.7; Find in all files page). Edit › Bulk Edit
+    // Selection… raises `bulk-edit-requested`: in Find in all files it is
+    // enabled while a result that shows is selected (`find-can-edit`), and
+    // in the Tags view while Rust says files or a series are selected in
+    // the patient tree (`can-bulk-edit`). *Edit N selected values…* raises
+    // `find-edit-selected`, and the patient tree's *Bulk Edit Series…*,
+    // *Study…* and *Patient…* raise `tree-bulk-edit` with the row. Rust
+    // fills the dialog's properties (`src/bulk_edit.rs`) and sets
+    // `bulk-open`; Esc, *Cancel* or a click outside the dialog clears it,
+    // and nothing changes. Rust clears it once the values are set.
+    in property <bool> can-bulk-edit: false;
+    in property <bool> find-can-edit: false;
+    in-out property <bool> bulk-open: false;
+    callback bulk-edit-requested();
+    callback find-edit-selected();
+    callback tree-bulk-edit(int);
+    in property <string> bulk-title;
+    in property <bool> bulk-asks-element: true;
+    in property <string> bulk-element-query;
+    in property <string> bulk-element-text;
+    in property <bool> bulk-element-found;
+    in property <string> bulk-value;
+    in property <string> bulk-preview;
+    in property <[string]> bulk-blocked;
+    in property <string> bulk-primary-text: "Set";
+    in property <bool> bulk-can-confirm;
+    in property <string> bulk-error;
+    callback bulk-element-edited(string);
+    callback bulk-value-edited(string);
+    callback bulk-confirmed();
+
+    // Edit a UID (6.4; Dialogs and states page, *Edit a UID*). Committing an
+    // edit of a file's own SOP Instance, Series Instance, Study Instance or
+    // Frame of Reference UID in place opens it in place of staging: Rust
+    // fills its properties (`src/edit_uid.rs`) and sets `edit-uid-open`,
+    // keeping the value's editor in the tag table. Esc, *Cancel* or a click
+    // outside the dialog raise `edit-uid-cancelled`, and Rust closes it
+    // with nothing staged; it also closes it once the edit is staged.
+    in property <bool> edit-uid-open: false;
+    in property <string> edit-uid-context;
+    in property <string> edit-uid-value;
+    in property <bool> edit-uid-follow;
+    in property <string> edit-uid-option-text;
+    in property <bool> edit-uid-option-enabled;
+    in property <bool> edit-uid-share-shown;
+    in property <bool> edit-uid-share;
+    in property <string> edit-uid-share-text;
+    in property <bool> edit-uid-share-enabled;
+    in property <string> edit-uid-shared-note;
+    in property <[string]> edit-uid-notes;
+    in property <string> edit-uid-blocked;
+    in property <bool> edit-uid-can-confirm;
+    in property <string> edit-uid-error;
+    callback edit-uid-edited(string);
+    callback edit-uid-follow-toggled(bool);
+    callback edit-uid-share-toggled(bool);
+    callback edit-uid-confirmed();
+    callback edit-uid-cancelled();
+
+    // Regenerate UIDs (6.1, 6.5; Dialogs and states page, *Regenerate
+    // UIDs*). Tools › Regenerate UIDs… raises `regenerate-uids-requested`,
+    // enabled while `can-regenerate-uids` (a series or files are selected in
+    // the patient tree); *Regenerate UIDs…* in a patient, study or series
+    // row's context menu raises `tree-regenerate-uids` with the row. Rust
+    // fills the dialog's properties (`src/regenerate_uids.rs`) and sets
+    // `regenerate-open`. Esc, *Cancel* or a click outside raise
+    // `regenerate-cancelled`; Rust closes it with nothing staged, and once
+    // *Add to pending changes* staged the regeneration. *Add a folder
+    // first…* raises `regenerate-add-folder`: the folder picker opens and
+    // the dialog stays open.
+    in property <bool> can-regenerate-uids: false;
+    callback regenerate-uids-requested();
+    callback tree-regenerate-uids(int);
+    in property <bool> regenerate-open: false;
+    in property <string> regenerate-scope;
+    in property <bool> regenerate-study;
+    in property <bool> regenerate-series;
+    in property <bool> regenerate-sop;
+    in property <bool> regenerate-frame;
+    in property <string> regenerate-follow-note;
+    in property <string> regenerate-unloaded-warning;
+    in property <string> regenerate-add-folder-text;
+    in property <string> regenerate-pick-note;
+    in property <[RegenerateShared]> regenerate-shared;
+    in property <[string]> regenerate-kept-notes;
+    in property <[RegenerateDuplicate]> regenerate-duplicates;
+    in property <[RegenerateReference]> regenerate-references;
+    in property <string> regenerate-dicomdir-note;
+    in property <[string]> regenerate-zip-notes;
+    in property <bool> regenerate-can-confirm;
+    in property <string> regenerate-error;
+    in property <bool> regenerate-dry-shown;
+    in property <string> regenerate-dry-status;
+    in property <int> regenerate-dry-files-written;
+    in property <int> regenerate-dry-tags-changed;
+    in property <int> regenerate-dry-stale-count;
+    in property <[DryRunRow]> regenerate-dry-rows;
+    callback regenerate-kind-toggled(int, bool);
+    callback regenerate-picked(int, int);
+    callback regenerate-share-toggled(int, bool);
+    callback regenerate-add-folder();
+    callback regenerate-dry-run();
+    callback regenerate-confirmed();
+    callback regenerate-cancelled();
+    // Tools › Rebuild DICOMDIR… (6.5): opens *Save changes* in place with
+    // *Rebuild DICOMDIR* ticked, enabled while a DICOMDIR was opened.
+    in property <bool> can-rebuild-dicomdir: false;
+    callback rebuild-dicomdir-requested();
+
+    // Merge patients, Split patient and Move files to patient (2.4; Dialogs
+    // and states page, *Merge patients*). Tools › Merge Patients…, Split
+    // Patient… and Move Files to Patient… raise `merge-patients-requested`,
+    // `split-patient-requested` and `move-files-requested`; each is enabled
+    // while Rust says its conditions are met: two open patients or more for
+    // Merge, files of one patient selected in the tree for Split, and also
+    // another open patient for Move. Rust fills the dialog's properties
+    // (`src/patient_commands.rs`) and sets `patient-dialog-open`; Esc,
+    // *Cancel* or a click outside the dialog clears it, and nothing
+    // changes. Rust clears it once the command is applied.
+    in property <bool> can-merge-patients: false;
+    in property <bool> can-split-patient: false;
+    in property <bool> can-move-files: false;
+    in-out property <bool> patient-dialog-open: false;
+    callback merge-patients-requested();
+    callback split-patient-requested();
+    callback move-files-requested();
+    in property <PatientDialogMode> patient-mode;
+    in property <string> patient-title;
+    in property <string> patient-context;
+    in property <[PatientChoiceRow]> patient-rows;
+    in property <string> patient-new-id;
+    in property <string> patient-new-issuer;
+    in property <string> patient-new-name;
+    in property <string> patient-new-birth-date;
+    in property <string> patient-summary;
+    in property <[PatientPreviewRow]> patient-preview;
+    in property <[string]> patient-warnings;
+    in property <[string]> patient-blocked;
+    in property <string> patient-notice;
+    in property <bool> patient-move-instead;
+    in property <string> patient-primary-text;
+    in property <bool> patient-can-confirm;
+    in property <string> patient-error;
+    callback patient-row-included(int, bool);
+    callback patient-row-kept(int);
+    callback patient-field-edited(int, string);
+    callback patient-move-instead-clicked();
+    callback patient-confirmed();
+
+    // Find and replace (4.5). Edit › Find and Replace… (Ctrl+H) raises
+    // `replace-requested`; Rust fills the dialog's properties
+    // (`src/find_replace.rs`) and sets `replace-open`. Esc, *Cancel* or a
+    // click outside the dialog clears it, and nothing changes. *Preview*
+    // (Enter in a field) raises `replace-preview-requested`; the primary
+    // button replaces, once a preview has run, and Rust then clears
+    // `replace-open`.
+    in-out property <bool> replace-open: false;
+    callback replace-requested();
+    in property <string> replace-find-text;
+    in property <string> replace-replace-text;
+    in property <bool> replace-match-case;
+    in property <bool> replace-whole-word;
+    in property <bool> replace-regex;
+    in property <bool> replace-private-tags;
+    in property <string> replace-preview;
+    in property <bool> replace-preview-warn;
+    in property <[string]> replace-blocked;
+    in property <string> replace-primary-text: "Replace";
+    in property <bool> replace-can-confirm;
+    in property <string> replace-error;
+    callback replace-find-edited(string);
+    callback replace-replace-edited(string);
+    callback replace-option-toggled(FindOption);
+    callback replace-preview-requested();
+    callback replace-confirmed();
+
+    // The RT view at the top of the inspector (section 5), for the kind of
+    // instance in the tag table; `none` for any other. Rust sets it
+    // (`src/inspector_view.rs`).
+    in-out property <InspectorView> inspector-view: InspectorView.none;
+    // The structure set view (5.1): its line under the title and its rows
+    // (`src/structure_view.rs`). A click on a row selects the structure's
+    // Structure Set ROI item in the tag tree.
+    in property <string> structure-subtitle;
+    in property <[StructureRow]> structure-rows;
+    callback structure-row-clicked(int);
+    // The plan view (5.2, 5.10): its line under the title, its rows, and
+    // for an ion or brachytherapy plan its summary fields
+    // (`src/plan_view.rs`). A click on a row selects its beam's or control
+    // point's item in the tag tree; a click on its caret opens or closes it.
+    // Rust brings a row into view by giving its span and a new request
+    // number.
+    in property <string> plan-subtitle;
+    in property <[PlanRow]> plan-rows;
+    in property <bool> plan-summary;
+    in property <[PlanField]> plan-fields;
+    in property <int> plan-scroll-request;
+    in property <length> plan-scroll-top;
+    in property <length> plan-scroll-height;
+    callback plan-row-clicked(int);
+    callback plan-row-toggled(int);
+    // The dose view (5.3): its line under the title and its fields
+    // (`src/dose_view.rs`). It has no edit controls and no selection.
+    in property <string> dose-subtitle;
+    in property <[DoseField]> dose-fields;
+
+    // Whether any file is open: View › Reference Graph and Tools › Check
+    // References… are enabled while one is. Rust sets it.
+    in property <bool> has-files: false;
+
+    // The reference graph (5.4; RT views page, *Reference graph*). View ›
+    // Reference Graph raises `open-reference-graph`: Rust builds the graph,
+    // sets `graph-open` and `graph-active`, and the graph takes the tag
+    // panel's place, as a *Reference graph* tab beside the *Tag tree* tab in
+    // the view row. The tabs switch between the two; the tab's × closes the
+    // graph. Rust lays the graph out and sets what it shows
+    // (`src/reference_graph.rs`); a click on a box raises
+    // `graph-node-clicked`, which selects its object in the patient tree.
+    in-out property <bool> graph-open: false;
+    in-out property <bool> graph-active: false;
+    callback open-reference-graph();
+    in property <string> graph-count;
+    in property <string> graph-footer;
+    in property <[GraphGroupBox]> graph-groups;
+    in property <[GraphNodeBox]> graph-nodes;
+    in property <[GraphArrow]> graph-arrows;
+    in property <length> graph-width;
+    in property <length> graph-height;
+    in property <string> graph-missing-border;
+    callback graph-node-clicked(int);
+    // Whether the tag table is on screen: the Tags view, without the
+    // graph in its place. The Edit items that act on its selected row need
+    // it.
+    property <bool> tag-table-shown: root.main-view == MainView.tags && !root.graph-active;
+
+    // Tools › Check References… (6.3) raises `check-references-requested`;
+    // Rust fills the dialog (`src/check_references.rs`) and shows it.
+    callback check-references-requested();
+    in property <string> check-summary;
+    in property <[CheckReferenceRow]> check-rows;
+    public function show-check-references() {
+        check-references.show();
+    }
+
+    // Pending changes (2.4, 4.3), in the inspector: the totals, the
+    // *Patient* select's entries and choice, one card per command, and how
+    // many commands are pending, which the collapsed inspector's badge
+    // shows. Rust sets them all (`src/pending.rs`).
+    in property <string> pending-totals;
+    in property <[string]> pending-patients;
+    in-out property <int> pending-patient-index: 0;
+    in property <[PendingCard]> pending-cards;
+    in property <int> pending-count: 0;
+    in property <string> pending-badge-label;
+    callback pending-patient-chosen(int);
+    // *Discard* asks first, with `discard-text`; confirming raises
+    // `discard`.
+    in property <string> discard-text;
+    callback discard();
+    // Closing the window with pending changes: Rust keeps the window open
+    // and shows this prompt, with `close-text`. Its *Save…* raises
+    // `close-saving`, which opens the *Save changes* dialog and closes the
+    // window once the save is done; its *Discard* raises
+    // `close-discarding`.
+    in property <string> close-text;
+    callback close-discarding();
+    callback close-saving();
+
+    // Saving (9.1, 4.3). File › Save (Ctrl+S) and *Review & save…* raise
+    // `save-requested` while `can-save`: edits are pending, on the desktop.
+    // Rust fills the *Save changes* dialog's properties
+    // (`src/save_dialog.rs`) and sets `save-open`; *Cancel*, ✕ and Esc
+    // clear it and raise `save-cancelled`, and nothing is written. Only
+    // the primary button, `save-confirmed`, writes.
+    in property <bool> can-save: false;
+    in-out property <bool> save-open: false;
+    callback save-requested();
+    // File › Write Copies… (Ctrl+Shift+S): the same dialog, in *Write
+    // copies* mode (9.3).
+    callback save-copies-requested();
+    in property <string> save-summary;
+    in property <string> save-in-place-reason;
+    in property <string> save-heading;
+    in property <string> save-listing;
+    in property <bool> save-keep-backups: true;
+    // Backups are on whatever the user chose: several files saved in place
+    // (9.6).
+    in property <bool> save-backups-forced;
+    in property <string> save-backups-forced-note;
+    in property <string> save-footer-note;
+    in property <string> save-backup-folder;
+    in property <string> save-changed-title;
+    in property <string> save-changed-text;
+    in property <bool> save-can-overwrite-anyway: true;
+    in property <string> save-overwrite-reason;
+    in property <[string]> save-dropped;
+    in property <string> save-dicomdir-text;
+    // *Rebuild DICOMDIR* beside the DICOMDIR warning (6.5): shown in place
+    // while a DICOMDIR was opened; raises `save-rebuild-toggled`.
+    in property <bool> save-can-rebuild-dicomdir;
+    in property <bool> save-rebuild-dicomdir;
+    callback save-rebuild-toggled(bool);
+    // The *UIDs* group (6.2): new SOP Instance UIDs chosen, and the note on
+    // references not updated; `save-uid-choice-toggled` gives `true` for
+    // new UIDs.
+    in property <bool> save-uid-new;
+    in property <string> save-uid-note;
+    callback save-uid-choice-toggled(bool);
+    in property <string> save-undo-note;
+    in property <string> save-primary-text: "Overwrite";
+    in property <bool> save-can-confirm;
+    in property <string> save-blocked;
+    in property <string> save-error;
+    // While a finished save is still being written to the user's folders
+    // (the web build): the dialog stays open, and *Cancel*, ✕, Esc and its
+    // options do nothing until the write ends.
+    in property <bool> save-busy;
+    // *Write copies* mode (9.3): the mode chosen, then the options, each as
+    // Rust works it out. The layout and clash policy are indexes into the
+    // dialog's lists.
+    in property <bool> save-copies-mode;
+    in property <string> save-output-folder;
+    in property <int> save-layout-index;
+    in property <int> save-clash-index;
+    in property <string> save-pattern;
+    in property <bool> save-pattern-enabled: true;
+    in property <string> save-unedited-label;
+    in property <bool> save-include-unedited;
+    in property <string> save-copies-note;
+    // The change log and the dry run (9.4, 9.5; 5.7). *Also export it as
+    // CSV and JSON* raises `save-export-toggled`. File › Dry Run… raises
+    // `dry-run-requested`: Rust opens the dialog, then sets
+    // `save-show-dry-run`, which scrolls it to the dry run.
+    in property <string> save-change-log-text;
+    in property <bool> save-export-change-log: true;
+    in property <string> save-dry-status;
+    in property <int> save-files-written;
+    in property <int> save-tags-changed;
+    in property <int> save-stale-count;
+    in property <[DryRunRow]> save-dry-rows;
+    in property <[string]> save-stale-notes;
+    in property <string> save-agent-note;
+    in property <bool> save-show-dry-run;
+    callback save-export-toggled(bool);
+    callback dry-run-requested();
+    // File › Export Change Log…: the last save's change log, as CSV and
+    // JSON, to a folder the user picks. Enabled while one is kept, on the
+    // desktop.
+    in property <bool> can-export-change-log: false;
+    callback export-change-log-requested();
+    callback save-mode-chosen(bool);
+    callback save-choose-output-folder();
+    callback save-layout-chosen(int);
+    callback save-clash-chosen(int);
+    callback save-pattern-edited(string);
+    callback save-unedited-toggled(bool);
+    callback save-backups-toggled(bool);
+    callback save-choose-backup-folder();
+    callback save-reload();
+    callback save-overwrite-anyway();
+    callback save-confirmed();
+    callback save-cancelled();
+    public function show-close-prompt() {
+        close-prompt.show();
+    }
+
+    // File › Private Dictionaries… (3.4): Rust asks for a CSV file and loads
+    // it. When it cannot, it sets the text, `<file name>: <reason>`, and
+    // shows the error.
+    callback load-private-dictionary();
+    in property <string> dictionary-error-text;
+    // The error's title: *Private dictionary not loaded*, or *CSV not
+    // exported* when Find in all files' *Export CSV* could not write.
+    in property <string> dictionary-error-title: "Private dictionary not loaded";
+    public function show-dictionary-error() {
+        dictionary-error.show();
+    }
+
+    // The Files skipped dialog's texts, set by Rust before it shows it.
+    in property <string> skipped-title;
+    in property <string> skipped-summary;
+    in property <[SkippedRow]> skipped-rows;
+    in property <string> skipped-list-text;
+    public function show-files-skipped() {
+        files-skipped.show();
+    }
+
+    // *Recover unsaved edits* (9.7), at launch after a crash: Rust sets the
+    // message and one line per edit, then shows it. Each button closes it
+    // and raises its callback.
+    in property <string> recover-message;
+    in property <[string]> recover-lines;
+    callback recover-discard();
+    callback recover-restore();
+    public function show-recover-edits() {
+        recover-edits.show();
+    }
+
+    // *Interrupted save* (9.6), at launch before *Recover unsaved edits*:
+    // Rust finishes or rolls back a save a crash interrupted, sets the title
+    // and text, and shows it. OK closes it and raises
+    // `interrupted-save-closed`, which offers the recovery file next.
+    in property <string> interrupted-save-title: "Interrupted save";
+    in property <string> interrupted-save-text;
+    callback interrupted-save-closed();
+    public function show-interrupted-save() {
+        interrupted-save.show();
+    }
+
+    // The theme (1.12). Rust owns it: the View items and the moon/sun switch
+    // raise callbacks, and Rust sets the choice, the theme in effect and
+    // `Tokens.dark`.
+    // The user's choice, shown by the View items' ✓.
+    in property <ThemeChoice> theme-choice: ThemeChoice.match-system;
+    // Whether the dark theme is in effect, shown by the moon/sun switch.
+    in property <bool> dark-in-effect: false;
+    // Whether the operating system's theme is dark, for Match System.
+    in property <bool> system-dark: false;
+    // View › Dark Theme, Light Theme or Match System Theme was chosen.
+    callback choose-theme(ThemeChoice);
+    // The moon/sun switch was flipped.
+    callback toggle-dark-theme();
+    // `system-dark` changed, so Match System may resolve differently.
+    callback theme-inputs-changed();
+    changed system-dark => {
+        root.theme-inputs-changed();
+    }
+
+    // Slint's own widgets (the in-window menu bar, About Slint) follow the
+    // theme in effect rather than the operating system's.
+    init => {
+        root.sync-palette();
+        root.sync-theme-ticks();
+    }
+    changed dark-in-effect => {
+        root.sync-palette();
+    }
+    function sync-palette() {
+        Palette.color-scheme = root.dark-in-effect ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // The ✓ of the three theme items, a radio group. As with the panels
+    // below, a checkable MenuItem sets `checked` itself when activated, so
+    // the ticks are set from the choice rather than bound to it.
+    property <bool> dark-ticked;
+    property <bool> light-ticked;
+    property <bool> system-ticked;
+    changed theme-choice => {
+        root.sync-theme-ticks();
+    }
+    function sync-theme-ticks() {
+        self.dark-ticked = root.theme-choice == ThemeChoice.dark;
+        self.light-ticked = root.theme-choice == ThemeChoice.light;
+        self.system-ticked = root.theme-choice == ThemeChoice.match-system;
+    }
+
+    // The IHE-RO profiles checked besides the DICOM rules (13.1), shown by
+    // the ✓ of Tools › Compliance Profiles items. A checkable MenuItem sets
+    // `checked` itself when activated; Rust then sets each tick from the
+    // selection it keeps.
+    in-out property <bool> brto-ii-ticked;
+    in-out property <bool> mmro-iii-ticked;
+    in-out property <bool> tppc-ticked;
+    // A profile item was chosen: the profile's id and whether it is now on.
+    callback choose-profile(string, bool);
+
+    // The ✓ of View › Patient Panel and View › Inspector Panel. A checkable
+    // MenuItem sets `checked` itself when activated, which would end a
+    // binding to the collapsed state, so these follow it through `changed`.
+    property <bool> patient-shown: true;
+    property <bool> inspector-shown: true;
+    changed patient-collapsed => {
+        self.patient-shown = !self.patient-collapsed;
+    }
+    changed inspector-collapsed => {
+        self.inspector-shown = !self.inspector-collapsed;
+    }
+
+    // The widths the panels are drawn at, from the layout rules.
+    property <PanelWidths> fitted: LayoutRules.fit(
+        root.width, root.patient-width, root.patient-collapsed,
+        root.inspector-width, root.inspector-collapsed);
+
+    title: "SigilEdit";
+    icon: AppIcon.image;
+    min-width: 1024px;
+    min-height: 700px;
+    background: Tokens.bg;
+    default-font-family: Tokens.sans-font;
+    default-font-size: Tokens.body-size;
+
+    // The menus of the design overview's Menus table. `src/menus.rs` holds
+    // the same table as data, and the UI tests check this bar against it.
+    // Shortcuts use Control, which Slint maps to Cmd on macOS (1.6). Items
+    // for features that are not built yet exist but are disabled.
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Open File…";
+                shortcut: @keys(Control + O);
+                enabled: root.can-open;
+                activated => {
+                    root.open-file();
+                }
+            }
+            MenuItem {
+                title: "Open Folder…";
+                shortcut: @keys(Control + Shift + O);
+                enabled: root.can-open;
+                activated => {
+                    root.open-folder();
+                }
+            }
+            MenuItem {
+                title: "Open DICOMDIR…";
+                enabled: root.can-open;
+                activated => {
+                    root.open-dicomdir();
+                }
+            }
+            Menu {
+                title: "Open Recent";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Private Dictionaries…";
+                enabled: root.can-open && !root.web;
+                activated => {
+                    root.load-private-dictionary();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Save";
+                shortcut: @keys(Control + S);
+                enabled: root.can-save && !root.text-focused;
+                activated => {
+                    root.save-requested();
+                }
+            }
+            MenuItem {
+                title: "Write Copies…";
+                shortcut: @keys(Control + Shift + S);
+                enabled: root.can-save && !root.text-focused;
+                activated => {
+                    root.save-copies-requested();
+                }
+            }
+            MenuItem {
+                title: "Dry Run…";
+                enabled: root.can-save && !root.text-focused;
+                activated => {
+                    root.dry-run-requested();
+                }
+            }
+            MenuItem {
+                title: "Export Change Log…";
+                enabled: root.can-export-change-log && !root.text-focused;
+                activated => {
+                    root.export-change-log-requested();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Close Patient";
+                shortcut: @keys(Control + W);
+                enabled: false;
+            }
+        }
+
+        Menu {
+            title: "Edit";
+            MenuItem {
+                title: "Undo";
+                shortcut: @keys(Control + Z);
+                enabled: root.can-undo && !root.text-focused;
+                activated => {
+                    root.undo();
+                }
+            }
+            MenuItem {
+                title: "Redo";
+                shortcut: @keys(Control + Y);
+                enabled: root.can-redo && !root.text-focused;
+                activated => {
+                    root.redo();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Edit Value";
+                shortcut: @keys(Return);
+                enabled: root.can-edit-value && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.edit-value();
+                }
+            }
+            MenuItem {
+                title: "Add Element…";
+                shortcut: @keys(Insert);
+                enabled: root.can-add-element && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.add-element-requested();
+                }
+            }
+            MenuItem {
+                title: "Add Missing Attributes…";
+                enabled: root.can-add-missing && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.add-missing-requested();
+                }
+            }
+            MenuItem {
+                title: "Delete Element";
+                shortcut: @keys(Delete);
+                enabled: root.can-delete-element && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.delete-element();
+                }
+            }
+            MenuItem {
+                title: "Copy";
+                shortcut: @keys(Control + C);
+                enabled: root.can-copy && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.copy-requested();
+                }
+            }
+            MenuItem {
+                title: "Paste";
+                shortcut: @keys(Control + V);
+                enabled: root.can-paste && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.paste-requested();
+                }
+            }
+            MenuItem {
+                title: "Add Item";
+                shortcut: @keys(Control + Shift + Insert);
+                enabled: root.can-add-item && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.add-item();
+                }
+            }
+            MenuItem {
+                title: "Remove Item";
+                shortcut: @keys(Control + Shift + Delete);
+                enabled: root.can-remove-item && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.remove-item();
+                }
+            }
+            MenuItem {
+                title: "Move Item Up";
+                shortcut: @keys(Alt + UpArrow);
+                enabled: root.can-move-item-up && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.move-item-up();
+                }
+            }
+            MenuItem {
+                title: "Move Item Down";
+                shortcut: @keys(Alt + DownArrow);
+                enabled: root.can-move-item-down && root.tag-table-shown && !root.text-focused;
+                activated => {
+                    root.move-item-down();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Search Tags";
+                shortcut: @keys(Control + F);
+                activated => {
+                    root.focus-search();
+                }
+            }
+            MenuItem {
+                title: "Find in All Files…";
+                shortcut: @keys(Control + Shift + F);
+                activated => {
+                    root.open-find();
+                }
+            }
+            MenuItem {
+                title: "Find and Replace…";
+                shortcut: @keys(Control + H);
+                activated => {
+                    root.replace-requested();
+                }
+            }
+            MenuItem {
+                title: "Bulk Edit Selection…";
+                enabled: !root.text-focused && (root.main-view == MainView.find ? root.find-can-edit
+                    : root.main-view == MainView.tags && root.can-bulk-edit);
+                activated => {
+                    root.bulk-edit-requested();
+                }
+            }
+            MenuItem {
+                title: "Switch File to UTF-8…";
+                enabled: root.can-switch-to-utf8 && root.tag-table-shown;
+                activated => {
+                    root.switch-to-utf8-requested();
+                }
+            }
+        }
+
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Tag Tree";
+                shortcut: @keys(Control + "1");
+                enabled: false;
+            }
+            MenuItem {
+                title: "Graphics";
+                shortcut: @keys(Control + "2");
+                enabled: false;
+            }
+            MenuItem {
+                title: "Beam's-Eye View";
+                shortcut: @keys(Control + "3");
+                enabled: false;
+            }
+            MenuItem {
+                title: "Compliance";
+                shortcut: @keys(Control + "4");
+                activated => {
+                    root.open-compliance();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Patient Panel";
+                shortcut: @keys(Control + B);
+                checkable: true;
+                checked <=> root.patient-shown;
+                activated => {
+                    root.patient-collapsed = !self.checked;
+                    root.layout-changed();
+                }
+            }
+            MenuItem {
+                title: "Inspector Panel";
+                shortcut: @keys(Control + I);
+                checkable: true;
+                checked <=> root.inspector-shown;
+                activated => {
+                    root.inspector-collapsed = !self.checked;
+                    root.layout-changed();
+                }
+            }
+            MenuItem {
+                title: "Auto-open Tag Info";
+                checkable: true;
+                checked <=> root.auto-open-info;
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Expand All Sequences";
+                activated => {
+                    root.expand-all-sequences();
+                }
+            }
+            MenuItem {
+                title: "Collapse All Sequences";
+                activated => {
+                    root.collapse-all-sequences();
+                }
+            }
+            MenuItem {
+                title: "Compare Files…";
+                activated => {
+                    root.open-compare();
+                }
+            }
+            MenuItem {
+                title: "Reference Graph";
+                enabled: root.has-files;
+                activated => {
+                    root.open-reference-graph();
+                }
+            }
+            MenuSeparator { }
+            // Choosing the item that is already ticked leaves the choice
+            // as it is, but the item has unticked itself: hence the sync.
+            MenuItem {
+                title: "Dark Theme";
+                checkable: true;
+                checked <=> root.dark-ticked;
+                activated => {
+                    root.choose-theme(ThemeChoice.dark);
+                    root.sync-theme-ticks();
+                }
+            }
+            MenuItem {
+                title: "Light Theme";
+                checkable: true;
+                checked <=> root.light-ticked;
+                activated => {
+                    root.choose-theme(ThemeChoice.light);
+                    root.sync-theme-ticks();
+                }
+            }
+            MenuItem {
+                title: "Match System Theme";
+                checkable: true;
+                checked <=> root.system-ticked;
+                activated => {
+                    root.choose-theme(ThemeChoice.match-system);
+                    root.sync-theme-ticks();
+                }
+            }
+        }
+
+        Menu {
+            title: "Plan";
+            MenuItem {
+                title: "Set Beam Angles…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Shift Isocenter…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Scale MU…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Rename Structure…";
+                enabled: false;
+            }
+        }
+
+        Menu {
+            title: "Tools";
+            MenuItem {
+                title: "Check Compliance…";
+                shortcut: @keys(F7);
+                activated => {
+                    root.check-compliance();
+                }
+            }
+            // Each profile is switched on or off by itself; Rust keeps the
+            // selection and sets the ticks from it.
+            Menu {
+                title: "Compliance Profiles";
+                MenuItem {
+                    title: "BRTO-II";
+                    checkable: true;
+                    checked <=> root.brto-ii-ticked;
+                    activated => {
+                        root.choose-profile("BRTO-II", self.checked);
+                    }
+                }
+                MenuItem {
+                    title: "MMRO-III";
+                    checkable: true;
+                    checked <=> root.mmro-iii-ticked;
+                    activated => {
+                        root.choose-profile("MMRO-III", self.checked);
+                    }
+                }
+                MenuItem {
+                    title: "TPPC";
+                    checkable: true;
+                    checked <=> root.tppc-ticked;
+                    activated => {
+                        root.choose-profile("TPPC", self.checked);
+                    }
+                }
+            }
+            MenuItem {
+                title: "Check References…";
+                enabled: root.has-files;
+                activated => {
+                    root.check-references-requested();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "De-identify…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Regenerate UIDs…";
+                enabled: !root.text-focused && root.can-regenerate-uids;
+                activated => {
+                    root.regenerate-uids-requested();
+                }
+            }
+            MenuItem {
+                title: "Rebuild DICOMDIR…";
+                enabled: !root.text-focused && root.can-rebuild-dicomdir;
+                activated => {
+                    root.rebuild-dicomdir-requested();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Merge Patients…";
+                enabled: !root.text-focused && root.can-merge-patients;
+                activated => {
+                    root.merge-patients-requested();
+                }
+            }
+            MenuItem {
+                title: "Split Patient…";
+                enabled: !root.text-focused && root.can-split-patient;
+                activated => {
+                    root.split-patient-requested();
+                }
+            }
+            MenuItem {
+                title: "Move Files to Patient…";
+                enabled: !root.text-focused && root.can-move-files;
+                activated => {
+                    root.move-files-requested();
+                }
+            }
+            MenuSeparator { }
+            // The web build has no agent access (`src/menus.rs`).
+            if !root.web: MenuItem {
+                title: "Agent Access (MCP)…";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Settings…";
+                shortcut: @keys(Control + ",");
+                enabled: false;
+            }
+        }
+
+        Menu {
+            title: "Window";
+            MenuItem {
+                title: "Job History";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Reset Panel Layout";
+                activated => {
+                    root.reset-panel-layout();
+                }
+            }
+            MenuItem {
+                title: "Minimize";
+                activated => {
+                    root.minimize();
+                }
+            }
+        }
+
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "DICOM Dictionary";
+                shortcut: @keys(F1);
+                enabled: false;
+            }
+            MenuItem {
+                title: "Keyboard Shortcuts";
+                enabled: false;
+            }
+            MenuItem {
+                title: "Not for Clinical Use Statement";
+                activated => {
+                    statement-popup.show();
+                }
+            }
+            MenuItem {
+                title: "About SigilEdit";
+                activated => {
+                    about.show();
+                }
+            }
+        }
+    }
+
+    // The body is placed explicitly rather than sizing the window: the
+    // window's minimum is its own 1024 × 700, and the panel widths, which
+    // depend on the window width, cannot feed back into it.
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        // The Workspace's rows and panels, or Find in all files or Compare
+        // files in their place: all fill the same space, and only the one
+        // shown is visible.
+        Rectangle {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.tags;
+
+                    // The top row: the *Search tags* field, then the moon/sun switch, at
+                    // the right. *All files* and the MCP status come with later stories.
+                    // The menus are in the menu bar above it.
+                    Rectangle {
+                        height: 32px;
+                        background: Tokens.panel;
+
+                        HorizontalLayout {
+                            alignment: end;
+                            padding-right: 12px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            spacing: 8px;
+
+                            search := SearchField {
+                                edited(text) => {
+                                    root.tag-filter-edited(text);
+                                }
+                            }
+
+                            ThemeSwitch {
+                                dark: root.dark-in-effect;
+                                toggled => {
+                                    root.toggle-dark-theme();
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Tokens.line;
+                        }
+                    }
+
+                    // The view row: the view tabs, *Tag tree* and, while it is
+                    // open, *Reference graph* with its ×. The check selector
+                    // and issues come with later stories.
+                    Rectangle {
+                        height: 48px;
+                        background: Tokens.panel;
+
+                        HorizontalLayout {
+                            alignment: start;
+                            padding-left: 8px;
+                            spacing: 4px;
+                            accessible-role: tab-list;
+                            accessible-label: "Views";
+
+                            ViewTab {
+                                text: "Tag tree";
+                                active: !root.graph-active;
+                                clicked => {
+                                    root.graph-active = false;
+                                }
+                            }
+
+                            if root.graph-open: ViewTab {
+                                text: "Reference graph";
+                                active: root.graph-active;
+                                closable: true;
+                                close-label: "Close reference graph";
+                                clicked => {
+                                    root.graph-active = true;
+                                }
+                                close => {
+                                    root.graph-open = false;
+                                    root.graph-active = false;
+                                }
+                            }
+
+                            ViewTab {
+                                text: "Compliance";
+                                active: false;
+                                clicked => {
+                                    root.open-compliance();
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Tokens.line;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+
+                        SidePanel {
+                            width: root.fitted.patient;
+                            side: PanelSide.patient;
+                            heading: "WORKSPACE";
+                            collapsed: root.patient-collapsed;
+                            collapse-label: "Collapse patient panel";
+                            expand-label: "Expand patient panel";
+                            accessible-role: groupbox;
+                            accessible-label: "Patient panel";
+                            toggled => {
+                                root.patient-collapsed = !root.patient-collapsed;
+                                root.layout-changed();
+                            }
+
+                            PatientTree {
+                                vertical-stretch: 1;
+                                rows: root.tree-rows;
+                                row-clicked(index) => {
+                                    root.tree-row-clicked(index);
+                                }
+                                row-ctrl-clicked(index) => {
+                                    root.tree-row-ctrl-clicked(index);
+                                }
+                                caret-clicked(index) => {
+                                    root.tree-caret-clicked(index);
+                                }
+                                regenerate-clicked(index) => {
+                                    root.tree-regenerate-uids(index);
+                                }
+                                bulk-edit-clicked(index) => {
+                                    root.tree-bulk-edit(index);
+                                }
+                            }
+                        }
+
+                        Splitter {
+                            enabled: !root.patient-collapsed;
+                            grow-direction: 1;
+                            accessible-label: "Resize patient panel";
+                            moved(dx) => {
+                                root.patient-width = LayoutRules.drag-width(
+                                    PanelSide.patient, root.fitted.patient, dx, root.width, root.fitted.inspector);
+                            }
+                            released => {
+                                root.layout-changed();
+                            }
+                        }
+
+                        // The tag panel, or the reference graph in its place.
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0;
+                            background: Tokens.bg;
+                            clip: true;
+
+                            Rectangle {
+                                width: parent.width;
+                                height: parent.height;
+                                visible: !root.graph-active;
+                                accessible-role: groupbox;
+                                accessible-label: "Tag panel";
+
+                                VerticalLayout {
+                                    TagHeader {
+                                        overflowing: LayoutRules.header-overflows(root.fitted.tag);
+                                        auto-open-info <=> root.auto-open-info;
+                                        show-keywords <=> root.show-keywords;
+                                    }
+
+                                    Rectangle {
+                                        vertical-stretch: 1;
+
+                                        tag-table := TagTable {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            rows: root.tag-rows;
+                                            show-keywords: root.show-keywords;
+                                            card: root.tag-card;
+                                            can-open-links: root.can-open-links;
+                                            deepest: root.tag-deepest;
+                                            column-prefs <=> root.tag-columns;
+                                            columns-changed => {
+                                                root.layout-changed();
+                                            }
+                                            caret-clicked(index) => {
+                                                root.tag-caret-clicked(index);
+                                            }
+                                            row-clicked(index) => {
+                                                root.tag-row-clicked(index);
+                                            }
+                                            row-double-clicked(index) => {
+                                                root.tag-row-double-clicked(index);
+                                            }
+                                            open-link(url) => {
+                                                root.open-link(url);
+                                            }
+                                            fix(entry) => {
+                                                root.tag-fix(entry);
+                                            }
+                                            fix-all(entry) => {
+                                                root.tag-fix-all(entry);
+                                            }
+                                            editing-index: root.tag-editing-index;
+                                            edit-text: root.tag-edit-text;
+                                            edit-blocked: root.tag-edit-blocked;
+                                            edit-warning: root.tag-edit-warning;
+                                            edit-label: root.tag-edit-label;
+                                            row-value-double-clicked(index) => {
+                                                root.tag-row-value-double-clicked(index);
+                                            }
+                                            value-edited(text) => {
+                                                root.value-edited(text);
+                                            }
+                                            value-enter => {
+                                                root.value-enter();
+                                            }
+                                            value-cancel => {
+                                                root.value-cancel();
+                                            }
+                                            value-force => {
+                                                root.value-force();
+                                            }
+                                            switch-charset => {
+                                                root.switch-to-utf8-requested();
+                                            }
+                                            row-context-edit(index) => {
+                                                root.tag-row-context-edit(index);
+                                            }
+                                            row-context-delete(index) => {
+                                                root.tag-row-context-delete(index);
+                                            }
+                                        }
+
+                                        // A search with no matches (3.3) says so in place of
+                                        // an empty table. Not drawn on the board.
+                                        if root.tag-no-matches: Rectangle {
+                                            background: Tokens.bg;
+
+                                            // Takes the clicks and wheel the empty table
+                                            // would.
+                                            TouchArea { }
+
+                                            Text {
+                                                x: 16px;
+                                                y: 0;
+                                                width: parent.width - 32px;
+                                                height: parent.height;
+                                                text: "No tags match “" + root.tag-filter-text + "”";
+                                                color: Tokens.muted;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.graph-active: ReferenceGraphView {
+                                x: 8px;
+                                y: 8px;
+                                width: parent.width - 16px;
+                                height: parent.height - 16px;
+                                count-text: root.graph-count;
+                                footer: root.graph-footer;
+                                groups: root.graph-groups;
+                                nodes: root.graph-nodes;
+                                arrows: root.graph-arrows;
+                                graph-width: root.graph-width;
+                                graph-height: root.graph-height;
+                                missing-border: root.graph-missing-border;
+                                node-clicked(index) => {
+                                    root.graph-node-clicked(index);
+                                }
+                            }
+                        }
+
+                        Splitter {
+                            enabled: !root.inspector-collapsed;
+                            grow-direction: -1;
+                            accessible-label: "Resize inspector";
+                            moved(dx) => {
+                                root.inspector-width = LayoutRules.drag-width(
+                                    PanelSide.inspector, root.fitted.inspector, dx, root.width, root.fitted.patient);
+                            }
+                            released => {
+                                root.layout-changed();
+                            }
+                        }
+
+                        SidePanel {
+                            width: root.fitted.inspector;
+                            side: PanelSide.inspector;
+                            collapsed: root.inspector-collapsed;
+                            collapse-label: "Collapse inspector";
+                            expand-label: "Expand inspector";
+                            badge: root.pending-count;
+                            badge-label: root.pending-badge-label;
+                            accessible-role: groupbox;
+                            accessible-label: "Inspector";
+                            toggled => {
+                                root.inspector-collapsed = !root.inspector-collapsed;
+                                root.layout-changed();
+                            }
+
+                            // The RT view for the instance in the tag
+                            // table, above pending changes; it takes no
+                            // space while none shows. Each part gets half
+                            // the height left, and no less than its
+                            // minimum; the list scrolls in its part.
+                            if root.inspector-view == InspectorView.structure-set: StructureSetView {
+                                vertical-stretch: 1;
+                                min-height: 140px;
+                                subtitle: root.structure-subtitle;
+                                rows: root.structure-rows;
+                                row-clicked(index) => {
+                                    root.structure-row-clicked(index);
+                                }
+                            }
+
+                            if root.inspector-view == InspectorView.plan: PlanView {
+                                vertical-stretch: 1;
+                                min-height: 140px;
+                                subtitle: root.plan-subtitle;
+                                rows: root.plan-rows;
+                                summary: root.plan-summary;
+                                fields: root.plan-fields;
+                                scroll-request: root.plan-scroll-request;
+                                scroll-top: root.plan-scroll-top;
+                                scroll-height: root.plan-scroll-height;
+                                row-clicked(index) => {
+                                    root.plan-row-clicked(index);
+                                }
+                                row-toggled(index) => {
+                                    root.plan-row-toggled(index);
+                                }
+                            }
+
+                            if root.inspector-view == InspectorView.dose: DoseView {
+                                vertical-stretch: 1;
+                                min-height: 140px;
+                                subtitle: root.dose-subtitle;
+                                fields: root.dose-fields;
+                            }
+
+                            // Pending changes, the one list for the whole
+                            // workspace (2.4, 4.3).
+                            PendingChanges {
+                                vertical-stretch: 1;
+                                min-height: 160px;
+                                totals: root.pending-totals;
+                                patients: root.pending-patients;
+                                patient-index <=> root.pending-patient-index;
+                                cards: root.pending-cards;
+                                count: root.pending-count;
+                                can-save: root.can-save;
+                                patient-chosen(index) => {
+                                    root.pending-patient-chosen(index);
+                                }
+                                review-clicked => {
+                                    root.save-requested();
+                                }
+                                discard-clicked => {
+                                    discard-confirm.show();
+                                }
+                            }
+                        }
+                    }
+            }
+
+            find-view := FindView {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.find;
+                tag-numbers: root.find-tag-numbers;
+                keywords: root.find-keywords;
+                values: root.find-values;
+                private-tags: root.find-private-tags;
+                match-case: root.find-match-case;
+                whole-word: root.find-whole-word;
+                regex: root.find-regex;
+                group-by: root.find-group-by;
+                rows: root.find-rows;
+                filters: root.find-filters;
+                summary-lead: root.find-summary-lead;
+                summary-counts: root.find-summary-counts;
+                message: root.find-message;
+                message-warn: root.find-message-warn;
+                edit-label: root.find-edit-label;
+                can-export: root.find-can-export;
+                can-select: root.find-can-select;
+                can-edit: root.find-can-edit;
+                back => {
+                    root.find-back();
+                }
+                search(text) => {
+                    root.find-search(text);
+                }
+                toggle-option(option) => {
+                    root.find-toggle-option(option);
+                }
+                choose-group-by(by) => {
+                    root.find-choose-group-by(by);
+                }
+                filter-toggled(group, index) => {
+                    root.find-filter-toggled(group, index);
+                }
+                clear-filters => {
+                    root.find-clear-filters();
+                }
+                row-checked(index) => {
+                    root.find-row-checked(index);
+                }
+                row-caret(index) => {
+                    root.find-row-caret(index);
+                }
+                row-double-clicked(index) => {
+                    root.find-row-double-clicked(index);
+                }
+                export-csv => {
+                    root.find-export-csv();
+                }
+                select-in-tree => {
+                    root.find-select-in-tree();
+                }
+                edit-selected => {
+                    root.find-edit-selected();
+                }
+            }
+
+            CompareView {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.compare;
+                header: root.compare-header;
+                count: root.compare-count;
+                message: root.compare-message;
+                differences-only: root.compare-differences-only;
+                rows: root.compare-rows;
+                back => {
+                    root.compare-back();
+                }
+                toggle-differences-only => {
+                    root.compare-toggle-differences-only();
+                }
+            }
+
+            ComplianceView {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.compliance;
+                check-text: root.compliance-check-text;
+                edition: root.compliance-edition;
+                brto-ii: root.brto-ii-ticked;
+                mmro-iii: root.mmro-iii-ticked;
+                tppc: root.tppc-ticked;
+                scope-text: root.compliance-scope-text;
+                scopes: root.compliance-scopes;
+                scope-index: root.compliance-scope-index;
+                failed-only: root.compliance-failed-only;
+                headline: root.compliance-headline;
+                headline-ok: root.compliance-headline-ok;
+                subline: root.compliance-subline;
+                passed: root.compliance-passed;
+                failed: root.compliance-failed;
+                not-checked: root.compliance-not-checked;
+                objects: root.compliance-objects;
+                note: root.compliance-note;
+                rows: root.compliance-rows;
+                message: root.compliance-message;
+                checking: root.compliance-checking;
+                can-export: root.compliance-can-export;
+                export-reason: root.compliance-export-reason;
+                can-open-links: root.can-open-links;
+                graph-open: root.graph-open;
+                tags-tab => {
+                    root.graph-active = false;
+                    root.main-view = MainView.tags;
+                }
+                graph-tab => {
+                    root.graph-active = true;
+                    root.main-view = MainView.tags;
+                }
+                choose-scope(index) => {
+                    root.compliance-choose-scope(index);
+                }
+                show-failed-only(on) => {
+                    root.compliance-show-failed-only(on);
+                }
+                recheck => {
+                    root.compliance-recheck();
+                }
+                export => {
+                    root.compliance-leave-out = true;
+                    root.compliance-export-open = true;
+                }
+                go-to-tag(index) => {
+                    root.compliance-go-to-tag(index);
+                }
+                fix(index) => {
+                    root.compliance-fix(index);
+                }
+                open-link(index) => {
+                    root.compliance-open-link(index);
+                }
+            }
+        }
+
+        StatusBar {
+            left-text: root.main-view == MainView.find ? root.find-status : root.status-left;
+            warn-text: root.main-view == MainView.find ? root.find-pending : "";
+            right-text: root.main-view == MainView.find ? "Double-click a file to open it in the tag tree" : "";
+        }
+    }
+
+    // The *Add element* panel, over the window: 520 px wide or narrower, so
+    // it fits the 1024 × 700 window. A click outside it closes it.
+    if root.add-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.add-open = false;
+            }
+        }
+
+        AddElementPanel {
+            width: min(520px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            target-text: root.add-target-text;
+            query: root.add-query;
+            matches: root.add-matches;
+            highlight: root.add-highlight;
+            vr-choices: root.add-vr-choices;
+            chosen-vr: root.add-chosen-vr;
+            primary-text: root.add-primary-text;
+            can-confirm: root.add-can-confirm;
+            error: root.add-error;
+            private-view: root.add-private-view;
+            creators: root.add-creators;
+            creator-index <=> root.add-creator-index;
+            new-creator: root.add-new-creator;
+            private-creator: root.add-private-creator;
+            private-group: root.add-private-group;
+            private-vrs: root.add-private-vrs;
+            private-vr-index <=> root.add-private-vr-index;
+            private-preview: root.add-private-preview;
+            private-error: root.add-private-error;
+            private-can-confirm: root.add-private-can-confirm;
+            query-edited(text) => {
+                root.add-query-edited(text);
+            }
+            highlighted(index) => {
+                root.add-highlighted(index);
+            }
+            vr-chosen(vr) => {
+                root.add-vr-chosen(vr);
+            }
+            confirmed => {
+                root.add-confirmed();
+            }
+            cancelled => {
+                root.add-open = false;
+            }
+            private-opened => {
+                root.add-private-opened();
+            }
+            private-back => {
+                root.add-private-back();
+            }
+            creator-chosen(index) => {
+                root.add-creator-chosen(index);
+            }
+            creator-edited(text) => {
+                root.add-creator-edited(text);
+            }
+            group-edited(text) => {
+                root.add-group-edited(text);
+            }
+            private-vr-chosen(index) => {
+                root.add-private-vr-chosen(index);
+            }
+            private-confirmed => {
+                root.add-private-confirmed();
+            }
+        }
+    }
+
+    // The *Add missing attributes* panel, placed as the *Add element* panel.
+    // Its rows scroll, so it fits the 1024 × 700 window. A click outside it
+    // closes it.
+    if root.add-missing-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.add-missing-open = false;
+            }
+        }
+
+        AddMissingPanel {
+            width: min(520px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            max-list-height: max(34px, root.height - 320px);
+            modules-text: root.add-missing-modules-text;
+            rows: root.add-missing-rows;
+            primary-text: root.add-missing-primary-text;
+            can-confirm: root.add-missing-can-confirm;
+            nothing: root.add-missing-nothing;
+            error: root.add-missing-error;
+            ticked(index, on) => {
+                root.add-missing-ticked(index, on);
+            }
+            value-edited(index, text) => {
+                root.add-missing-value-edited(index, text);
+            }
+            confirmed => {
+                root.add-missing-confirmed();
+            }
+            cancelled => {
+                root.add-missing-open = false;
+            }
+        }
+    }
+
+    // The *Bulk edit* dialog, placed as the *Add element* panel: 520 px
+    // wide or narrower, so it fits the 1024 × 700 window. A click outside
+    // it closes it, and nothing changes.
+    if root.bulk-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.bulk-open = false;
+            }
+        }
+
+        BulkEditPanel {
+            width: min(520px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.bulk-title;
+            asks-element: root.bulk-asks-element;
+            element-query: root.bulk-element-query;
+            element-text: root.bulk-element-text;
+            element-found: root.bulk-element-found;
+            value: root.bulk-value;
+            preview: root.bulk-preview;
+            blocked: root.bulk-blocked;
+            primary-text: root.bulk-primary-text;
+            can-confirm: root.bulk-can-confirm;
+            error: root.bulk-error;
+            element-edited(text) => {
+                root.bulk-element-edited(text);
+            }
+            value-edited(text) => {
+                root.bulk-value-edited(text);
+            }
+            confirmed => {
+                root.bulk-confirmed();
+            }
+            cancelled => {
+                root.bulk-open = false;
+            }
+        }
+    }
+
+    // The *Edit a UID* dialog, placed as the *Bulk edit* dialog: 480 px wide
+    // or narrower, so it fits the 1024 × 700 window. A click outside it
+    // cancels, and nothing is staged.
+    if root.edit-uid-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.edit-uid-cancelled();
+            }
+        }
+
+        EditUidPanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            context: root.edit-uid-context;
+            value: root.edit-uid-value;
+            follow: root.edit-uid-follow;
+            option-text: root.edit-uid-option-text;
+            option-enabled: root.edit-uid-option-enabled;
+            share-shown: root.edit-uid-share-shown;
+            share: root.edit-uid-share;
+            share-text: root.edit-uid-share-text;
+            share-enabled: root.edit-uid-share-enabled;
+            shared-note: root.edit-uid-shared-note;
+            notes: root.edit-uid-notes;
+            blocked: root.edit-uid-blocked;
+            can-confirm: root.edit-uid-can-confirm;
+            error: root.edit-uid-error;
+            edited(text) => {
+                root.edit-uid-edited(text);
+            }
+            follow-toggled(on) => {
+                root.edit-uid-follow-toggled(on);
+            }
+            share-toggled(on) => {
+                root.edit-uid-share-toggled(on);
+            }
+            confirmed => {
+                root.edit-uid-confirmed();
+            }
+            cancelled => {
+                root.edit-uid-cancelled();
+            }
+        }
+    }
+
+    // The *Regenerate UIDs* dialog, placed as the *Bulk edit* dialog: 560 px
+    // wide or narrower, its body scrolling, so it fits the 1024 × 700
+    // window. A click outside it cancels, and nothing is staged.
+    if root.regenerate-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.regenerate-cancelled();
+            }
+        }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.regenerate-cancelled();
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        RegenerateUidsPanel {
+            width: min(560px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 48px;
+            max-body-height: root.height - 260px;
+            scope: root.regenerate-scope;
+            study: root.regenerate-study;
+            series: root.regenerate-series;
+            sop: root.regenerate-sop;
+            frame: root.regenerate-frame;
+            follow-note: root.regenerate-follow-note;
+            unloaded-warning: root.regenerate-unloaded-warning;
+            add-folder-text: root.regenerate-add-folder-text;
+            pick-note: root.regenerate-pick-note;
+            shared: root.regenerate-shared;
+            kept-notes: root.regenerate-kept-notes;
+            duplicates: root.regenerate-duplicates;
+            references: root.regenerate-references;
+            dicomdir-note: root.regenerate-dicomdir-note;
+            zip-notes: root.regenerate-zip-notes;
+            can-confirm: root.regenerate-can-confirm;
+            error: root.regenerate-error;
+            dry-shown: root.regenerate-dry-shown;
+            dry-status: root.regenerate-dry-status;
+            dry-files-written: root.regenerate-dry-files-written;
+            dry-tags-changed: root.regenerate-dry-tags-changed;
+            dry-stale-count: root.regenerate-dry-stale-count;
+            dry-rows: root.regenerate-dry-rows;
+            kind-toggled(index, on) => {
+                root.regenerate-kind-toggled(index, on);
+            }
+            picked(index, choice) => {
+                root.regenerate-picked(index, choice);
+            }
+            share-toggled(index, on) => {
+                root.regenerate-share-toggled(index, on);
+            }
+            add-folder => {
+                root.regenerate-add-folder();
+            }
+            dry-run => {
+                root.regenerate-dry-run();
+            }
+            confirmed => {
+                root.regenerate-confirmed();
+            }
+            cancelled => {
+                root.regenerate-cancelled();
+            }
+        }
+    }
+
+    // The *Export report* dialog of the Compliance view, placed as the
+    // *Bulk edit* dialog: 480 px wide or narrower, so it fits the 1024 × 700
+    // window. A click outside it closes it, and nothing is written.
+    if root.compliance-export-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.compliance-export-open = false;
+            }
+        }
+
+        ComplianceExportPanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            warning: root.compliance-identifiers-warning;
+            leave-out <=> root.compliance-leave-out;
+            confirmed => {
+                root.compliance-export(root.compliance-leave-out);
+            }
+            cancelled => {
+                root.compliance-export-open = false;
+            }
+        }
+    }
+
+    // The *Merge patients*, *Split patient* and *Move files to patient*
+    // dialog, placed as the *Bulk edit* dialog, 560 px wide or narrower, so
+    // it fits the 1024 × 700 window. A click outside it closes it, and
+    // nothing changes.
+    if root.patient-dialog-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.patient-dialog-open = false;
+            }
+        }
+
+        PatientCommandsPanel {
+            width: min(560px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            mode: root.patient-mode;
+            title: root.patient-title;
+            context: root.patient-context;
+            rows: root.patient-rows;
+            new-id: root.patient-new-id;
+            new-issuer: root.patient-new-issuer;
+            new-name: root.patient-new-name;
+            new-birth-date: root.patient-new-birth-date;
+            summary: root.patient-summary;
+            preview: root.patient-preview;
+            warnings: root.patient-warnings;
+            blocked: root.patient-blocked;
+            notice: root.patient-notice;
+            move-instead: root.patient-move-instead;
+            primary-text: root.patient-primary-text;
+            can-confirm: root.patient-can-confirm;
+            error: root.patient-error;
+            row-included(index, on) => {
+                root.patient-row-included(index, on);
+            }
+            row-kept(index) => {
+                root.patient-row-kept(index);
+            }
+            field-edited(field, text) => {
+                root.patient-field-edited(field, text);
+            }
+            move-instead-clicked => {
+                root.patient-move-instead-clicked();
+            }
+            confirmed => {
+                root.patient-confirmed();
+            }
+            cancelled => {
+                root.patient-dialog-open = false;
+            }
+        }
+    }
+
+    // The *Find and replace* dialog, placed as the *Bulk edit* dialog. A
+    // click outside it closes it, and nothing changes.
+    if root.replace-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.replace-open = false;
+            }
+        }
+
+        FindReplacePanel {
+            width: min(520px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            find-text: root.replace-find-text;
+            replace-text: root.replace-replace-text;
+            match-case: root.replace-match-case;
+            whole-word: root.replace-whole-word;
+            regex: root.replace-regex;
+            private-tags: root.replace-private-tags;
+            preview: root.replace-preview;
+            preview-warn: root.replace-preview-warn;
+            blocked: root.replace-blocked;
+            primary-text: root.replace-primary-text;
+            can-confirm: root.replace-can-confirm;
+            error: root.replace-error;
+            find-edited(text) => {
+                root.replace-find-edited(text);
+            }
+            replace-edited(text) => {
+                root.replace-replace-edited(text);
+            }
+            option-toggled(option) => {
+                root.replace-option-toggled(option);
+            }
+            preview-requested => {
+                root.replace-preview-requested();
+            }
+            confirmed => {
+                root.replace-confirmed();
+            }
+            cancelled => {
+                root.replace-open = false;
+            }
+        }
+    }
+
+    // Help › About SigilEdit: the About text and Slint's attribution. Close
+    // it with its Close button, Escape or a click outside.
+    about := PopupWindow {
+        width: 440px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Tokens.raised;
+            border-color: Tokens.line2;
+            border-width: 1px;
+            border-radius: 8px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Tokens.shadow;
+            accessible-role: groupbox;
+            accessible-label: "About SigilEdit";
+        }
+
+        about-keys := FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    about.close();
+                    return accept;
+                }
+                reject
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    SigilMark { }
+                }
+
+                Text {
+                    text: root.about-text;
+                    color: Tokens.fg;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                AboutSlint { }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    ShellButton {
+                        text: "Close";
+                        clicked => {
+                            about.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The Files skipped dialog (2.1), after an open that skipped files.
+    // Close it with OK, Escape or a click outside.
+    files-skipped := PopupWindow {
+        width: 520px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    files-skipped.close();
+                    return accept;
+                }
+                reject
+            }
+
+            FilesSkippedCard {
+                title: root.skipped-title;
+                summary: root.skipped-summary;
+                rows: root.skipped-rows;
+                list-text: root.skipped-list-text;
+                close => {
+                    files-skipped.close();
+                }
+            }
+        }
+    }
+
+    // Tools › Check References… (6.3). Close it with *Close*, Escape or a
+    // click outside. It is 520 px wide or narrower and its list scrolls, so
+    // it fits the 1024 × 700 window.
+    check-references := PopupWindow {
+        width: min(520px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    check-references.close();
+                    return accept;
+                }
+                reject
+            }
+
+            CheckReferencesCard {
+                summary: root.check-summary;
+                rows: root.check-rows;
+                max-list-height: min(320px, root.height - 260px);
+                close => {
+                    check-references.close();
+                }
+            }
+        }
+    }
+
+    // *Recover unsaved edits* (9.7). Only its buttons close it: a click
+    // outside or Escape leaves the choice open, so the autosaved edits are
+    // never dropped or kept by accident.
+    recover-edits := PopupWindow {
+        width: min(480px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: no-auto-close;
+
+        RecoverEditsCard {
+            message: root.recover-message;
+            lines: root.recover-lines;
+            discard => {
+                recover-edits.close();
+                root.recover-discard();
+            }
+            restore => {
+                recover-edits.close();
+                root.recover-restore();
+            }
+        }
+    }
+
+    // *Interrupted save* (9.6). Only OK closes it, so *Recover unsaved
+    // edits*, which follows it, is never skipped by a stray click.
+    interrupted-save := PopupWindow {
+        width: min(480px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: no-auto-close;
+
+        DictionaryErrorCard {
+            title: root.interrupted-save-title;
+            text: root.interrupted-save-text;
+            close => {
+                interrupted-save.close();
+                root.interrupted-save-closed();
+            }
+        }
+    }
+
+    // File › Private Dictionaries… could not load the file picked. Close it
+    // with OK, Escape or a click outside.
+    dictionary-error := PopupWindow {
+        width: 420px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    dictionary-error.close();
+                    return accept;
+                }
+                reject
+            }
+
+            DictionaryErrorCard {
+                title: root.dictionary-error-title;
+                text: root.dictionary-error-text;
+                close => {
+                    dictionary-error.close();
+                }
+            }
+        }
+    }
+
+    // The *Save changes* dialog (Save page), at most 1040 px wide, centred
+    // over the dimmed window. Its body scrolls, so it fits the 1024 × 700
+    // window. A click outside it does nothing: only *Cancel*, ✕, Esc and
+    // the primary button end it.
+    if root.save-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Tokens.shadow;
+
+        TouchArea { }
+
+        SaveDialog {
+            width: min(1040px, root.width - 32px);
+            height: min(self.preferred-height, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: max(24px, (parent.height - self.height) / 2);
+            summary: root.save-summary;
+            in-place-reason: root.save-in-place-reason;
+            heading: root.save-heading;
+            listing: root.save-listing;
+            keep-backups: root.save-keep-backups;
+            backups-forced: root.save-backups-forced;
+            backups-forced-note: root.save-backups-forced-note;
+            footer-note: root.save-footer-note;
+            backup-folder: root.save-backup-folder;
+            changed-title: root.save-changed-title;
+            changed-text: root.save-changed-text;
+            can-overwrite-anyway: root.save-can-overwrite-anyway;
+            overwrite-reason: root.save-overwrite-reason;
+            dropped: root.save-dropped;
+            dicomdir-text: root.save-dicomdir-text;
+            can-rebuild-dicomdir: root.save-can-rebuild-dicomdir;
+            rebuild-dicomdir: root.save-rebuild-dicomdir;
+            rebuild-toggled(on) => {
+                root.save-rebuild-toggled(on);
+            }
+            uid-new: root.save-uid-new;
+            uid-note: root.save-uid-note;
+            uid-choice-toggled(new) => {
+                root.save-uid-choice-toggled(new);
+            }
+            undo-note: root.save-undo-note;
+            primary-text: root.save-primary-text;
+            can-confirm: root.save-can-confirm;
+            blocked: root.save-blocked;
+            error: root.save-error;
+            busy: root.save-busy;
+            copies-mode: root.save-copies-mode;
+            output-folder: root.save-output-folder;
+            layout-index: root.save-layout-index;
+            clash-index: root.save-clash-index;
+            pattern: root.save-pattern;
+            pattern-enabled: root.save-pattern-enabled;
+            unedited-label: root.save-unedited-label;
+            include-unedited: root.save-include-unedited;
+            copies-note: root.save-copies-note;
+            change-log-text: root.save-change-log-text;
+            export-change-log: root.save-export-change-log;
+            dry-status: root.save-dry-status;
+            files-written: root.save-files-written;
+            tags-changed: root.save-tags-changed;
+            stale-count: root.save-stale-count;
+            dry-rows: root.save-dry-rows;
+            stale-notes: root.save-stale-notes;
+            agent-note: root.save-agent-note;
+            show-dry-run: root.save-show-dry-run;
+            export-toggled(on) => {
+                root.save-export-toggled(on);
+            }
+            mode-chosen(copies) => {
+                root.save-mode-chosen(copies);
+            }
+            choose-output-folder => {
+                root.save-choose-output-folder();
+            }
+            layout-chosen(index) => {
+                root.save-layout-chosen(index);
+            }
+            clash-chosen(index) => {
+                root.save-clash-chosen(index);
+            }
+            pattern-edited(text) => {
+                root.save-pattern-edited(text);
+            }
+            unedited-toggled(on) => {
+                root.save-unedited-toggled(on);
+            }
+            backups-toggled(on) => {
+                root.save-backups-toggled(on);
+            }
+            choose-backup-folder => {
+                root.save-choose-backup-folder();
+            }
+            reload => {
+                root.save-reload();
+            }
+            overwrite-anyway => {
+                root.save-overwrite-anyway();
+            }
+            confirmed => {
+                root.save-confirmed();
+            }
+            cancelled => {
+                if !root.save-busy {
+                    root.save-open = false;
+                    root.save-cancelled();
+                }
+            }
+        }
+    }
+
+    // *Discard* in pending changes asks first. Cancel it with *Cancel*,
+    // Escape or a click outside.
+    discard-confirm := PopupWindow {
+        width: 400px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    discard-confirm.close();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Discard pending changes?";
+                text: root.discard-text;
+                action: "Discard";
+                cancel => {
+                    discard-confirm.close();
+                }
+                confirm => {
+                    discard-confirm.close();
+                    root.discard();
+                }
+            }
+        }
+    }
+
+    // *Write invalid value anyway…* asks first (Editing page, *Override
+    // confirmation*): at most 560 px wide, an `errline` border, the text
+    // naming the value and the VR. Cancel it with *Cancel*, Escape or a
+    // click outside; only *Write invalid value* writes it.
+    override-confirm := PopupWindow {
+        width: min(560px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    override-confirm.close();
+                    tag-table.focus-field();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Write an invalid value?";
+                text: root.override-text;
+                action: "Write invalid value";
+                danger: true;
+                cancel => {
+                    override-confirm.close();
+                    tag-table.focus-field();
+                }
+                confirm => {
+                    override-confirm.close();
+                    root.value-force-confirmed();
+                }
+            }
+        }
+    }
+
+    // *Switch file to UTF-8 (ISO_IR 192)…* asks first, naming the file and
+    // its character set. Not drawn on the board: in the style of the other
+    // confirmations. Cancel it with *Cancel*, Escape or a click outside,
+    // which puts the focus back in the field of a value being edited.
+    utf8-confirm := PopupWindow {
+        width: min(480px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    utf8-confirm.close();
+                    tag-table.focus-field();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Switch file to UTF-8?";
+                text: root.utf8-confirm-text;
+                action: "Switch to UTF-8";
+                cancel => {
+                    utf8-confirm.close();
+                    tag-table.focus-field();
+                }
+                confirm => {
+                    utf8-confirm.close();
+                    root.switch-to-utf8-confirmed();
+                    tag-table.focus-field();
+                }
+            }
+        }
+    }
+
+    // "Fix all of this kind" (13.2) asks first, saying how many elements
+    // it changes, in how many files and patients. Not drawn on the board:
+    // in the style of the other confirmations. *Cancel*, Escape or a click
+    // outside changes nothing.
+    fix-all-confirm := PopupWindow {
+        width: min(480px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    fix-all-confirm.close();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Fix all of this kind?";
+                text: root.fix-all-text;
+                action: "Fix all";
+                cancel => {
+                    fix-all-confirm.close();
+                }
+                confirm => {
+                    fix-all-confirm.close();
+                    root.fix-all-confirmed();
+                }
+            }
+        }
+    }
+
+    // A paste between files not known to be one patient (2.5) asks first,
+    // naming both patients. Not drawn on the board: in the style of the
+    // other confirmations. *Cancel*, Escape or a click outside pastes
+    // nothing.
+    paste-warning := PopupWindow {
+        width: min(480px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    paste-warning.close();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Paste into another patient?";
+                text: root.paste-warning-text;
+                action: "Paste anyway";
+                cancel => {
+                    paste-warning.close();
+                }
+                confirm => {
+                    paste-warning.close();
+                    root.paste-confirmed();
+                }
+            }
+        }
+    }
+
+    // Closing the window with pending changes asks Save…, Discard or
+    // Cancel. Cancel it with *Cancel*, Escape or a click outside: the window
+    // stays.
+    close-prompt := PopupWindow {
+        width: 400px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    close-prompt.close();
+                    return accept;
+                }
+                reject
+            }
+
+            ConfirmCard {
+                title: "Close SigilEdit with pending changes?";
+                text: root.close-text;
+                secondary-action: "Discard";
+                action: "Save…";
+                cancel => {
+                    close-prompt.close();
+                }
+                secondary => {
+                    close-prompt.close();
+                    root.close-discarding();
+                }
+                confirm => {
+                    close-prompt.close();
+                    root.close-saving();
+                }
+            }
+        }
+    }
+
+    // Help › Not for Clinical Use Statement: the statement, read-only, with
+    // no checkbox, Accept or Quit. Close it with its Close button, Escape or
+    // a click outside.
+    statement-popup := PopupWindow {
+        width: 440px;
+        x: (root.width - self.width) / 2;
+        y: 96px;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            background: Tokens.raised;
+            border-color: Tokens.line2;
+            border-width: 1px;
+            border-radius: 8px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Tokens.shadow;
+            accessible-role: groupbox;
+            accessible-label: "Not for Clinical Use Statement";
+        }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    statement-popup.close();
+                    return accept;
+                }
+                reject
+            }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: "Not for clinical use";
+                    color: Tokens.fg;
+                    font-size: Tokens.title-size;
+                    font-weight: 600;
+                }
+
+                Text {
+                    text: root.statement-text;
+                    color: Tokens.fg;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    ShellButton {
+                        text: "Close";
+                        clicked => {
+                            statement-popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "test-corpus"
+description = "Generates SigilEdit's synthetic DICOM test corpus. A test tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Compresses the body of the deflated variant.
+miniz_oxide = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SOP classes, IODs, modules and references. The definition texts are not
+# needed.
+sigiledit-standard = { path = "../../crates/sigiledit-standard", default-features = false }
+# Writes the zip archives of a session: stored and deflated entries only, on
+# the pure-Rust deflate backend, as in `sigiledit-model`.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+# Checks that every session file and the DICOMDIR parse.
+sigiledit-dicom = { path = "../../crates/sigiledit-dicom" }
+
+[lints]
+workspace = true

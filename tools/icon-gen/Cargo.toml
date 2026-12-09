@@ -1,0 +1,22 @@
+[package]
+name = "icon-gen"
+description = "Generates SigilEdit's icon files from the one source, assets/icon/sigiledit-icon.svg. A build-time tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Every dependency is permissively licensed, and all of them were already in
+# Cargo.lock through Slint.
+[dependencies]
+# Parses the SVG (usvg) and rasterizes it (tiny-skia, which also encodes the
+# PNGs); both are re-exported by resvg. Apache-2.0 OR MIT; tiny-skia is
+# BSD-3-Clause. Without the default features: the icon has no text and no
+# raster images, so no fonts are loaded.
+resvg = { version = "0.49", default-features = false }
+# Writes the `.ico` container around the PNG-encoded sizes. MIT OR
+# Apache-2.0. Its `ico` feature needs only `png`, already in the build.
+image = { version = "0.25", default-features = false, features = ["ico"] }
+
+[lints]
+workspace = true
