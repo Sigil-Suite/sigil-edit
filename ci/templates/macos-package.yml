@@ -1,8 +1,9 @@
 # The macOS app, after the release builds of every target: joins them into
 # one universal `sigiledit` with `lipo`, generates the `.icns`, assembles
-# `Sigil Edit.app`, puts it in a `.dmg` with an Applications link, checks
-# the `.dmg`, and publishes it as the artifact `sigiledit-macos`. The bare
-# `sigiledit` binaries are not published. Scripts are in ci/macos.
+# `Sigil Edit.app`, puts it in a `.dmg` with an Applications link, laid out
+# as an install window, checks the `.dmg`, and publishes it as the artifact
+# `sigiledit-macos`. The bare `sigiledit` binaries are not published.
+# Scripts are in ci/macos.
 #
 # Unlike the Windows installer, which packages each target's build inside
 # the job's per-target loop, this runs once per job, after the loop, as the
@@ -14,12 +15,16 @@
 #   2. (signed) Download sigil-developer-id.p12 and sigil-notary-key.p8.
 #   3. (signed) Sign the app with the hardened runtime, notarize it and
 #      staple it (sign-and-notarize.sh).
-#   4. Build the `.dmg` around the app (make-dmg.sh).
+#   4. Build the `.dmg` around the app, with its window's layout: the
+#      background picture, the `.DS_Store` written by tools/dmg-layout, and
+#      the volume icon (make-dmg.sh). The layout is in the image before it
+#      is signed.
 #   5. (signed) Sign, notarize and staple the `.dmg`.
 #   6. (signed) Verify both: `codesign --verify --strict`, `spctl --assess`
 #      and `stapler validate` must pass, or the build fails
 #      (verify-signed.sh).
-#   7. Check the `.dmg` as a user gets it (smoke-bundle.sh).
+#   7. Check the `.dmg` as a user gets it, its layout included
+#      (smoke-bundle.sh).
 #   8. Publish the `.dmg`.
 #
 # `sign` decides, when the template expands, whether the signing steps are

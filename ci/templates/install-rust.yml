@@ -10,8 +10,9 @@ parameters:
   - name: cache
     type: string
     default: ''
-  # The linker the job's clippy and test steps use instead of the default, or
-  # empty for the default; named in the cache key.
+  # The linker the job's debug builds (clippy, the tests and the installer's
+  # tool runs) use instead of the default, or empty for the default; named in
+  # the cache key.
   - name: linker
     type: string
     default: ''
@@ -52,7 +53,10 @@ steps:
   # linked: the third-party build scripts' executables. Output linked by
   # `link.exe` is then never restored, and saved again, beside output linked
   # by `rust-lld`. With no linker the key is as it was, so the other jobs'
-  # caches stay valid.
+  # caches stay valid. `tools-linked-too` marks the keys saved since the
+  # installer's tool runs use the same linker: the entries saved before hold
+  # crates those runs rebuilt with `link.exe`, and as an exact hit they would
+  # never be saved again.
   - ${{ if ne(parameters.cache, '') }}:
       - task: Cache@2
         displayName: Restore cargo build output
@@ -62,7 +66,7 @@ steps:
             restoreKeys: |
               cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile
           ${{ if ne(parameters.linker, '') }}:
-            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
+            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | tools-linked-too | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
             restoreKeys: |
-              cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | .ci-rustc-version | .ci-cargo-profile
+              cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | tools-linked-too | .ci-rustc-version | .ci-cargo-profile
           path: $(Build.SourcesDirectory)/target

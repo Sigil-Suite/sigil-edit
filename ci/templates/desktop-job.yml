@@ -62,9 +62,16 @@
 # linker instead of the platform's default, through cargo's
 # `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`: the Windows job passes
 # `rust-lld.exe`, the LLVM linker that ships with the Rust toolchain, as
-# `link.exe` took much of its test steps' time. It is set on those steps
-# only, not for the job, so the release builds, the app it publishes, and
-# local builds are still linked by `link.exe`. The build cache's key names it
+# `link.exe` took much of its test steps' time. The installer's steps that
+# run a tool with `cargo run` (ci/templates/windows-installer.yml) set it
+# too. Those debug builds share their third-party crates with the tests,
+# and cargo rebuilds a crate when the linker changes but keeps its file
+# name, so a tool linked by `link.exe` rebuilt those crates (resvg, image
+# and what they use) over the tests' builds; the build cache saved them,
+# and the next run's clippy and tests rebuilt them, and everything above
+# them, again. It is set on those steps only, not for the job, so the
+# release builds, the app it publishes, and local builds are still linked
+# by `link.exe`. The build cache's key names it
 # (ci/templates/install-rust.yml).
 
 parameters:
@@ -78,8 +85,9 @@ parameters:
   # The compilation targets to build and publish.
   - name: targets
     type: object
-  # The linker for the clippy and test steps on x86_64 Windows, or empty for
-  # the default. Never used by the release builds.
+  # The linker for the clippy and test steps, and the installer's tool runs,
+  # on x86_64 Windows, or empty for the default. Never used by the release
+  # builds.
   - name: linker
     type: string
     default: ''
@@ -225,6 +233,7 @@ jobs:
               - template: windows-installer.yml
                 parameters:
                   target: ${{ target }}
+                  linker: ${{ parameters.linker }}
                   # SIGNING SWITCH (see the top of this file).
                   sign: ${{ and(in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}
 

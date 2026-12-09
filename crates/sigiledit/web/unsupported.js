@@ -13,14 +13,14 @@
 // yet; these are placeholders on the project's domain until they do.
 export const LINKS = {
   // "Download SigilEdit for Mac or Windows". Placeholder.
-  desktop: "https://sigil-suite.com/sigiledit/",
+  desktop: "https://www.sigil-suite.com/sigiledit/",
   // "Get Google Chrome".
   chrome: "https://www.google.com/chrome/",
   // "Get Microsoft Edge".
   edge: "https://www.microsoft.com/edge",
   // "Read the statement": the "Not for clinical use" statement, kept in
   // the README and in Help › About SigilEdit. Placeholder.
-  statement: "https://sigil-suite.com/sigiledit/#not-for-clinical-use",
+  statement: "https://www.sigil-suite.com/sigiledit/#not-for-clinical-use",
 };
 
 // Sets each `[data-link]` in `page` to its target in `LINKS`, then shows

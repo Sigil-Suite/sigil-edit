@@ -4,7 +4,15 @@
 
 # Returns the installer's definitions from tools/installer-meta as an
 # ordered hashtable: Version, AppId, AppName, Publisher, ExeName and
-# OutputBaseFilename, with the version from the workspace's Cargo.toml.
+# OutputBaseFilename, with the version from the workspace's Cargo.toml, or
+# -Version in its place (for the older installer the install check upgrades
+# from).
+#
+#   ./ci/windows/installer-meta.ps1 [-Version <version>]
+
+param(
+    [string] $Version
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -12,7 +20,11 @@ $PSNativeCommandUseErrorActionPreference = $true
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location $repo
 try {
-    $lines = & cargo run --quiet --locked -p installer-meta -- Cargo.toml
+    $arguments = @('Cargo.toml')
+    if ($Version) {
+        $arguments += $Version
+    }
+    $lines = & cargo run --quiet --locked -p installer-meta -- @arguments
 } finally {
     Pop-Location
 }

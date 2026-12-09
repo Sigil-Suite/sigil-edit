@@ -7,7 +7,12 @@
 # read-only, and checks that it holds `Sigil Edit.app` and a link to
 # /Applications, that the app's executable is universal (arm64 and x86_64)
 # and executable, that its Info.plist is valid and names the bundle id, and
-# that its icon is there. Detaches the image on exit.
+# that its icon is there. Then checks the window's layout: that the image
+# holds the background picture and the volume icon, that the volume has the
+# custom-icon flag, and that its `.DS_Store` names the background and gives
+# the positions of the app and the Applications link (read with
+# tools/dmg-layout, so run from the repository root). Detaches the image on
+# exit.
 #
 #   ci/macos/smoke-bundle.sh <dmg>
 
@@ -55,5 +60,20 @@ id=$(plutil -extract CFBundleIdentifier raw -o - "$plist")
 icon=$(plutil -extract CFBundleIconFile raw -o - "$plist")
 [[ -f "$app/Contents/Resources/$icon.icns" ]] || fail "Contents/Resources/$icon.icns is missing"
 
+[[ -f "$mount/.background/background.tiff" ]] || fail "The .dmg holds no .background/background.tiff"
+[[ -f "$mount/.VolumeIcon.icns" ]] || fail "The .dmg holds no .VolumeIcon.icns"
+[[ $(GetFileInfo -aC "$mount") == 1 ]] || fail "The volume does not have the custom-icon flag"
+[[ -f "$mount/.DS_Store" ]] || fail "The .dmg holds no .DS_Store"
+layout=$(cargo run --quiet --locked -p dmg-layout -- inspect "$mount/.DS_Store") ||
+  fail "The .DS_Store could not be read"
+grep -qx 'background .background/background.tiff' <<< "$layout" ||
+  fail "The .DS_Store does not name .background/background.tiff as the background"
+grep -qx 'background-volume Sigil Edit' <<< "$layout" ||
+  fail "The .DS_Store's background is not on the volume Sigil Edit"
+grep -qE '^position Sigil Edit\.app [0-9]+ [0-9]+$' <<< "$layout" ||
+  fail "The .DS_Store gives no position for Sigil Edit.app"
+grep -qE '^position Applications [0-9]+ [0-9]+$' <<< "$layout" ||
+  fail "The .DS_Store gives no position for Applications"
+
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
-echo "$(basename "$dmg"): Sigil Edit $version, $archs, with an Applications link"
+echo "$(basename "$dmg"): Sigil Edit $version, $archs, with an Applications link, laid out over its background"

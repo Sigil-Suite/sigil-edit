@@ -187,6 +187,32 @@ mod tests {
         assert_eq!(noscript, script);
     }
 
+    // The bare domain's forwarding drops the path, so the project's links
+    // name the `www` host.
+    #[test]
+    fn the_project_links_use_the_www_host() {
+        let project = |links: Vec<(&'static str, &'static str)>| {
+            let mut project: Vec<_> = links
+                .into_iter()
+                .filter(|(_, target)| target.contains("sigil-suite.com"))
+                .collect();
+            project.sort_unstable();
+            project
+        };
+        let expected = vec![
+            ("desktop", "https://www.sigil-suite.com/sigiledit/"),
+            (
+                "statement",
+                "https://www.sigil-suite.com/sigiledit/#not-for-clinical-use",
+            ),
+        ];
+        assert_eq!(project(js_links()), expected);
+        assert_eq!(project(noscript_links()), expected);
+        for text in [UNSUPPORTED_JS, INDEX_HTML] {
+            assert!(!text.contains("//sigil-suite.com"));
+        }
+    }
+
     #[test]
     fn the_name_is_never_asked_for() {
         let asked = std::cell::RefCell::new(Vec::new());

@@ -1,0 +1,23 @@
+[package]
+name = "dmg-layout"
+description = "Lays out the macOS disk image's window: renders its background picture and writes its .DS_Store, for the release pipeline. A build-time tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Every dependency is permissively licensed, and all of them, with the
+# crates the `text` feature brings in, were already in Cargo.lock through
+# Slint and icon-gen.
+[dependencies]
+# Parses the background's SVG (usvg), lays out and shapes its words, and
+# rasterizes it (tiny-skia, which also encodes the PNGs). Apache-2.0 OR MIT;
+# tiny-skia is BSD-3-Clause. The `text` feature is on for the words, which
+# are drawn with the font the app ships, loaded from its file: no system
+# font is loaded (`system-fonts` stays off). Cargo unifies features across
+# the workspace, so icon-gen also gets `text` when both build in one
+# invocation; that is harmless, as the icon has no text.
+resvg = { version = "0.49", default-features = false, features = ["text"] }
+
+[lints]
+workspace = true

@@ -3,7 +3,11 @@
 ; file, You can obtain one at https://mozilla.org/MPL/2.0/.
 ;
 ; The Sigil Edit installer for Windows, built with Inno Setup 6 by
-; ci/windows/build-installer.ps1. A per-user install: no admin prompt.
+; ci/windows/build-installer.ps1. It asks at its start whether to install
+; for me only (the default: no admin prompt, %LOCALAPPDATA%\Programs) or for
+; all users (an admin prompt, Program Files and the all-users Start menu).
+; A silent install chooses with /CURRENTUSER or /ALLUSERS, and is per user
+; with neither. An upgrade keeps the earlier choice and folder.
 ;
 ; Nothing here is hard-coded. The identity, version and file name come from
 ; tools/installer-meta (`cargo run -p installer-meta -- Cargo.toml`), and
@@ -56,10 +60,21 @@ AppPublisher={#Publisher}
 VersionInfoCompany={#Publisher}
 VersionInfoProductName={#AppName}
 VersionInfoProductTextVersion={#Version}
-; Per user, in %LOCALAPPDATA%\Programs: no admin prompt, and no way to ask
-; for one.
+; Per user by default, in %LOCALAPPDATA%\Programs, with no admin prompt.
+; The dialog at the start, or /ALLUSERS on the command line, installs for
+; all users instead: {autopf} is then Program Files (64-bit, as
+; ArchitecturesInstallIn64BitMode is set), {autoprograms} the all-users
+; Start menu, and the Apps and features entry goes under HKLM.
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=commandline dialog
 DefaultDirName={autopf}\{#AppName}
+; An upgrade (the same AppId) installs in the earlier mode and folder,
+; without asking again. Both are Inno Setup's defaults, stated so that
+; nobody turns them off by accident.
+UsePreviousPrivileges=yes
+UsePreviousAppDir=yes
+; Asks a running Sigil Edit to close before its files are replaced.
+CloseApplications=yes
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible

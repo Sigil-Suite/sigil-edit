@@ -5,6 +5,12 @@
 # publishes it as the artifact `sigiledit-windows`. The bare sigiledit.exe
 # is not published.
 #
+# The install check (ci/windows/smoke-install.ps1) installs it three ways:
+# per user with no switch; over an older installer, built unsigned from the
+# same script with the version `0.0.1` (installer-meta's
+# UPGRADE_TEST_VERSION) and never published, to check the upgrade in
+# place; and for all users with /ALLUSERS.
+#
 # `sign` decides, when the template expands, whether the signing steps are
 # in the job at all. ci/templates/desktop-job.yml passes true only on a
 # nightly or manual run of `main`; then, and only then, the job also has the
@@ -12,6 +18,12 @@
 # reference to the service connection `sigil-signing` (used only by
 # ci/templates/artifact-signing.yml), the variable group or the
 # signing task, and the installer is built unsigned.
+#
+# `linker`, when set, links the debug builds of the tools the steps run with
+# `cargo run` (tools/icon-gen, and tools/installer-meta through
+# ci/windows/installer-meta.ps1, which every installer and check step runs) with that linker, as
+# ci/templates/desktop-job.yml links its clippy and test steps: see the top
+# of that file. The release build being packaged is linked by `link.exe`.
 #
 # A pull request skips every step here, as it skips the release build. No
 # step prints a secret: the three signing variables are not secret, and no
@@ -25,6 +37,11 @@ parameters:
   - name: sign
     type: boolean
     default: false
+  # The linker for the steps that run a tool with `cargo run`, or empty for
+  # the default: see above.
+  - name: linker
+    type: string
+    default: ''
 
 steps:
   - pwsh: ./ci/windows/find-iscc.ps1
@@ -42,6 +59,9 @@ steps:
       Copy-Item -LiteralPath 'target/${{ parameters.target }}/release/sigiledit.exe' -Destination "$staging/app/"
     displayName: Stage sigiledit.exe and the icon
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   # ci/templates/artifact-signing.yml signs as `sigil-signing` with the
   # `TrustedSigning@0` task. That task is deprecated in favour of
@@ -61,6 +81,24 @@ steps:
       -Iscc '$(ISCC)'
     displayName: Build the installer
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+  # The older installer the upgrade check installs first. Built before any
+  # signing of the installer, into its own folder, which is not published.
+  - pwsh: >-
+      ./ci/windows/build-installer.ps1
+      -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+      -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
+      -OutputDir '$(Build.ArtifactStagingDirectory)/installer-old'
+      -Iscc '$(ISCC)'
+      -Version 0.0.1
+    displayName: Build an older installer to upgrade from
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   - ${{ if parameters.sign }}:
       - template: artifact-signing.yml
@@ -80,15 +118,44 @@ steps:
       ./ci/windows/smoke-install.ps1
       -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
       -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
-    displayName: Install, check and uninstall
+    displayName: Install per user, check and uninstall
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
-  # If the check died before its own uninstall.
+  - pwsh: >-
+      ./ci/windows/smoke-install.ps1 -Check Upgrade
+      -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
+      -OlderInstaller (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer-old/*.exe').FullName
+      -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
+    displayName: Upgrade an older install, check and uninstall
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+  - pwsh: >-
+      ./ci/windows/smoke-install.ps1 -Check AllUsers
+      -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
+    displayName: Install for all users, check and uninstall
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+  # If a check died before its own uninstall: removes what is left per user
+  # in the check's folder and for all users in Program Files. The script
+  # reads the app id with tools/installer-meta, so this step takes the same
+  # `linker` as the checks, and reuses their build of it.
   - pwsh: >-
       ./ci/windows/smoke-install.ps1 -CleanUpOnly
       -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
-    displayName: Clean up the install check
+    displayName: Clean up the install checks
     condition: and(always(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   - task: PublishPipelineArtifact@1
     displayName: Publish the Windows installer

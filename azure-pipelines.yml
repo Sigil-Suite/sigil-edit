@@ -130,9 +130,10 @@ jobs:
       binary: sigiledit.exe
       targets:
         - x86_64-pc-windows-msvc
-      # Clippy and the tests link with the LLVM linker that ships with Rust,
-      # which links the many test binaries faster than link.exe; the release
-      # build keeps link.exe (ci/templates/desktop-job.yml).
+      # Clippy, the tests and the installer's tool runs link with the LLVM
+      # linker that ships with Rust, which links the many test binaries faster
+      # than link.exe; the release build keeps link.exe
+      # (ci/templates/desktop-job.yml).
       linker: rust-lld.exe
       clippy: true
       # On nightly and manual runs, the unit tests of the crates that read the

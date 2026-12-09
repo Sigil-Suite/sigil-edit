@@ -6,15 +6,18 @@
 # an sigiledit.exe with Inno Setup 6 (ci/windows/sigiledit.iss), and prints
 # its path. The version, identity and file name come from
 # tools/installer-meta. Run it from anywhere; it runs cargo in the repository.
+# -Version builds it with that version in place of the one in Cargo.toml:
+# the install check builds an older installer that way, to upgrade from.
 #
 #   ./ci/windows/build-installer.ps1 -Exe <sigiledit.exe> -Icon <sigiledit.ico> `
-#       -OutputDir <folder> [-Iscc <ISCC.exe>]
+#       -OutputDir <folder> [-Iscc <ISCC.exe>] [-Version <version>]
 
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [Parameter(Mandatory)] [string] $Icon,
     [Parameter(Mandatory)] [string] $OutputDir,
-    [string] $Iscc
+    [string] $Iscc,
+    [string] $Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,7 +32,7 @@ $Icon = (Resolve-Path -LiteralPath $Icon).Path
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
-$defines = & (Join-Path $PSScriptRoot 'installer-meta.ps1')
+$defines = & (Join-Path $PSScriptRoot 'installer-meta.ps1') -Version $Version
 $defines['ExeFile'] = $Exe
 $defines['IconFile'] = $Icon
 $defines['OutputDir'] = $OutputDir
