@@ -28,9 +28,15 @@ pub mod value;
 
 pub use card::{ComplianceEntry, Definitions, TagCard, card, missing_card};
 pub use filter::{TagFilter, filtered_rows};
-pub use path::{ItemShift, Level, NodePath, Part, TagExpansion, element_at, item_shifted};
+pub use path::{
+    ItemShift, Level, NodePath, Part, TagExpansion, element_at, item_shifted, parse_path, path_text,
+};
 pub use private_dict::{
     DictionaryError, PrivateDictionaries, PrivateDictionary, PrivateEntry, load,
 };
-pub use rows::{RowIssue, TagRow, TagRowKind, mark_deleted, mark_issues, mark_pending, rows};
-pub use value::{BINARY_SUMMARY_BYTES, ValueContext, ValueKind, ValueText, value_text};
+pub use rows::{
+    RowIssue, TagRow, TagRowKind, mark_deleted, mark_inside, mark_issues, mark_pending, rows,
+};
+pub use value::{
+    BINARY_SUMMARY_BYTES, ValueContext, ValueKind, ValueText, full_value_text, value_text,
+};

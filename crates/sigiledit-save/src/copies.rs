@@ -9,11 +9,13 @@
 //!   on Windows, macOS and Linux alike.
 //! - [`NamePattern`]: the *File names* pattern, such as
 //!   `{Modality}_{SOPInstanceUID}.dcm`, each `{Keyword}` replaced by the
-//!   file's own value of that element.
+//!   file's own value of that element, and `{Counter}` by the file's
+//!   number in the write ([`COUNTER`]).
 //! - [`FolderNames`]: the patient, study and series folders of the
 //!   *Patient / Study / Series* layout. [`StandardFolders`] names them from
-//!   the file's own values; another step can name them otherwise, as
-//!   de-identified output does.
+//!   the file's own values; [`DeidFolders`] names a de-identification
+//!   run's from the copies' Patient ID and numbers, so no retained UID or
+//!   cleaned description is in a name.
 //! - [`mirror_path`]: where *Mirror source* puts a file: its path under the
 //!   folders opened, and a zip entry under its archive's name.
 //! - [`under_shared`]: a file's path below the deepest folder the files
@@ -31,6 +33,11 @@ pub const MISSING_VALUE: &str = "unknown";
 pub const MISSING_FOLDER: &str = "Unknown";
 /// The default *File names* pattern.
 pub const DEFAULT_PATTERN: &str = "{Modality}_{SOPInstanceUID}.dcm";
+/// The placeholder of a file's number in the write, from 1, six digits:
+/// `{Modality}_{Counter}.dcm` names the third copy `CT_000003.dcm`.
+pub const COUNTER: &str = "Counter";
+/// The folder [`DeidFolders`] puts a copy with no Patient ID in.
+pub const DEID_PATIENT_FOLDER: &str = "Patient";
 
 /// The longest file name, in UTF-8 bytes, that every platform accepts.
 const MAX_NAME_BYTES: usize = 255;
@@ -124,6 +131,8 @@ enum Part {
     Literal(String),
     /// The file's value of this top-level element.
     Element(u32),
+    /// The file's number in the write: [`COUNTER`].
+    Counter,
 }
 
 /// The *File names* pattern (9.3): literal text and `{Keyword}`
@@ -155,7 +164,7 @@ impl NamePattern {
                     if !literal.is_empty() {
                         parts.push(Part::Literal(std::mem::take(&mut literal)));
                     }
-                    parts.push(Part::Element(placeholder(keyword)?));
+                    parts.push(placeholder(keyword)?);
                     rest = &rest[end + 1..];
                 }
                 '}' => {
@@ -176,10 +185,17 @@ impl NamePattern {
         Ok(NamePattern { parts })
     }
 
-    /// The name `file` gets: each placeholder replaced by the file's own
-    /// value, [`MISSING_VALUE`] when it has none, and the whole made safe
-    /// with [`safe_name`]. A multi-valued `\` becomes `_`.
+    /// The name `file` gets as the first file of a write: see
+    /// [`NamePattern::name_at`].
     pub fn name(&self, file: &DicomFile) -> String {
+        self.name_at(file, 0)
+    }
+
+    /// The name `file` gets as file `index` (from 0) of a write: each
+    /// placeholder replaced by the file's own value, [`MISSING_VALUE`] when
+    /// it has none, `{Counter}` by `index + 1` in six digits, and the whole
+    /// made safe with [`safe_name`]. A multi-valued `\` becomes `_`.
+    pub fn name_at(&self, file: &DicomFile, index: usize) -> String {
         let text: String = self
             .parts
             .iter()
@@ -189,15 +205,19 @@ impl NamePattern {
                     value if value.is_empty() => MISSING_VALUE.to_owned(),
                     value => value,
                 },
+                Part::Counter => format!("{:06}", index + 1),
             })
             .collect();
         safe_name(&text, MISSING_VALUE)
     }
 }
 
-/// The tag a pattern's `{keyword}` stands for, or why it cannot stand in a
-/// file name.
-fn placeholder(keyword: &str) -> Result<u32, String> {
+/// What a pattern's `{keyword}` stands for: [`COUNTER`], or the tag of a
+/// data dictionary keyword; or why it cannot stand in a file name.
+fn placeholder(keyword: &str) -> Result<Part, String> {
+    if keyword == COUNTER {
+        return Ok(Part::Counter);
+    }
     let unknown = || format!("{{{keyword}}} is not a DICOM keyword.");
     let element = sigiledit_standard::element_by_keyword(keyword).ok_or_else(unknown)?;
     let unusable = || format!("{{{keyword}}} can't be used in a file name.");
@@ -208,7 +228,7 @@ fn placeholder(keyword: &str) -> Result<u32, String> {
     if !text {
         return Err(unusable());
     }
-    Ok(tag)
+    Ok(Part::Element(tag))
 }
 
 /// Names the three folders of the *Patient / Study / Series* layout for a
@@ -243,6 +263,77 @@ impl FolderNames for StandardFolders {
             folder(&[0x0010_0020]),
             folder(&[0x0008_0020, 0x0008_1030]),
             folder(&[0x0020_0011, 0x0008_0060]),
+        ]
+    }
+}
+
+/// The folders of a de-identification run's copies (requirement 7.5), with
+/// de-identified names that hold no original value:
+///
+/// - the patient folder: the copy's Patient ID (0010,0020), the value the
+///   profile or the user gave it, or [`DEID_PATIENT_FOLDER`] when it has
+///   none;
+/// - the study folder: `Study n`, each Study Instance UID numbered in the
+///   order it is first met among the copies given;
+/// - the series folder: `Series n` and the Modality (0008,0060), each
+///   Series Instance UID numbered in the order it is first met in its
+///   study.
+///
+/// The numbers stand in for the UIDs, so a UID retained by the profile is
+/// never in a name; nor is a Study Date or a description, which the
+/// profile empties or removes.
+#[derive(Clone, Debug, Default)]
+pub struct DeidFolders {
+    /// Each Study Instance UID's number.
+    studies: std::collections::HashMap<String, usize>,
+    /// Each study's series' numbers, by Study and Series Instance UID.
+    series: std::collections::HashMap<(String, String), usize>,
+}
+
+/// (0020,000D) Study Instance UID.
+const STUDY_INSTANCE_UID: u32 = 0x0020_000D;
+/// (0020,000E) Series Instance UID.
+const SERIES_INSTANCE_UID: u32 = 0x0020_000E;
+
+impl DeidFolders {
+    /// The folders of `copies`, numbered in their order.
+    pub fn new<'a>(copies: impl IntoIterator<Item = &'a DicomFile>) -> Self {
+        let mut folders = DeidFolders::default();
+        let mut per_study: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for file in copies {
+            let study = element_text(file, STUDY_INSTANCE_UID);
+            let series = element_text(file, SERIES_INSTANCE_UID);
+            let next = folders.studies.len() + 1;
+            folders.studies.entry(study.clone()).or_insert(next);
+            let key = (study.clone(), series);
+            if let std::collections::hash_map::Entry::Vacant(entry) = folders.series.entry(key) {
+                let count = per_study.entry(study).or_default();
+                *count += 1;
+                entry.insert(*count);
+            }
+        }
+        folders
+    }
+}
+
+impl FolderNames for DeidFolders {
+    fn folders(&self, file: &DicomFile) -> [String; 3] {
+        let study = element_text(file, STUDY_INSTANCE_UID);
+        let series = element_text(file, SERIES_INSTANCE_UID);
+        // A file not given to `new` is numbered 0, never by a value.
+        let study_number = self.studies.get(&study).copied().unwrap_or(0);
+        let series_number = self.series.get(&(study, series)).copied().unwrap_or(0);
+        let modality = safe_name(&element_text(file, 0x0008_0060), "");
+        let series_name = if modality.is_empty() {
+            format!("Series {series_number}")
+        } else {
+            format!("Series {series_number} {modality}")
+        };
+        [
+            safe_name(&element_text(file, 0x0010_0020), DEID_PATIENT_FOLDER),
+            format!("Study {study_number}"),
+            safe_name(&series_name, MISSING_FOLDER),
         ]
     }
 }
@@ -504,6 +595,65 @@ mod tests {
             StandardFolders.folders(&empty),
             ["Unknown", "Unknown", "CT"]
         );
+    }
+
+    // @req-7.5 @unit: `{Counter}` is the file's number in the write, six
+    // digits from 1; the other placeholders and the errors are as before.
+    #[test]
+    fn the_counter_placeholder_numbers_the_file() {
+        let file = ct(&[(0x0008_0060, "CT"), (0x0008_0018, "1.2.3\0")]);
+        let pattern = NamePattern::parse("{Modality}_{Counter}.dcm").unwrap();
+        assert_eq!(pattern.name_at(&file, 0), "CT_000001.dcm");
+        assert_eq!(pattern.name_at(&file, 41), "CT_000042.dcm");
+        assert_eq!(pattern.name(&file), "CT_000001.dcm");
+        let uid = NamePattern::parse(DEFAULT_PATTERN).unwrap();
+        assert_eq!(
+            uid.name_at(&file, 7),
+            "CT_1.2.3.dcm",
+            "no counter, no change"
+        );
+        assert_eq!(
+            NamePattern::parse("{counter}.dcm").unwrap_err(),
+            "{counter} is not a DICOM keyword."
+        );
+    }
+
+    // @req-7.5 @unit: a run's folders are the new Patient ID, then studies
+    // and series numbered in the order first met; no UID, date or
+    // description is in a name, even a retained one.
+    #[test]
+    fn deid_folders_number_studies_and_series_by_order() {
+        let file = |study: &str, series: &str, modality: &str| {
+            ct(&[
+                (0x0010_0020, "PT03"),
+                (0x0020_000D, study),
+                (0x0020_000E, series),
+                (0x0008_0060, modality),
+                (0x0008_0020, "20260101"),
+                (0x0008_1030, "Pelvis"),
+            ])
+        };
+        let files = [
+            file("1.2.840.9", "1.2.840.9.1", "CT"),
+            file("1.2.840.9", "1.2.840.9.2", "RTSTRUCT"),
+            file("1.2.840.8", "1.2.840.8.1", "MR"),
+            file("1.2.840.9", "1.2.840.9.1", "CT"),
+        ];
+        let folders = DeidFolders::new(&files);
+        let names: Vec<[String; 3]> = files.iter().map(|f| folders.folders(f)).collect();
+        assert_eq!(names[0], ["PT03", "Study 1", "Series 1 CT"]);
+        assert_eq!(names[1], ["PT03", "Study 1", "Series 2 RTSTRUCT"]);
+        assert_eq!(names[2], ["PT03", "Study 2", "Series 1 MR"]);
+        assert_eq!(names[3], names[0]);
+        for name in names.iter().flatten() {
+            for value in ["1.2.840", "20260101", "Pelvis"] {
+                assert!(!name.contains(value), "{name} holds {value}");
+            }
+        }
+        // No Patient ID, no Modality.
+        let bare = ct(&[(0x0010_0020, ""), (0x0008_0060, "")]);
+        let folders = DeidFolders::new([&bare]);
+        assert_eq!(folders.folders(&bare), ["Patient", "Study 1", "Series 1"]);
     }
 
     #[test]

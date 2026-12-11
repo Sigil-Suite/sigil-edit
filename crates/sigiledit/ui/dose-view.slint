@@ -4,6 +4,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
+import { WarnBanner } from "controls.slint";
 
 // One field of the dose view, as Rust lists them (`src/dose_view.rs`).
 export struct DoseField {
@@ -53,11 +54,15 @@ component DoseFieldView inherits HorizontalLayout {
 // The dose view (requirement 5.3), read-only, in the panel frame of the RT
 // views page: `panel`, a `line` border and a 10 px radius; a header with
 // the title and one muted line. Its fields scroll in the view's share of
-// the inspector. It has no edit controls and no selection.
+// the inspector. It has no edit controls and no selection. While a pending
+// edit changed the geometry or MU of a plan it references (5.7), the
+// stale-dose banner shows at the top of the body, one line per plan.
 export component DoseView inherits Rectangle {
     // *RTDOSE · <name>*.
     in property <string> subtitle;
     in property <[DoseField]> fields;
+    // The stale-dose banner's lines; no banner when empty.
+    in property <[string]> banner;
 
     background: Tokens.panel;
     border-color: Tokens.line;
@@ -97,6 +102,17 @@ export component DoseView inherits Rectangle {
                 y: parent.height - 1px;
                 height: 1px;
                 background: Tokens.line;
+            }
+        }
+
+        if root.banner.length > 0: HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 10px;
+
+            WarnBanner {
+                lines: root.banner;
+                label: "Stale dose";
             }
         }
 

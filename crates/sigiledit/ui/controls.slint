@@ -307,6 +307,9 @@ export component CardButton inherits Rectangle {
     // A disabled button is drawn faded, a primary one on `line2`, and does
     // nothing.
     in property <bool> enabled: true;
+    // Shown above the button while the pointer is over it, even when it is
+    // disabled, as it can say why; and read out as its description.
+    in property <string> tooltip;
 
     callback clicked();
 
@@ -331,6 +334,7 @@ export component CardButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
+    accessible-description: root.tooltip;
     accessible-action-default => {
         root.press();
     }
@@ -360,6 +364,164 @@ export component CardButton inherits Rectangle {
     touch := TouchArea {
         clicked => {
             root.press();
+        }
+    }
+
+    if root.tooltip != "" && touch.has-hover: Rectangle {
+        // Right-aligned with the button, so it stays inside a footer at
+        // the right of a panel.
+        x: root.width - self.width;
+        y: -self.height - 4px;
+        width: max(root.width, 240px);
+        height: tip.preferred-height + 8px;
+        background: Tokens.raised;
+        border-color: Tokens.line2;
+        border-width: 1px;
+        border-radius: 4px;
+
+        tip := Text {
+            x: 6px;
+            width: parent.width - 12px;
+            text: root.tooltip;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// The stale-dose banner (RT views page, *Dose view*; 5.7): one line per
+// flag, in `warn` 12 px text on `warnbg`, with a `warnline` border and a
+// 6 px radius. The dose view and the pending-changes view both show it.
+// Show it only while it has lines.
+export component WarnBanner inherits Rectangle {
+    in property <[string]> lines;
+    in property <string> label: "Stale dose";
+
+    background: Tokens.warnbg;
+    border-color: Tokens.warnline;
+    border-width: 1px;
+    border-radius: 6px;
+    height: column.preferred-height;
+    accessible-role: AccessibleRole.list;
+    accessible-label: root.label;
+
+    column := VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+
+        for line in root.lines: Text {
+            text: line;
+            color: Tokens.warn;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.list-item;
+            accessible-label: line;
+        }
+    }
+}
+
+// The button row every semantic RT edit dialog ends with (F12): *Cancel*,
+// which changes nothing and adds no pending change, then the one primary
+// button, *Add to pending changes*, last. The primary button is disabled
+// while `can-confirm` is false.
+export component EditDialogButtons inherits HorizontalLayout {
+    in property <bool> can-confirm;
+    in property <string> primary-text: "Add to pending changes";
+
+    callback confirmed();
+    callback cancelled();
+
+    spacing: 8px;
+    alignment: end;
+
+    CardButton {
+        text: "Cancel";
+        clicked => {
+            root.cancelled();
+        }
+    }
+
+    CardButton {
+        text: root.primary-text;
+        primary: true;
+        enabled: root.can-confirm;
+        clicked => {
+            root.confirmed();
+        }
+    }
+}
+
+// A radio choice of a dialog: a 16 px circle, an `accent` ring and dot when
+// chosen, and its label; the whole row a click target. Space chooses it.
+export component RadioChoice inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+
+    callback chosen();
+
+    forward-focus: keys;
+    height: row.preferred-height;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.chosen();
+    }
+
+    row := HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: keys.has-focus ? 2px : 1px;
+                border-color: keys.has-focus ? Tokens.fg : root.checked ? Tokens.accent : Tokens.line2;
+                background: Tokens.panel;
+
+                if root.checked: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Tokens.accent;
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    // Under the touch area, which takes the clicks.
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.chosen();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.chosen();
         }
     }
 }

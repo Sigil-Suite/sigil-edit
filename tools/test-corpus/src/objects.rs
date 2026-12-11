@@ -555,6 +555,7 @@ fn enhanced_mr(rng: &mut Rng, study: &Study) -> Instance {
         t(0x0008_0008, "CS", image_type),
         t(0x0008_0023, "DA", DATE),
         t(0x0008_0033, "TM", TIME),
+        t(0x0008_1010, "SH", "SYN-STATION-1"),
         t(0x0008_1090, "LO", "SYNTHETIC SCANNER"),
         t(0x0008_9205, "CS", "MONOCHROME"),
         t(0x0008_9206, "CS", "VOLUME"),
@@ -597,7 +598,24 @@ fn enhanced_mr(rng: &mut Rng, study: &Study) -> Instance {
     }
 }
 
-/// PET: Explicit VR Big Endian.
+/// The PET series' SUVbw inputs (requirements 1.19, 11.24), chosen so SUV
+/// is worked out by hand: 140 MBq of a radionuclide with a half-life of
+/// 6600 s, injected at 10:10:00, one half-life before the Series and
+/// Acquisition Times of 12:00:00, so 70 MBq is left; Decay Correction
+/// START; a 70 kg patient. SUVbw = Bq/ml × 70,000 g / 70e6 Bq, so each
+/// stored value (Rescale Slope 1, Intercept 0, Units BQML) over 1000.
+pub const PET_SUV_FACTOR: f64 = 0.001;
+/// Radionuclide Total Dose (0018,1074) of the PET series, in Bq.
+pub const PET_TOTAL_DOSE: &str = "140000000";
+/// Radionuclide Half Life (0018,1075) of the PET series, in s.
+pub const PET_HALF_LIFE: &str = "6600";
+/// Radiopharmaceutical Start Time (0018,1072) of the PET series.
+pub const PET_START_TIME: &str = "101000";
+/// Patient's Weight (0010,1030) of the PET series, in kg.
+pub const PET_WEIGHT: &str = "70";
+
+/// PET: Explicit VR Big Endian, with every tag SUVbw needs
+/// ([`PET_SUV_FACTOR`]).
 fn pet(rng: &mut Rng, study: &Study) -> Vec<Instance> {
     let kind = ObjectKind::Pet;
     let series = rng.uid();
@@ -614,6 +632,7 @@ fn pet(rng: &mut Rng, study: &Study) -> Vec<Instance> {
                 t(0x0008_0022, "DA", DATE),
                 t(0x0008_0031, "TM", TIME),
                 t(0x0008_0032, "TM", TIME),
+                t(0x0010_1030, "DS", PET_WEIGHT),
                 t(0x0018_1181, "CS", "NONE"),
                 t(0x0018_1242, "IS", "60000"),
                 t(0x0020_0013, "IS", &(index + 1).to_string()),
@@ -622,10 +641,15 @@ fn pet(rng: &mut Rng, study: &Study) -> Vec<Instance> {
                 t(0x0028_1053, "DS", "1"),
                 seq(
                     0x0054_0016,
-                    vec![vec![seq(
-                        0x0054_0300,
-                        vec![code("SYN-NUC-01", "99SYN", "SYNTHETIC RADIONUCLIDE")],
-                    )]],
+                    vec![vec![
+                        t(0x0018_1072, "TM", PET_START_TIME),
+                        t(0x0018_1074, "DS", PET_TOTAL_DOSE),
+                        t(0x0018_1075, "DS", PET_HALF_LIFE),
+                        seq(
+                            0x0054_0300,
+                            vec![code("SYN-NUC-01", "99SYN", "SYNTHETIC RADIONUCLIDE")],
+                        ),
+                    ]],
                 ),
                 us(0x0054_0081, &[2]),
                 sq(0x0054_0410, LengthForm::Defined, Vec::new()),
@@ -680,17 +704,418 @@ pub(crate) fn rle_frame(pixels: &[u16]) -> Vec<u8> {
 /// NM: RLE Lossless, two frames, a filled Basic Offset Table, and trailing
 /// padding after Pixel Data.
 fn nm(rng: &mut Rng, study: &Study) -> Instance {
+    nm_object(rng, study, false)
+}
+
+/// The frames of the gated NM variant, in order: (detector, energy
+/// window, time slot).
+pub const GATED_NM_FRAMES: [(u16, u16, u16); 4] = [(1, 1, 1), (1, 1, 2), (2, 1, 1), (2, 1, 2)];
+
+/// A gated NM image (requirement 1.19), not part of the default corpus:
+/// the corpus's NM with four frames, two detectors × two time slots
+/// ([`GATED_NM_FRAMES`]), whose Frame Increment Pointer names the Time
+/// Slot Vector too. Named `good/nm-gated.dcm`.
+pub fn gated_nm(seed: u64) -> crate::CorpusFile {
+    let mut rng = Rng::new(seed);
+    let study = Study {
+        study_uid: rng.uid(),
+        for_a: rng.uid(),
+        for_b: rng.uid(),
+        for_c: rng.uid(),
+    };
+    let instance = nm_object(&mut rng, &study, true);
+    crate::CorpusFile {
+        name: "good/nm-gated.dcm".to_owned(),
+        bytes: crate::encode::encode(&instance.model, &instance.encoding),
+    }
+}
+
+/// The HU every pixel of the geometry volumes ([`tilted_ct`] and its
+/// kin) holds per mm of its centre's z: a pixel at z mm is `10 × z` HU, to
+/// the nearest whole HU. Linear in z, so trilinear interpolation between
+/// any two slices gives the z of the point exactly.
+pub const GEOMETRY_HU_PER_MM: f64 = 10.0;
+
+/// The gantry tilt of [`tilted_ct`], in degrees.
+pub const TILT_DEGREES: f64 = 12.0;
+
+/// The slice spacings of [`irregular_ct`], in mm, repeated.
+pub const IRREGULAR_SPACINGS: [f64; 3] = [2.0, 3.0, 2.5];
+
+/// [`gap_ct`]'s slice spacing, the slices it leaves out (by index along a
+/// stack of 23), and so how many are missing.
+pub const GAP_SPACING: f64 = 2.5;
+/// See [`GAP_SPACING`].
+pub const GAP_MISSING: [usize; 3] = [10, 11, 12];
+
+/// [`mixed_orientation_ct`]'s axial and sagittal slice counts.
+pub const MIXED_COUNTS: (usize, usize) = (60, 20);
+
+/// [`anisotropic_ct`]'s Pixel Spacing: rows 0.5 mm apart, columns 1 mm.
+pub const ANISOTROPIC_SPACING: [f64; 2] = [0.5, 1.0];
+
+/// One slice of a geometry volume: where its top-left pixel's centre is,
+/// and its row and column directions.
+struct PlacedSlice {
+    position: [f64; 3],
+    orientation: [f64; 6],
+}
+
+/// `value` as DS text: up to six decimals, trailing zeros dropped.
+fn ds(value: f64) -> String {
+    let text = format!("{value:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The study and series UIDs of the geometry volume made from `seed`, and
+/// the generator after them, which gives its slices' UIDs.
+fn geometry_ids(seed: u64) -> (Rng, Study, String) {
+    let mut rng = Rng::new(seed);
+    let study = Study {
+        study_uid: rng.uid(),
+        for_a: rng.uid(),
+        for_b: rng.uid(),
+        for_c: rng.uid(),
+    };
+    let series = rng.uid();
+    (rng, study, series)
+}
+
+/// A CT series of `slices`, 16 × 16 pixels spaced `spacing` (rows, then
+/// columns), each pixel [`GEOMETRY_HU_PER_MM`] × its centre's z, with
+/// `extra` in every file, named `good/geometry-<name>-NN.dcm`.
+fn geometry_series(
+    seed: u64,
+    name: &str,
+    slices: &[PlacedSlice],
+    spacing: [f64; 2],
+    photometric: &str,
+    extra: &[Element],
+) -> Vec<crate::CorpusFile> {
+    let (mut rng, study, series) = geometry_ids(seed);
+    let kind = ObjectKind::Ct;
+    slices
+        .iter()
+        .enumerate()
+        .map(|(index, slice)| {
+            let sop = rng.uid();
+            let mut elements = common(&study, kind, &series, 1, &sop);
+            elements.extend(frame_of_reference(&study.for_a));
+            let mut pixel = image_pixel(12);
+            pixel.retain(|e| e.tag != 0x0028_0004);
+            pixel.push(t(0x0028_0004, "CS", photometric));
+            elements.extend(pixel);
+            let [row, column] = [
+                [
+                    slice.orientation[0],
+                    slice.orientation[1],
+                    slice.orientation[2],
+                ],
+                [
+                    slice.orientation[3],
+                    slice.orientation[4],
+                    slice.orientation[5],
+                ],
+            ];
+            let values: Vec<u16> = (0..PIXELS)
+                .map(|at| {
+                    let (c, r) = ((at % SIZE as usize) as f64, (at / SIZE as usize) as f64);
+                    let z =
+                        slice.position[2] + row[2] * c * spacing[1] + column[2] * r * spacing[0];
+                    (1024.0 + (z * GEOMETRY_HU_PER_MM).round()).clamp(0.0, 4095.0) as u16
+                })
+                .collect();
+            let [x, y, z] = slice.position.map(ds);
+            elements.extend([
+                t(0x0008_0008, "CS", "ORIGINAL\\PRIMARY\\AXIAL"),
+                t(0x0018_0050, "DS", "2"),
+                t(0x0020_0013, "IS", &(index + 1).to_string()),
+                t(0x0020_0032, "DS", &format!("{x}\\{y}\\{z}")),
+                t(0x0020_0037, "DS", &slice.orientation.map(ds).join("\\")),
+                t(
+                    0x0028_0030,
+                    "DS",
+                    &format!("{}\\{}", ds(spacing[0]), ds(spacing[1])),
+                ),
+                t(0x0028_1052, "DS", "-1024"),
+                t(0x0028_1053, "DS", "1"),
+                native_pixels(values),
+            ]);
+            elements.extend(extra.iter().cloned());
+            crate::CorpusFile {
+                name: format!("good/geometry-{name}-{:02}.dcm", index + 1),
+                bytes: crate::encode::encode(&finish(elements), &EXPLICIT_LE),
+            }
+        })
+        .collect()
+}
+
+/// The axial orientation, as six numbers.
+const AXIAL_ORIENTATION: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+/// An axial slice of 16 × 16 pixels 1 mm apart, centred on x = y = 0, at
+/// `z`.
+fn axial_at(z: f64) -> PlacedSlice {
+    PlacedSlice {
+        position: [-7.5, -7.5, z],
+        orientation: AXIAL_ORIENTATION,
+    }
+}
+
+/// A gantry-tilted CT (11.20): 20 slices, the table stepping 2 mm along z,
+/// each slice tilted [`TILT_DEGREES`] about x through (0, 0, z), with
+/// Gantry/Detector Tilt (0018,1120) saying so. Not in [`crate::generate`].
+pub fn tilted_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    geometry_series(
+        seed,
+        "tilted",
+        &tilted_slices(),
+        [1.0, 1.0],
+        "MONOCHROME2",
+        &[t(0x0018_1120, "DS", &ds(TILT_DEGREES))],
+    )
+}
+
+/// [`tilted_ct`]'s slices.
+fn tilted_slices() -> Vec<PlacedSlice> {
+    let angle = TILT_DEGREES.to_radians();
+    let column = [0.0, angle.cos(), angle.sin()];
+    (0..20)
+        .map(|i| {
+            let z = f64::from(i) * 2.0;
+            PlacedSlice {
+                position: [-7.5, -7.5 * column[1], z - 7.5 * column[2]],
+                orientation: [1.0, 0.0, 0.0, column[0], column[1], column[2]],
+            }
+        })
+        .collect()
+}
+
+/// An irregularly spaced CT (11.21): 20 axial slices, [`IRREGULAR_SPACINGS`]
+/// apart in turn, from z = 0. Not in [`crate::generate`].
+pub fn irregular_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    let mut z = 0.0;
+    let slices: Vec<PlacedSlice> = (0..20)
+        .map(|i| {
+            let slice = axial_at(z);
+            z += IRREGULAR_SPACINGS[i % IRREGULAR_SPACINGS.len()];
+            slice
+        })
+        .collect();
+    geometry_series(seed, "irregular", &slices, [1.0, 1.0], "MONOCHROME2", &[])
+}
+
+/// A CT with missing slices (11.22): a stack of 23 axial slices
+/// [`GAP_SPACING`] apart from z = 0, with the slices [`GAP_MISSING`] left
+/// out: a gap of 10 mm, four times the spacing. Not in [`crate::generate`].
+pub fn gap_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    let slices: Vec<PlacedSlice> = (0..23)
+        .filter(|i| !GAP_MISSING.contains(i))
+        .map(|i| axial_at(i as f64 * GAP_SPACING))
+        .collect();
+    geometry_series(seed, "gap", &slices, [1.0, 1.0], "MONOCHROME2", &[])
+}
+
+/// The ROI Display Color of the structure on the geometry volumes
+/// ([`tilted_rtstruct`], [`gap_rtstruct`]): yellow.
+pub const GEOMETRY_ROI_COLOUR: [u8; 3] = [255, 255, 0];
+
+/// Half the side of each square contour of [`tilted_rtstruct`] and
+/// [`gap_rtstruct`], in mm: each is centred on its slice's centre, its
+/// sides along the slice's rows and columns.
+pub const GEOMETRY_ROI_HALF: f64 = 3.0;
+
+/// The slice of [`tilted_ct`], from 0, that [`tilted_rtstruct`]'s one
+/// contour lies on, in its tilted plane.
+pub const TILTED_CONTOUR_SLICE: usize = 5;
+
+/// The slices, by index along [`gap_ct`]'s stack of 23, that
+/// [`gap_rtstruct`]'s contours lie on: one there (z 10), and one in the
+/// missing band (z 27.5), on no slice.
+pub const GAP_CONTOUR_SLICES: [usize; 2] = [4, 11];
+
+/// An RT Structure Set on [`tilted_ct`] of the same seed: one structure,
+/// *GEOMETRY ROI*, in [`GEOMETRY_ROI_COLOUR`], with one square contour on
+/// slice [`TILTED_CONTOUR_SLICE`]'s tilted plane. Named
+/// `good/geometry-tilted-rtstruct.dcm`. Not in [`crate::generate`].
+pub fn tilted_rtstruct(seed: u64) -> crate::CorpusFile {
+    let slices = tilted_slices();
+    geometry_rtstruct(seed, "tilted", &[&slices[TILTED_CONTOUR_SLICE]])
+}
+
+/// An RT Structure Set on [`gap_ct`] of the same seed: one structure,
+/// *GEOMETRY ROI*, in [`GEOMETRY_ROI_COLOUR`], with a square contour at
+/// each of [`GAP_CONTOUR_SLICES`]. Named `good/geometry-gap-rtstruct.dcm`.
+/// Not in [`crate::generate`].
+pub fn gap_rtstruct(seed: u64) -> crate::CorpusFile {
+    let planes: Vec<PlacedSlice> = GAP_CONTOUR_SLICES
+        .iter()
+        .map(|&i| axial_at(i as f64 * GAP_SPACING))
+        .collect();
+    geometry_rtstruct(seed, "gap", &planes.iter().collect::<Vec<_>>())
+}
+
+/// An RT Structure Set on the geometry volume `name` made from `seed`,
+/// sharing its Frame of Reference and referencing its series: one
+/// structure with a square contour, [`GEOMETRY_ROI_HALF`] either side of
+/// the centre of each of `planes`, in its plane.
+fn geometry_rtstruct(seed: u64, name: &str, planes: &[&PlacedSlice]) -> crate::CorpusFile {
+    let (_, study, ct_series) = geometry_ids(seed);
+    // Its own UIDs, from a generator of their own, so they are none of the
+    // series'.
+    let mut rng = Rng::new(seed ^ 0x5254_5354_5255_4354);
+    let kind = ObjectKind::RtStruct;
+    let series = rng.uid();
+    let sop = rng.uid();
+    let mut elements = common(&study, kind, &series, 2, &sop);
+    elements.extend(rt_series());
+    let mut referenced_study = sop_reference(STUDY_COMPONENT_CLASS, &study.study_uid);
+    referenced_study.push(seq(
+        0x3006_0014,
+        vec![vec![t(0x0020_000E, "UI", &ct_series)]],
+    ));
+    let contours = planes
+        .iter()
+        .map(|plane| {
+            let [r, c] = [
+                [
+                    plane.orientation[0],
+                    plane.orientation[1],
+                    plane.orientation[2],
+                ],
+                [
+                    plane.orientation[3],
+                    plane.orientation[4],
+                    plane.orientation[5],
+                ],
+            ];
+            // 16 pixels 1 mm apart: the centre is 7.5 mm along each.
+            let point = |s: f64, u: f64| -> [f64; 3] {
+                std::array::from_fn(|k| plane.position[k] + r[k] * (7.5 + s) + c[k] * (7.5 + u))
+            };
+            let half = GEOMETRY_ROI_HALF;
+            let data: Vec<String> = [(-half, -half), (half, -half), (half, half), (-half, half)]
+                .iter()
+                .flat_map(|&(s, u)| point(s, u).map(ds))
+                .collect();
+            vec![
+                t(0x3006_0042, "CS", "CLOSED_PLANAR"),
+                t(0x3006_0046, "IS", "4"),
+                t(0x3006_0050, "DS", &data.join("\\")),
+            ]
+        })
+        .collect();
+    let [red, green, blue] = GEOMETRY_ROI_COLOUR;
+    elements.extend([
+        t(0x3006_0002, "SH", "GEOMETRY"),
+        t(0x3006_0008, "DA", DATE),
+        t(0x3006_0009, "TM", TIME),
+        seq(
+            0x3006_0010,
+            vec![vec![
+                t(0x0020_0052, "UI", &study.for_a),
+                seq(0x3006_0012, vec![referenced_study]),
+            ]],
+        ),
+        seq(
+            0x3006_0020,
+            vec![vec![
+                t(0x3006_0022, "IS", "1"),
+                t(0x3006_0024, "UI", &study.for_a),
+                t(0x3006_0026, "LO", "GEOMETRY ROI"),
+                t(0x3006_0036, "CS", "MANUAL"),
+            ]],
+        ),
+        seq(
+            0x3006_0039,
+            vec![vec![
+                t(0x3006_002A, "IS", &format!("{red}\\{green}\\{blue}")),
+                seq(0x3006_0040, contours),
+                t(0x3006_0084, "IS", "1"),
+            ]],
+        ),
+        seq(
+            0x3006_0080,
+            vec![vec![
+                t(0x3006_0082, "IS", "1"),
+                t(0x3006_0084, "IS", "1"),
+                t(0x3006_00A4, "CS", "ORGAN"),
+                t(0x3006_00A6, "PN", ""),
+            ]],
+        ),
+    ]);
+    crate::CorpusFile {
+        name: format!("good/geometry-{name}-rtstruct.dcm"),
+        bytes: crate::encode::encode(&finish(elements), &EXPLICIT_LE),
+    }
+}
+
+/// A series of two orientations (11.25): [`MIXED_COUNTS`] axial slices 2 mm
+/// apart from z = 0, and sagittal slices 1 mm apart across x, their tops
+/// at z = 60, all one series. Not in [`crate::generate`].
+pub fn mixed_orientation_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    let (axial, sagittal) = MIXED_COUNTS;
+    let mut slices: Vec<PlacedSlice> = (0..axial).map(|i| axial_at(i as f64 * 2.0)).collect();
+    slices.extend((0..sagittal).map(|i| PlacedSlice {
+        position: [i as f64 - 9.5, -7.5, 60.0],
+        orientation: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+    }));
+    geometry_series(seed, "mixed", &slices, [1.0, 1.0], "MONOCHROME2", &[])
+}
+
+/// A regular CT whose rows and columns are not the same distance apart
+/// ([`ANISOTROPIC_SPACING`]): 10 axial slices 2 mm apart from z = 0. Not in
+/// [`crate::generate`].
+pub fn anisotropic_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    let slices: Vec<PlacedSlice> = (0..10)
+        .map(|i| PlacedSlice {
+            position: [-7.5, -3.75, f64::from(i) * 2.0],
+            orientation: AXIAL_ORIENTATION,
+        })
+        .collect();
+    geometry_series(
+        seed,
+        "anisotropic",
+        &slices,
+        ANISOTROPIC_SPACING,
+        "MONOCHROME2",
+        &[],
+    )
+}
+
+/// A CT stored as MONOCHROME1, whose lowest values are white: 3 axial
+/// slices 2 mm apart. Not in [`crate::generate`].
+pub fn monochrome1_ct(seed: u64) -> Vec<crate::CorpusFile> {
+    let slices: Vec<PlacedSlice> = (0..3).map(|i| axial_at(f64::from(i) * 2.0)).collect();
+    geometry_series(seed, "monochrome1", &slices, [1.0, 1.0], "MONOCHROME1", &[])
+}
+
+/// An NM image: see [`nm`] and [`gated_nm`].
+fn nm_object(rng: &mut Rng, study: &Study, gated: bool) -> Instance {
     let kind = ObjectKind::Nm;
     let series = rng.uid();
     let sop = rng.uid();
     let mut elements = common(study, kind, &series, 5, &sop);
     elements.extend(frame_of_reference(&study.for_c));
     elements.extend(image_pixel(16));
-    let frames: Vec<Vec<u8>> = (0..2)
+    let count = if gated { GATED_NM_FRAMES.len() } else { 2 };
+    let frames: Vec<Vec<u8>> = (0..count)
         .map(|_| rle_frame(&pixel_values(rng, PIXELS, u16::MAX)))
         .collect();
     // Each offset is from the first fragment's item header.
-    let offset_table = vec![0, 8 + frames[0].len() as u32];
+    let offset_table: Vec<u32> = frames
+        .iter()
+        .scan(0u32, |at, frame| {
+            let offset = *at;
+            *at += 8 + frame.len() as u32;
+            Some(offset)
+        })
+        .collect();
     let detector = || {
         vec![
             t(0x0018_1181, "CS", "PARA"),
@@ -699,15 +1124,36 @@ fn nm(rng: &mut Rng, study: &Study) -> Instance {
             t(0x0020_0037, "DS", "1\\0\\0\\0\\1\\0"),
         ]
     };
+    let (image_type, pointer, detectors, windows) = if gated {
+        (
+            "ORIGINAL\\PRIMARY\\GATED\\EMISSION",
+            vec![0x0054_0010, 0x0054_0020, 0x0054_0070],
+            GATED_NM_FRAMES.map(|(detector, _, _)| detector).to_vec(),
+            GATED_NM_FRAMES.map(|(_, window, _)| window).to_vec(),
+        )
+    } else {
+        (
+            "ORIGINAL\\PRIMARY\\STATIC\\EMISSION",
+            vec![0x0054_0010, 0x0054_0020],
+            vec![1, 2],
+            vec![1, 1],
+        )
+    };
+    if gated {
+        elements.extend([
+            us(0x0054_0070, &GATED_NM_FRAMES.map(|(_, _, slot)| slot)),
+            us(0x0054_0071, &[2]),
+        ]);
+    }
     elements.extend([
-        t(0x0008_0008, "CS", "ORIGINAL\\PRIMARY\\STATIC\\EMISSION"),
+        t(0x0008_0008, "CS", image_type),
         t(0x0018_0070, "IS", "1000"),
         t(0x0018_1242, "IS", "1000"),
         t(0x0020_0013, "IS", "1"),
-        t(0x0028_0008, "IS", "2"),
-        at(0x0028_0009, &[0x0054_0010, 0x0054_0020]),
+        t(0x0028_0008, "IS", &count.to_string()),
+        at(0x0028_0009, &pointer),
         t(0x0028_0030, "DS", "2\\2"),
-        us(0x0054_0010, &[1, 1]),
+        us(0x0054_0010, &windows),
         us(0x0054_0011, &[1]),
         seq(
             0x0054_0012,
@@ -729,7 +1175,7 @@ fn nm(rng: &mut Rng, study: &Study) -> Instance {
                 vec![code("SYN-NUC-02", "99SYN", "SYNTHETIC RADIONUCLIDE")],
             )]],
         ),
-        us(0x0054_0020, &[1, 2]),
+        us(0x0054_0020, &detectors),
         us(0x0054_0021, &[2]),
         seq(0x0054_0022, vec![detector(), detector()]),
         sq(0x0054_0410, LengthForm::Defined, Vec::new()),
@@ -1286,5 +1732,129 @@ pub(crate) mod tests {
         assert_eq!(ObjectKind::Pet.modality(), "PT");
         assert_eq!(ObjectKind::Nm.modality(), "NM");
         assert_eq!(ObjectKind::Mr.modality(), "MR");
+    }
+
+    /// The text of `tag` in the file `bytes`, trimmed.
+    fn header(bytes: &[u8], tag: u32) -> String {
+        let file = parse_bytes(bytes, LoadMode::Full).unwrap();
+        match file.body.get(tag).map(|e| &e.value) {
+            Some(DicomValue::Bytes(bytes)) => String::from_utf8_lossy(bytes)
+                .trim_end_matches(['\0', ' '])
+                .to_owned(),
+            other => panic!("({:04X},{:04X}): {other:?}", tag >> 16, tag & 0xFFFF),
+        }
+    }
+
+    #[test]
+    fn the_geometry_volumes_hold_their_cases() {
+        let seed = crate::DEFAULT_SEED;
+        let tilted = tilted_ct(seed);
+        assert_eq!(tilted.len(), 20);
+        assert_eq!(header(&tilted[0].bytes, 0x0018_1120), "12");
+        assert_eq!(
+            header(&tilted[0].bytes, 0x0020_0037),
+            "1\\0\\0\\0\\0.978148\\0.207912"
+        );
+        assert_eq!(tilted[3].name, "good/geometry-tilted-04.dcm");
+        let z = |file: &crate::CorpusFile| -> f64 {
+            header(&file.bytes, 0x0020_0032)
+                .split('\\')
+                .nth(2)
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let irregular: Vec<f64> = irregular_ct(seed).iter().map(z).collect();
+        assert_eq!(&irregular[..5], [0.0, 2.0, 5.0, 7.5, 9.5]);
+        let gap: Vec<f64> = gap_ct(seed).iter().map(z).collect();
+        assert_eq!(gap.len(), 20);
+        assert_eq!((gap[9], gap[10]), (22.5, 32.5));
+        let mixed = mixed_orientation_ct(seed);
+        assert_eq!(mixed.len(), 80);
+        let series: std::collections::BTreeSet<String> = mixed
+            .iter()
+            .map(|file| header(&file.bytes, 0x0020_000E))
+            .collect();
+        assert_eq!(series.len(), 1, "one series");
+        assert_eq!(header(&mixed[60].bytes, 0x0020_0037), "0\\1\\0\\0\\0\\-1");
+        assert_eq!(
+            header(&anisotropic_ct(seed)[0].bytes, 0x0028_0030),
+            "0.5\\1"
+        );
+        assert_eq!(
+            header(&monochrome1_ct(seed)[0].bytes, 0x0028_0004),
+            "MONOCHROME1"
+        );
+        // Every pixel is 10 HU a mm of its z, stored with 1024 added: an
+        // axial slice at z 7.5 stores 1099 everywhere.
+        let file = parse_bytes(&irregular_ct(seed)[3].bytes, LoadMode::Full).unwrap();
+        match file.body.get(0x7FE0_0010).map(|e| &e.value) {
+            Some(DicomValue::Bytes(bytes)) => {
+                assert_eq!(&bytes[..4], [0x4B, 0x04, 0x4B, 0x04]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_geometry_structure_sets_are_on_their_volumes() {
+        let seed = crate::DEFAULT_SEED;
+        for (rtstruct, series) in [
+            (tilted_rtstruct(seed), tilted_ct(seed)),
+            (gap_rtstruct(seed), gap_ct(seed)),
+        ] {
+            let file = parse_bytes(&rtstruct.bytes, LoadMode::Full).unwrap();
+            assert_eq!(
+                header(&rtstruct.bytes, 0x0008_0016),
+                ObjectKind::RtStruct.sop_class_uid()
+            );
+            // Its own UIDs, none of its series'.
+            let own = header(&rtstruct.bytes, 0x0008_0018);
+            assert!(series.iter().all(|f| header(&f.bytes, 0x0008_0018) != own));
+            assert_ne!(
+                header(&rtstruct.bytes, 0x0020_000E),
+                header(&series[0].bytes, 0x0020_000E)
+            );
+            assert_eq!(
+                header(&rtstruct.bytes, 0x0020_000D),
+                header(&series[0].bytes, 0x0020_000D)
+            );
+            // Its Frame of Reference and referenced series are the series'.
+            let frame = &file.body.get(0x3006_0010).unwrap().value;
+            let DicomValue::Sequence(frame) = frame else {
+                panic!("a sequence");
+            };
+            let text = |data_set: &DataSet, tag: u32| match data_set.get(tag).map(|e| &e.value) {
+                Some(DicomValue::Bytes(bytes)) => String::from_utf8_lossy(bytes)
+                    .trim_end_matches(['\0', ' '])
+                    .to_owned(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                text(&frame.items[0].data_set, 0x0020_0052),
+                header(&series[0].bytes, 0x0020_0052)
+            );
+        }
+        // The tilted contour's first corner: 3 mm before slice 5's centre,
+        // (0, 0, 10), along x and along its tilted columns.
+        let file = parse_bytes(&tilted_rtstruct(seed).bytes, LoadMode::Full).unwrap();
+        let DicomValue::Sequence(rois) = &file.body.get(0x3006_0039).unwrap().value else {
+            panic!("a sequence");
+        };
+        let DicomValue::Sequence(contours) =
+            &rois.items[0].data_set.get(0x3006_0040).unwrap().value
+        else {
+            panic!("a sequence");
+        };
+        assert_eq!(contours.items.len(), 1);
+        let Some(DicomValue::Bytes(data)) = contours.items[0]
+            .data_set
+            .get(0x3006_0050)
+            .map(|e| &e.value)
+        else {
+            panic!("Contour Data");
+        };
+        let data = String::from_utf8_lossy(data);
+        assert!(data.starts_with("-3\\-2.934443\\9.376265\\"), "{data}");
     }
 }

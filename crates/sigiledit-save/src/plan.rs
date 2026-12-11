@@ -888,7 +888,7 @@ fn plan_copies(
             Layout::PatientStudySeries => {
                 let [patient, study, series] = folder_names.folders(&open.file);
                 let name = match &pattern {
-                    Some(pattern) => pattern.name(&open.file),
+                    Some(pattern) => pattern.name_at(&open.file, index),
                     None => safe_name(&open.location.file_name(), "unknown"),
                 };
                 (Path::new(&patient).join(study).join(series), name)

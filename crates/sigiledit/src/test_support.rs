@@ -50,6 +50,7 @@ pub(crate) struct FakePicker {
     pub(crate) output_folder: Option<PathBuf>,
     pub(crate) change_log_folder: Option<PathBuf>,
     pub(crate) report_folder: Option<PathBuf>,
+    pub(crate) agent_folder: Option<PathBuf>,
     pub(crate) calls: Cell<usize>,
     /// Whether the folder picker answers only later, as the browser's
     /// does: its blocking `pick_folder` then picks nothing, and
@@ -106,6 +107,10 @@ impl Picker for FakePicker {
     fn pick_report_folder(&self) -> Option<PathBuf> {
         self.calls.set(self.calls.get() + 1);
         self.report_folder.clone()
+    }
+    fn pick_agent_folder(&self) -> Option<PathBuf> {
+        self.calls.set(self.calls.get() + 1);
+        self.agent_folder.clone()
     }
 }
 
@@ -198,6 +203,13 @@ pub(crate) fn open_session_with_links(
 /// [`open_session`] on `settings`, such as those of a settings file.
 pub(crate) fn open_session_with_settings(settings: SharedSettings) -> Session {
     open_session_with(settings, Rc::default(), Rc::new(NoLinks))
+}
+
+/// [`open_session`] on `settings`, with `picker`: for agent access, whose
+/// folders the picker picks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_agent_session(picker: Rc<FakePicker>, settings: SharedSettings) -> Session {
+    open_session_with(settings, picker, Rc::new(NoLinks))
 }
 
 /// [`open_session`], opening and saving through `disk`.

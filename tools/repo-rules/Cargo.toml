@@ -1,6 +1,6 @@
 [package]
 name = "repo-rules"
-description = "Checks the SigilEdit repository's own rules: licence headers and the crate dependency graph. Not shipped."
+description = "Checks the SigilEdit repository's own rules: licence headers, the crate dependency graph, the test tiers and the pipeline's YAML. Not shipped."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 serde_json = "1"
+
+[dev-dependencies]
+# Parses the pipeline's YAML files, as Azure Pipelines does before it runs.
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [lints]
 workspace = true

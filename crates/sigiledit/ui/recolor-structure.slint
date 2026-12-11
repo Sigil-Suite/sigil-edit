@@ -1,0 +1,165 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { EditDialogButtons } from "controls.slint";
+import { AxisField } from "shift-isocenter.slint";
+
+// The *Change color* dialog (5.5), opened by *Change color…* in the
+// structure set view's footer. No board draws it, so it is drawn as the
+// app's other dialog cards: `panel` background, 1 px `line2` border, 10 px
+// radius. Top to bottom: the title; the muted context line naming the
+// structure and its colour now; one row of the three whole-number fields,
+// *Red*, *Green* and *Blue* (0 to 255), each with its muted label above and
+// marked in `err` when what it holds cannot be used, then a 30 px swatch of
+// the colour typed (only a border while a field cannot be used); the
+// message saying why, in `err`; and *Cancel* and *Add to pending changes*
+// (primary, last).
+//
+// Rust works out everything shown (`src/recolor_structure.rs`). Nothing is
+// staged until *Add to pending changes*; nothing is written to disk.
+export component RecolorStructurePanel inherits Rectangle {
+    in property <string> title;
+    // *ROI Number 1 · “PTV” · now (255, 0, 0)*.
+    in property <string> context;
+    in property <string> red;
+    in property <string> green;
+    in property <string> blue;
+    in property <bool> red-bad;
+    in property <bool> green-bad;
+    in property <bool> blue-bad;
+    // The colour typed, while every field can be used.
+    in property <bool> has-swatch;
+    in property <color> swatch;
+    // Why a field cannot be used, or why the change was refused.
+    in property <string> message;
+    in property <bool> can-confirm;
+
+    // Field `channel` (0 red, 1 green, 2 blue) now holds the text.
+    callback edited(int, string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Change color";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.context;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            AxisField {
+                label: "Red";
+                value: root.red;
+                bad: root.red-bad;
+                focused-first: true;
+                edited(text) => {
+                    root.edited(0, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            AxisField {
+                label: "Green";
+                value: root.green;
+                bad: root.green-bad;
+                edited(text) => {
+                    root.edited(1, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            AxisField {
+                label: "Blue";
+                value: root.blue;
+                bad: root.blue-bad;
+                edited(text) => {
+                    root.edited(2, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            VerticalLayout {
+                alignment: end;
+
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Tokens.line2;
+                    background: root.has-swatch ? root.swatch : transparent;
+                    accessible-role: AccessibleRole.image;
+                    accessible-label: "Color swatch";
+                }
+            }
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Change color message";
+            accessible-value: self.text;
+        }
+
+        EditDialogButtons {
+            can-confirm: root.can-confirm;
+            confirmed => {
+                root.confirmed();
+            }
+            cancelled => {
+                root.cancelled();
+            }
+        }
+    }
+}

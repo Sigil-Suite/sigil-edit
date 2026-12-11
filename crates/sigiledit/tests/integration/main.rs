@@ -11,6 +11,26 @@
 //! (`i_slint_backend_testing::init_integration_test_with_system_time`), and
 //! whose proxy would carry other tests' background work to its thread.
 
+// Agent access (12.1-12.9), which the web build does not have.
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_access;
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_edit_tools;
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_read_tools;
+mod angle_edit;
+mod deidentify;
+mod dose_views;
+mod frame_check;
+mod graphics_speed;
+// Headless mode (12.9), part of agent access.
+#[cfg(not(target_arch = "wasm32"))]
+mod headless;
 mod plan_scope;
 mod recovery;
+mod reformat_views;
+mod rename_recolor;
+mod scale_mu;
+mod shift_isocenter;
+mod view_controls;
 mod web_save;

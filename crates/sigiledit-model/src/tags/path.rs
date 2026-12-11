@@ -15,6 +15,8 @@ use std::collections::HashSet;
 
 use sigiledit_dicom::{DataSet, DicomFile, Element, ElementPath, Item, PathStep, Value};
 
+use crate::tags::rows::tag_text;
+
 /// Which part of the file a path is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Part {
@@ -218,6 +220,91 @@ impl NodePath {
         }
         Some(steps)
     }
+}
+
+/// `path` as text: each element's tag, and each item's number from 1 in
+/// brackets, `/` between levels: `(300A,00B0)[1]/(300A,0111)[2]/(300A,011E)`.
+/// The part is not written: a top-level tag of group 0002 is in the File
+/// Meta Information ([`parse_path`]).
+pub fn path_text(path: &NodePath) -> String {
+    path.levels
+        .iter()
+        .map(|level| match level.item {
+            Some(item) => format!("{}[{}]", tag_text(level.tag), item + 1),
+            None => tag_text(level.tag),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The row of `file` that `text`, written as [`path_text`] writes it,
+/// names: an element, or an item when its last level has an item number.
+/// Each tag is the first element with that tag in its data set, as an edit
+/// addresses it; a top-level tag of group 0002 is in the File Meta
+/// Information. A tag may be written `(0008,0080)`, `0008,0080` or
+/// `00080080`.
+///
+/// Refused, with the reason, when the text is not a path, or names an
+/// element or item that is not in `file`.
+pub fn parse_path(file: &DicomFile, text: &str) -> Result<NodePath, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("The path is empty.".to_owned());
+    }
+    let steps: Vec<&str> = text.split('/').map(str::trim).collect();
+    let mut levels = Vec::with_capacity(steps.len());
+    let mut part = Part::Body;
+    let mut data_set = &file.body;
+    for (depth, step) in steps.iter().enumerate() {
+        let last = depth + 1 == steps.len();
+        let (tag_part, item) = match step.split_once('[') {
+            Some((tag, rest)) => {
+                let number = rest
+                    .strip_suffix(']')
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        format!("{step} in {text}: an item number is a whole number from 1.")
+                    })?;
+                (tag.trim(), Some(number - 1))
+            }
+            None => (*step, None),
+        };
+        let tag = crate::adding::full_tag(tag_part)
+            .ok_or_else(|| format!("{step} in {text} is not a tag such as (0008,0080)."))?;
+        if !last && item.is_none() {
+            return Err(format!(
+                "{step} in {text} needs an item number, such as {}[1].",
+                tag_text(tag)
+            ));
+        }
+        if depth == 0 && tag >> 16 == 0x0002 && file.meta.get(tag).is_some() {
+            part = Part::Meta;
+            data_set = &file.meta;
+        }
+        let element = data_set
+            .elements
+            .iter()
+            .position(|e| e.tag == tag)
+            .ok_or_else(|| format!("{} is not in the file at {text}.", tag_text(tag)))?;
+        let level = Level { element, tag, item };
+        if let Some(index) = item {
+            let Value::Sequence(sequence) = &data_set.elements[element].value else {
+                return Err(format!("{} in {text} is not a sequence.", tag_text(tag)));
+            };
+            let Some(found) = sequence.items.get(index) else {
+                return Err(format!(
+                    "{} in {text} has {} item(s), not {}.",
+                    tag_text(tag),
+                    sequence.items.len(),
+                    index + 1
+                ));
+            };
+            data_set = &found.data_set;
+        }
+        levels.push(level);
+    }
+    Ok(NodePath { part, levels })
 }
 
 /// `Some` when the element `level` names is in `data_set` and is the first
@@ -514,6 +601,63 @@ pub(crate) mod tests {
 
     fn beams() -> NodePath {
         NodePath::top(Part::Body, 3, 0x300A_00B0)
+    }
+
+    // @req-12.4 @unit: a path written as the agent tools write it reads
+    // back as the same row, in the body and the File Meta Information;
+    // each tag is the first with it, as an edit addresses it.
+    #[test]
+    fn a_path_text_reads_back_as_its_row() {
+        let file = file();
+        let gantry = beams()
+            .item_at(0)
+            .unwrap()
+            .element_at(1, 0x300A_0111)
+            .unwrap()
+            .item_at(0)
+            .unwrap()
+            .element_at(0, 0x300A_011E)
+            .unwrap();
+        for path in [
+            NodePath::top(Part::Meta, 0, 0x0002_0010),
+            NodePath::top(Part::Body, 1, 0x0010_0010),
+            beams(),
+            beams().item_at(1).unwrap(),
+            gantry.clone(),
+        ] {
+            let text = path_text(&path);
+            assert_eq!(parse_path(&file, &text), Ok(path), "{text}");
+        }
+        assert_eq!(
+            path_text(&gantry),
+            "(300A,00B0)[1]/(300A,0111)[1]/(300A,011E)"
+        );
+        // Other ways of writing a tag, and spaces.
+        assert_eq!(
+            parse_path(&file, " 300A00B0[1] / 300a,0111[1] /(300A,011E) "),
+            Ok(gantry)
+        );
+        assert_eq!(parse_path(&file, "(0002,0010)").unwrap().part, Part::Meta);
+    }
+
+    // @req-12.4 @unit: a path that does not resolve is refused, with why.
+    #[test]
+    fn a_path_that_does_not_resolve_is_refused() {
+        let file = file();
+        for (text, why) in [
+            ("", "empty"),
+            ("(300A,00B0)[3]", "2 item(s), not 3"),
+            ("(300A,00B0)[0]", "from 1"),
+            ("(300A,00B0)[x]", "from 1"),
+            ("(300A,00B0)/(300A,00C0)", "needs an item number"),
+            ("(0010,0010)[1]", "not a sequence"),
+            ("(0008,0080)", "not in the file"),
+            ("(300A,00B0)[2]/(300A,0111)", "not in the file"),
+            ("Patient Name", "not a tag"),
+        ] {
+            let error = parse_path(&file, text).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+        }
     }
 
     #[test]

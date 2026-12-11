@@ -1,0 +1,818 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { CheckBox } from "find-view.slint";
+
+// A button of the consent prompt's footer (Agent consent page): 36 px high,
+// 6 px radius. *Deny* has a `line2` border and `fg` text; *Allow*, the
+// primary one, is filled with `accent`, with `onaccent` text at weight 600.
+// Space or Return presses it.
+component ConsentButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    callback clicked();
+
+    forward-focus: keys;
+    height: 36px;
+    min-width: label.preferred-width + 32px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
+    border-color: keys.has-focus ? Tokens.fg : Tokens.line2;
+    background: root.primary ? (touch.has-hover ? Tokens.accenthover : Tokens.accent)
+        : (touch.has-hover ? Tokens.bg : transparent);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.onaccent : Tokens.fg;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A small button, such as *Add folder…*: 26 px high, `raised`, with a
+// `line2` border and 12 px text.
+export component SmallButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: root.text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 26px;
+    width: caption.preferred-width + 20px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    background: touch.has-hover && root.enabled ? Tokens.bg : Tokens.raised;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    caption := Text {
+        text: root.text;
+        color: Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+}
+
+// A checkbox and its label, with an optional muted note after it; the
+// whole row a click target. A `controlled` one does not tick itself: a
+// click asks with `toggled`, and its owner sets `checked`.
+component PermissionCheck inherits Rectangle {
+    in property <string> text;
+    in property <string> note;
+    in-out property <bool> checked;
+    in property <bool> controlled: false;
+    callback toggled(bool);
+
+    height: 22px;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.click();
+    }
+
+    function click() {
+        if root.controlled {
+            root.toggled(!root.checked);
+        } else {
+            root.checked = !root.checked;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+
+            CheckBox {
+                checked: root.checked;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        if root.note != "": Text {
+            text: root.note;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.click();
+        }
+    }
+}
+
+// One row of *What the agent sees*: the tag and its name, muted, and the
+// value as the agent gets it; a masked value in muted italic.
+component SampleRow inherits Rectangle {
+    in property <string> tag;
+    in property <string> value;
+    in property <bool> masked;
+    in property <bool> last;
+
+    height: 28px;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+
+        Text {
+            width: 50%;
+            text: root.tag;
+            color: Tokens.muted;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            color: root.masked ? Tokens.muted : Tokens.fg;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            font-italic: root.masked;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+// A section heading of the prompt and the panel: weight 600.
+component Heading inherits Text {
+    color: Tokens.fg;
+    font-weight: 600;
+}
+
+// The agent folders, one path per line in mono, muted; at most four lines
+// show, the rest scroll.
+component FolderList inherits Rectangle {
+    in property <[string]> folders;
+    in property <bool> removable: false;
+    in property <string> empty-text: "No agent folders yet: agents can open no file.";
+    callback remove(int);
+
+    height: min(max(1, root.folders.length), 4) * 24px;
+
+    if root.folders.length == 0: Text {
+        x: 0;
+        y: 0;
+        height: 24px;
+        text: root.empty-text;
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+    }
+
+    Flickable {
+        content-height: root.folders.length * 24px;
+
+        for folder[index] in root.folders: Rectangle {
+            x: 0;
+            y: index * 24px;
+            width: parent.width;
+            height: 24px;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    text: folder;
+                    color: Tokens.muted;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-label: "Agent folder";
+                    accessible-value: folder;
+                }
+
+                if root.removable: VerticalLayout {
+                    alignment: center;
+
+                    SmallButton {
+                        height: 22px;
+                        text: "Remove";
+                        label: "Remove " + folder;
+                        clicked => {
+                            root.remove(index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The consent prompt (Agent consent page), shown when an agent the user
+// has not allowed before connects through `sigiledit-mcp`. At most 720 px
+// wide, `panel`, a 1 px `line2` border, 12 px radius and a drop shadow.
+// Top to bottom: the title; the subtitle naming the client; the warning
+// that what the agent reads goes to its model provider (12.1); *What the
+// agent sees*, a fixed example; *Permissions*, drawn as the board has them
+// (their choices are kept and enforced by later stories); *Agent folders*
+// with *Add folder…*; and the footer: where to change this later, *Deny*
+// and *Allow*. Esc is *Deny*. *Show unmasked patient data for this
+// session* is ticked only once its warning is confirmed (`unmasked`):
+// ticking it asks with `unmask-toggled`.
+export component AgentConsentPanel inherits Rectangle {
+    in property <string> client;
+    in property <[string]> folders;
+    in property <bool> unmasked;
+
+    callback allow();
+    callback deny();
+    callback add-folder();
+    callback unmask-toggled(bool);
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 12px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Agent consent";
+
+    // Clicks on the dialog stay in it.
+    TouchArea { }
+
+    keys := FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.deny();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        VerticalLayout {
+            padding: 24px;
+            padding-bottom: 16px;
+            spacing: 8px;
+
+            Text {
+                text: "Allow an agent to connect?";
+                color: Tokens.fg;
+                font-size: 17px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: root.client + " is connecting through sigiledit-mcp on this computer.";
+                color: Tokens.muted;
+                wrap: word-wrap;
+                accessible-label: "Consent subtitle";
+                accessible-value: self.text;
+            }
+
+            Rectangle {
+                background: Tokens.warnbg;
+                border-color: Tokens.warnline;
+                border-width: 1px;
+                border-radius: 8px;
+
+                HorizontalLayout {
+                    padding: 12px;
+
+                    Text {
+                        text: "Tag values the agent reads are sent to its model provider, which may be a cloud service. SigilEdit itself sends nothing.";
+                        color: Tokens.warn;
+                        wrap: word-wrap;
+                        accessible-label: "Consent warning";
+                        accessible-value: self.text;
+                    }
+                }
+            }
+
+            Heading {
+                text: "What the agent sees";
+            }
+
+            Rectangle {
+                background: Tokens.sunk;
+                border-color: Tokens.line;
+                border-width: 1px;
+                border-radius: 8px;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 1px;
+
+                    SampleRow {
+                        tag: "(0010,0010) Patient's Name";
+                        value: "[masked]";
+                        masked: true;
+                    }
+
+                    SampleRow {
+                        tag: "(0010,0020) Patient ID";
+                        value: "[masked]";
+                        masked: true;
+                    }
+
+                    SampleRow {
+                        tag: "(0010,0030) Patient's Birth Date";
+                        value: "[masked]";
+                        masked: true;
+                    }
+
+                    SampleRow {
+                        tag: "(300A,011E) Gantry Angle";
+                        value: "181.0";
+                    }
+
+                    SampleRow {
+                        tag: "(300A,012C) Isocenter Position";
+                        value: "0.0\\-12.5\\4.0";
+                        last: true;
+                    }
+                }
+            }
+
+            Text {
+                text: "Identifying values are masked by default. RT and technical values stay visible so the agent can do RT edits.";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+            }
+
+            Heading {
+                text: "Permissions";
+            }
+
+            PermissionCheck {
+                text: "Edit tags and run RT edits (reviewed in pending changes before saving)";
+                checked: true;
+            }
+
+            PermissionCheck {
+                text: "Run headless jobs (copies only, into agent folders)";
+            }
+
+            PermissionCheck {
+                text: "Show unmasked patient data for this session";
+                note: "(a warning asks you to confirm first)";
+                controlled: true;
+                checked: root.unmasked;
+                toggled(on) => {
+                    root.unmask-toggled(on);
+                }
+            }
+
+            HorizontalLayout {
+                Heading {
+                    text: "Agent folders";
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                SmallButton {
+                    text: "Add folder…";
+                    clicked => {
+                        root.add-folder();
+                    }
+                }
+            }
+
+            FolderList {
+                folders: root.folders;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 8px;
+
+            Text {
+                text: "Change later in Tools › Agent Access (MCP).";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            ConsentButton {
+                text: "Deny";
+                clicked => {
+                    root.deny();
+                }
+            }
+
+            ConsentButton {
+                text: "Allow";
+                primary: true;
+                clicked => {
+                    root.allow();
+                }
+            }
+        }
+    }
+}
+
+// Tools › Agent Access (MCP)…: no board draws it, so it is drawn as the
+// app's other dialog cards. It holds the switch that turns agent access on
+// and off (off on a fresh installation), what it does, why SigilEdit cannot
+// listen when that is so, the agent folders with *Add folder…* and
+// *Remove*, the output folder with *Choose…* and *Clear*, and *Done*.
+export component AgentAccessPanel inherits Rectangle {
+    in property <bool> on;
+    in property <string> status;
+    in property <string> error;
+    in property <[string]> folders;
+    in property <string> output-folder;
+    in property <bool> unmasked;
+
+    callback toggled(bool);
+    callback unmask-toggled(bool);
+    callback add-folder();
+    callback remove-folder(int);
+    callback choose-output();
+    callback clear-output();
+    callback done();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Agent Access (MCP)";
+
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.done();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Agent Access (MCP)";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        Text {
+            text: "An AI agent reaches SigilEdit only through the sigiledit-mcp program, over a local connection only your account can open. Tag values the agent reads are sent to its model provider; SigilEdit itself sends nothing.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        Rectangle {
+            height: 24px;
+            accessible-role: checkbox;
+            accessible-label: "Agent access";
+            accessible-checkable: true;
+            accessible-checked: root.on;
+            accessible-action-default => {
+                root.toggled(!root.on);
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    CheckBox {
+                        checked: root.on;
+                    }
+                }
+
+                Text {
+                    text: "Allow agents to connect";
+                    color: Tokens.fg;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                Text {
+                    text: root.status;
+                    color: Tokens.muted;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggled(!root.on);
+                }
+            }
+        }
+
+        if root.error != "": Text {
+            text: root.error;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Agent access error";
+            accessible-value: self.text;
+        }
+
+        PermissionCheck {
+            text: "Show unmasked patient data for this session";
+            note: "(a warning asks you to confirm first)";
+            controlled: true;
+            checked: root.unmasked;
+            toggled(on) => {
+                root.unmask-toggled(on);
+            }
+        }
+
+        HorizontalLayout {
+            Heading {
+                text: "Agent folders";
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            SmallButton {
+                text: "Add folder…";
+                clicked => {
+                    root.add-folder();
+                }
+            }
+        }
+
+        Text {
+            text: "Agents may open files only inside these folders. They never limit what you open or save yourself.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        FolderList {
+            folders: root.folders;
+            removable: true;
+            remove(index) => {
+                root.remove-folder(index);
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Heading {
+                text: "Output folder";
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            SmallButton {
+                text: "Choose…";
+                label: "Choose output folder";
+                clicked => {
+                    root.choose-output();
+                }
+            }
+
+            SmallButton {
+                text: "Clear";
+                label: "Clear output folder";
+                enabled: root.output-folder != "";
+                clicked => {
+                    root.clear-output();
+                }
+            }
+        }
+
+        Text {
+            text: root.output-folder != "" ? root.output-folder : "None: agents can write no file.";
+            color: Tokens.muted;
+            font-family: root.output-folder != "" ? Tokens.mono-font : Tokens.sans-font;
+            font-size: Tokens.small-size;
+            overflow: elide;
+            accessible-label: "Output folder";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+
+            ConsentButton {
+                text: "Done";
+                primary: true;
+                clicked => {
+                    root.done();
+                }
+            }
+        }
+    }
+}
+
+// *Show unmasked patient data to the agent?*: the warning ticking *Show
+// unmasked patient data for this session* opens (12.3). It says what will
+// be sent before anything is: identifying values go to the agent, and from
+// it to its model provider, until SigilEdit quits or agent access is
+// turned off. Only *Show unmasked data* unmasks; *Cancel* and Esc leave
+// every identifying value masked. Drawn as the consent prompt's cards,
+// 480 px wide or narrower.
+export component UnmaskWarning inherits Rectangle {
+    callback confirm();
+    callback cancel();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 12px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Unmask warning";
+
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        VerticalLayout {
+            padding: 24px;
+            padding-bottom: 16px;
+            spacing: 10px;
+
+            Text {
+                text: "Show unmasked patient data to the agent?";
+                color: Tokens.fg;
+                font-size: 17px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                background: Tokens.warnbg;
+                border-color: Tokens.warnline;
+                border-width: 1px;
+                border-radius: 8px;
+
+                HorizontalLayout {
+                    padding: 12px;
+
+                    Text {
+                        text: "Patient names, IDs, birth dates and the other identifying values of PS3.15 Annex E will be returned to the agent unmasked, and the agent sends what it reads to its model provider, which may be a cloud service.";
+                        color: Tokens.warn;
+                        wrap: word-wrap;
+                        accessible-label: "Unmask warning text";
+                        accessible-value: self.text;
+                    }
+                }
+            }
+
+            Text {
+                text: "This lasts until SigilEdit quits or agent access is turned off. Untick the box to mask them again.";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 8px;
+            alignment: end;
+
+            ConsentButton {
+                text: "Cancel";
+                clicked => {
+                    root.cancel();
+                }
+            }
+
+            ConsentButton {
+                text: "Show unmasked data";
+                primary: true;
+                clicked => {
+                    root.confirm();
+                }
+            }
+        }
+    }
+}

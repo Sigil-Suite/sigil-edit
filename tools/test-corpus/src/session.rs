@@ -82,6 +82,20 @@ impl SessionSpec {
         image_size: 512,
     };
 
+    /// The pilot gate's planning CT (SE-74, requirement 1.15): 300 slices
+    /// of 512 × 512 images, 512 × 512 × 300, with one structure set, plan
+    /// and dose on it and no CBCT, for timing a reformat drag, the frame
+    /// rate and a pan with the dose shown.
+    pub const PILOT_CT: SessionSpec = SessionSpec {
+        ct_slices: 300,
+        cbct_series: 0,
+        cbct_slices: 0,
+        rtstructs: 1,
+        rtplans: 1,
+        rtdoses: 1,
+        image_size: 512,
+    };
+
     /// How many files the session has.
     pub fn file_count(&self) -> usize {
         self.ct_slices
@@ -767,6 +781,29 @@ mod tests {
         );
         assert_ne!(a, b);
         assert_eq!(a.len(), SessionSpec::SMALL.file_count());
+    }
+
+    #[test]
+    fn the_pilot_ct_is_one_512_by_512_by_300_ct_with_its_rt_objects() {
+        let spec = SessionSpec::PILOT_CT;
+        assert_eq!(spec.file_count(), 303);
+        // Built small, so the test stays quick: only the image size differs.
+        let files = session(
+            DEFAULT_SEED,
+            &SessionSpec {
+                image_size: 4,
+                ..spec
+            },
+        );
+        let folders: BTreeSet<&str> = files
+            .iter()
+            .map(|file| file.name.split('/').next().unwrap())
+            .collect();
+        assert_eq!(folders, BTreeSet::from(["ct", "rt"]), "no CBCT");
+        let ct = files.iter().filter(|f| f.name.starts_with("ct/")).count();
+        assert_eq!(ct, 300);
+        let first = parse_bytes(&files[0].bytes, LoadMode::HeaderFirst).unwrap();
+        assert_eq!(text(&first.body, 0x0008_0060), "CT");
     }
 
     #[test]

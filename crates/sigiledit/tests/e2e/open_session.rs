@@ -8,7 +8,8 @@
 //! images, about 1.3 GB.
 //!
 //! The test reports how long the headers took and passes whatever the time:
-//! gating on the 5 s target of the pilot gate is SE-74's. It is not in the
+//! the pilot gate's test of the 5 s target is
+//! `pilot_gate::e2e_gate_session_headers_load_under_5_s` (SE-74). It is not in the
 //! pull-request gate. Run it by hand with
 //! `cargo test -p sigiledit --release --test e2e -- --include-ignored open_session::`.
 

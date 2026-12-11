@@ -1,0 +1,192 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { EditDialogButtons, RadioChoice } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// The arc dialog (5.9; Dialogs and states page, *Gantry edit on an arc
+// beam*), opened by clicking the gantry angle of an arc beam's control
+// point in the plan view. No board draws it, so it is drawn as the app's
+// other dialog cards: `panel` background, 1 px `line2` border, 10 px
+// radius. Top to bottom: the title naming the beam; a muted line with the
+// arc's start, stop, direction and control points; the three choices,
+// *Rotate the whole arc* (chosen first), *Move only the start* and *Move
+// only the stop*; the *Change (°)* field, signed, marked in `err` when what
+// it holds cannot be used; the message saying why; the start and stop
+// angles before and after; the muted note that the direction is not
+// changed; and *Cancel* and *Add to pending changes* (primary, last).
+//
+// Rust works out everything shown (`src/arc_edit.rs`). Nothing is staged
+// until *Add to pending changes*; nothing is written to disk.
+export component ArcEditPanel inherits Rectangle {
+    // *Gantry · Beam “ARC1”*.
+    in property <string> title;
+    // *181° to 179°, clockwise · 180 control points*.
+    in property <string> context;
+    // 0 rotate the whole arc, 1 move only the start, 2 move only the stop.
+    in property <int> choice;
+    in property <string> value;
+    // Whether the field holds what cannot be used: marked in `err`.
+    in property <bool> value-bad;
+    // Why it cannot be used, or why the change was refused.
+    in property <string> message;
+    // *Start 181° → 191°* and *Stop 179° → 189°*.
+    in property <string> start-line;
+    in property <string> stop-line;
+    in property <bool> can-confirm;
+
+    callback choice-chosen(int);
+    callback value-edited(string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Gantry edit on an arc";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        VerticalLayout {
+            spacing: 2px;
+
+            Text {
+                text: root.title;
+                color: Tokens.fg;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.context;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            RadioChoice {
+                text: "Rotate the whole arc";
+                checked: root.choice == 0;
+                chosen => {
+                    root.choice-chosen(0);
+                }
+            }
+
+            RadioChoice {
+                text: "Move only the start";
+                checked: root.choice == 1;
+                chosen => {
+                    root.choice-chosen(1);
+                }
+            }
+
+            RadioChoice {
+                text: "Move only the stop";
+                checked: root.choice == 2;
+                chosen => {
+                    root.choice-chosen(2);
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: "Change (°)";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            PanelField {
+                label: "Change (°)";
+                placeholder: "Degrees, such as 10 or -20";
+                field-height: 32px;
+                bad: root.value-bad;
+                text: root.value;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.value-edited(text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Arc edit message";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: root.start-line;
+                color: Tokens.fg;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.stop-line;
+                color: Tokens.fg;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                horizontal-alignment: right;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            text: "The Gantry Rotation Direction is not changed.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        EditDialogButtons {
+            can-confirm: root.can-confirm;
+            confirmed => {
+                root.confirmed();
+            }
+            cancelled => {
+                root.cancelled();
+            }
+        }
+    }
+}

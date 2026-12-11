@@ -5,12 +5,21 @@
 import { Tokens } from "tokens.slint";
 
 // The status bar: one line of 12 px text, the workspace counts on the left,
-// then a warning in the warn colour, and a note on the right. Text that does
-// not fit is cut at the window edge, never wrapped.
+// then a warning in the warn colour, or a status in the accent colour (the
+// Graphics tab's frame-of-reference status), a note on the right, and the
+// agent access state at the far right (12.1; empty in the web build). Text
+// that does not fit is cut at the window edge, never wrapped.
 export component StatusBar inherits Rectangle {
     in property <string> left-text;
     in property <string> warn-text;
+    in property <string> accent-text;
     in property <string> right-text;
+    // *Agent: off*, *Agent: on* or *Agent: connected*; nothing when empty.
+    in property <string> agent-text;
+    // An agent's request to save waits while its prompt is hidden (12.7):
+    // *Agent asks to save*, in the warn colour, shows the prompt again.
+    in property <bool> agent-ask: false;
+    callback agent-ask-clicked();
 
     height: 24px;
     background: Tokens.panel;
@@ -50,6 +59,16 @@ export component StatusBar inherits Rectangle {
             min-width: 0;
         }
 
+        if root.accent-text != "": Text {
+            text: root.accent-text;
+            color: Tokens.accent;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: clip;
+            min-width: 0;
+        }
+
         Rectangle {
             horizontal-stretch: 1;
         }
@@ -63,6 +82,39 @@ export component StatusBar inherits Rectangle {
             wrap: no-wrap;
             overflow: clip;
             min-width: 0;
+        }
+
+        if root.agent-ask: Text {
+            text: "Agent asks to save";
+            color: Tokens.warn;
+            font-size: Tokens.small-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            horizontal-stretch: 0;
+            accessible-role: button;
+            accessible-label: self.text;
+            accessible-action-default => {
+                root.agent-ask-clicked();
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.agent-ask-clicked();
+                }
+            }
+        }
+
+        if root.agent-text != "": Text {
+            text: root.agent-text;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            horizontal-stretch: 0;
+            accessible-label: "Agent status";
+            accessible-value: self.text;
         }
     }
 }

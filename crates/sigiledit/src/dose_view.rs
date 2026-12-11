@@ -15,6 +15,11 @@
 //! | *Dose Grid Scaling* | The value as stored |
 //! | *Referenced plan* | The plan's RT Plan Label and *· found* when it is open; its UID and *· not loaded*, in the error colour, when it is not. One row per referenced plan |
 //!
+//! When a pending semantic edit changed the geometry or MU of a plan the
+//! dose references (5.7), a banner at the top of the body says so, one line
+//! per plan ([`sigiledit_model::banner_text`]); with none, no banner shows.
+//! Nothing in the dose is changed.
+//!
 //! A field whose element is absent or empty shows *—*. Values are shown as
 //! stored, but that a leading `-` shows as a minus sign (−) in the grid
 //! origin and frame offsets. The view has no edit controls and no
@@ -23,10 +28,10 @@
 
 use std::rc::Rc;
 
-use slint::{Model, ModelRc, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 
 use sigiledit_model::references::summation_words;
-use sigiledit_model::{DoseGrid, PlanLink, ReferencedPlan};
+use sigiledit_model::{DoseGrid, PlanLink, ReferencedPlan, StaleDoseInfo, banner_text};
 
 use crate::plan_view::fixed;
 use crate::ui::DoseField;
@@ -211,10 +216,11 @@ pub fn fields(grid: &DoseGrid, plans: &[ReferencedPlan]) -> Vec<DoseField> {
     fields
 }
 
-/// The view's state: the fields the window draws and the line under the
-/// title.
+/// The view's state: the fields the window draws, the line under the
+/// title, and the stale-dose banner's lines.
 pub struct DoseViewState {
     fields: Rc<VecModel<DoseField>>,
+    banner: Rc<VecModel<SharedString>>,
     subtitle: String,
 }
 
@@ -222,6 +228,7 @@ impl Default for DoseViewState {
     fn default() -> Self {
         DoseViewState {
             fields: Rc::new(VecModel::default()),
+            banner: Rc::new(VecModel::default()),
             subtitle: String::new(),
         }
     }
@@ -239,9 +246,32 @@ impl DoseViewState {
         ModelRc::from(self.fields.clone())
     }
 
+    /// The banner's lines, for the window. The same model for the life of
+    /// the state.
+    pub fn banner_model(&self) -> ModelRc<SharedString> {
+        ModelRc::from(self.banner.clone())
+    }
+
     /// The line under the title; empty with no dose.
     pub fn subtitle(&self) -> &str {
         &self.subtitle
+    }
+
+    /// Shows the stale-dose banner of the dose shown: one line per plan in
+    /// `stale`, the flags of that dose; no banner when it is empty.
+    pub fn set_stale(&mut self, stale: &[StaleDoseInfo]) {
+        let lines: Vec<SharedString> = stale
+            .iter()
+            .map(|info| SharedString::from(banner_text(info)))
+            .collect();
+        let same = lines.len() == self.banner.row_count()
+            && lines
+                .iter()
+                .enumerate()
+                .all(|(index, line)| self.banner.row_data(index).as_ref() == Some(line));
+        if !same {
+            self.banner.set_vec(lines);
+        }
     }
 
     /// Shows `dose`, a dose's grid and referenced plans as the workspace
@@ -492,6 +522,36 @@ mod tests {
         };
         assert_eq!(subtitle_text(&beam), "RTDOSE · Beam dose");
         assert_eq!(subtitle_text(&DoseGrid::default()), "RTDOSE · —");
+    }
+
+    // @req-5.7 @unit: the banner shows one line per flagged plan, and none
+    // for a dose that matches.
+    #[test]
+    fn the_banner_shows_only_for_a_flagged_dose() {
+        use sigiledit_model::PlanEffects;
+        let mut state = DoseViewState::new();
+        let banner = state.banner_model();
+        state.set_stale(&[]);
+        assert_eq!(banner.row_count(), 0);
+        let info = |plan: &str, geometry, mu| StaleDoseInfo {
+            dose: FileId(2),
+            plan: FileId(1),
+            plan_label: plan.to_owned(),
+            effects: PlanEffects { geometry, mu },
+        };
+        state.set_stale(&[info("PHOTON", false, true), info("BOOST", true, true)]);
+        let lines: Vec<String> = banner.iter().map(|line| line.to_string()).collect();
+        assert_eq!(
+            lines,
+            [
+                "This dose no longer matches plan \"PHOTON\": its MU has pending edits. \
+                 It is not recalculated.",
+                "This dose no longer matches plan \"BOOST\": its geometry and MU have \
+                 pending edits. It is not recalculated.",
+            ]
+        );
+        state.set_stale(&[]);
+        assert_eq!(banner.row_count(), 0);
     }
 
     #[test]

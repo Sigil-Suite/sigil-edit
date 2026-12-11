@@ -6,5 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The bridge program an agent starts: MCP over stdio, passed on to the
+# running app over a local socket or named pipe (12.1).
+[[bin]]
+name = "sigiledit-mcp"
+path = "src/main.rs"
+
+[dependencies]
+# MCP's JSON-RPC messages. Already in the workspace.
+serde_json = "1"
+# The random name of the app's named pipe on Windows (`src/pipe_name.rs`):
+# 128 bits from the operating system's cryptographic source. MIT OR
+# Apache-2.0, already in Cargo.lock at 0.4.3.
+getrandom = { version = "0.4", default-features = false }
+
 [lints]
 workspace = true

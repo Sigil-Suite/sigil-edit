@@ -39,19 +39,40 @@
         min-height: 100%;
         background: Canvas;
       }
-      /* The editor fills the window and draws everything on its canvas. */
+      /* The editor fills the window and draws everything on its canvas.
+         Below its minimum size the page scrolls. */
       html.editor, html.editor body {
         height: 100%;
-        overflow: hidden;
+      }
+      html.editor {
+        overflow: auto;
       }
       canvas {
         display: none;
       }
       html.editor canvas {
         display: block;
-        width: 100vw;
-        height: 100vh;
         outline: none;
+        /* The graphics viewports take pinches and drags themselves (SE-69):
+           the browser neither zooms nor scrolls the page for them.
+           `start.js` stops Ctrl+wheel, a trackpad's pinch, the same way. */
+        touch-action: none;
+      }
+      /* The canvas the current window draws on. Slint's winit backend
+         writes the window's size and minimum size into the canvas's inline
+         style, which only an !important rule beats: without these, the
+         statement's canvas stays at its minimum size, and the workspace's
+         at 10 × 10. winit follows the size the page gives the canvas.
+         100% of the body, not 100vw, which counts a scrollbar's width.
+         1024 × 700 is the windows' minimum size (requirement 1.13), the
+         `min-width` and `min-height` of ui/statement-window.slint and
+         ui/app-window.slint: keep the three the same. The statement's
+         canvas, renamed once the workspace takes a new one, is hidden. */
+      html.editor canvas#canvas {
+        width: max(100%, 1024px) !important;
+        height: max(100%, 700px) !important;
+        min-width: 0 !important;
+        min-height: 0 !important;
       }
 
       /* The unsupported-browser page (design page "Unsupported browser"),

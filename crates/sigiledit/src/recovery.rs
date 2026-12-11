@@ -275,8 +275,9 @@ impl RecoveryStore {
 }
 
 /// Creates `folder` and its parents; on unix, the folders it creates are
-/// `0700`, the user's alone.
-fn create_private_dir(folder: &Path) -> io::Result<()> {
+/// `0700`, the user's alone. The saved replacement values of
+/// [`crate::deid_values`] use it too.
+pub(crate) fn create_private_dir(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -289,7 +290,7 @@ fn create_private_dir(folder: &Path) -> io::Result<()> {
 
 /// Creates or empties the file at `path` to write; on unix, `0600`, even
 /// when it was there before with another mode.
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     open_private_file(path, true)
 }
 

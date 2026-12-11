@@ -8,3 +8,16 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# The renderer's only dependency (requirement 1.16): wgpu, MIT OR
+# Apache-2.0, at the version already in Cargo.lock through Slint. Its
+# backends: Vulkan (Windows, Linux), DirectX 12 (Windows) and Metal
+# (macOS), each built only for its own platform, with shaders in WGSL. No
+# OpenGL. The web build adds the browser's WebGPU, the `webgpu` feature,
+# for wasm32 only; it brings in `termcolor` 1.4.1 (MIT OR Unlicense)
+# through naga. `lib.rs` fails the web build if that backend is missing.
+[dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["webgpu"] }

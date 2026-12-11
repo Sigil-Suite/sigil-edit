@@ -67,9 +67,41 @@ export global Tokens {
     // Image viewports stay dark in both themes: the dark bg (not in the
     // table).
     out property <color> viewport-bg: #161617;
+    // The Graphics tab's viewports (Graphics page, 1.12), the same in both
+    // themes: the 2D views' black, the 3D view's background, the views'
+    // titles, and their secondary text.
+    out property <color> viewport-black: #000000;
+    out property <color> viewport-3d: #06070A;
+    out property <color> viewport-text: #EDEDEF;
+    out property <color> viewport-muted: #A6A6AD;
+    // The 2D views' accent, for the slice slider and the crosshair; and the
+    // note chips (Graphics edge cases page): warning, amber on dark brown
+    // (the dark theme's warn and warnbg), and information, on near black.
+    out property <color> viewport-accent: #DB8FDB;
+    out property <color> viewport-chip-warning: rgba(58, 42, 18, 0.92);
+    out property <color> viewport-chip-warning-text: #F2B36B;
+    out property <color> viewport-chip-info: rgba(30, 30, 32, 0.92);
+    // The 2D views' toolbar buttons (28 px, light glyphs on a dark
+    // translucent button), their hover, and the W/L tool's button while on;
+    // and the shortcut card over the views, with its dividers.
+    out property <color> viewport-button: rgba(30, 30, 32, 0.85);
+    out property <color> viewport-button-hover: rgba(70, 70, 76, 0.95);
+    out property <color> viewport-button-on: rgba(219, 143, 219, 0.30);
+    out property <color> viewport-card: #1F1F21;
+    out property <color> viewport-line: #36363A;
+    out property <color> viewport-card-shadow: #00000080;
+    // The PET colour ramp, lowest at the bottom (Graphics edge cases page,
+    // PET in SUV); `sigiledit-render` draws the image with the same stops.
+    out property <brush> viewport-pet-ramp: @linear-gradient(0deg, #000000 0%, #7A1F5C 33.33%, #F2B36B 66.67%, #FFFFFF 100%);
+    // The panel a graphics tab shows in the web build without WebGPU
+    // (Graphics edge cases page), the same in both themes.
+    out property <color> no-webgpu-panel: #141416;
     // Drop shadows of popups (not in the table): stronger in dark, where a
     // light one would not show.
     out property <color> shadow: root.dark ? #00000066 : #00000026;
+    // The backdrop behind the agent consent prompt, dark in both themes
+    // (Agent consent page: rgba(6, 7, 10, .86)).
+    out property <color> backdrop: #06070ADB;
 
     // IBM Plex Sans for UI text; IBM Plex Mono for tags, UIDs and values.
     out property <string> sans-font: "IBM Plex Sans";

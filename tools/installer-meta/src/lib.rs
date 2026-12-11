@@ -221,10 +221,16 @@ mod tests {
         }
     }
 
+    // This crate takes the workspace's version (`version.workspace = true`),
+    // so Cargo's own reading of it is what `workspace_version` must find,
+    // whatever the version is.
     #[test]
-    fn this_workspace_is_version_0_1_1() {
+    fn reads_this_workspace_s_version_as_cargo_does() {
         let root = repo_file(&["Cargo.toml"]);
-        assert_eq!(workspace_version(&root), Ok("0.1.1".to_string()));
+        assert_eq!(
+            workspace_version(&root),
+            Ok(env!("CARGO_PKG_VERSION").to_string())
+        );
     }
 
     #[test]

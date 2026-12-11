@@ -1,0 +1,59 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// What a graphics tab shows in place of its viewports in the web build when
+// the browser has no WebGPU (Graphics edge cases page, No WebGPU; 1.18): a
+// `#141416` panel with a centred block of 12 px text, at most 220 px wide.
+// It looks the same in both themes, so its colours are the fixed ones of
+// `Tokens`, never themed ones (1.12). Its own component, so every graphics
+// tab can show it.
+
+import { Tokens } from "tokens.slint";
+
+// The panel's texts, as the page writes them. A global, so the tests read
+// what the panel says.
+export global NoWebGpuStyle {
+    out property <string> heading: "Graphics need a GPU with WebGPU support";
+    out property <string> body: "This browser has no WebGPU. Tags, search, saving and de-identification still work.";
+}
+
+export component NoWebGpuPanel inherits Rectangle {
+    background: Tokens.no-webgpu-panel;
+    accessible-role: groupbox;
+    accessible-label: "No WebGPU";
+
+    VerticalLayout {
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            VerticalLayout {
+                width: min(220px, root.width - 24px);
+                spacing: 6px;
+
+                Text {
+                    text: NoWebGpuStyle.heading;
+                    color: Tokens.viewport-text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                Text {
+                    text: NoWebGpuStyle.body;
+                    color: Tokens.viewport-muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+            }
+        }
+    }
+}

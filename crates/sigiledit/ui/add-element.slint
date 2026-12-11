@@ -30,6 +30,8 @@ export component PanelField inherits Rectangle {
     in property <length> field-height: 28px;
     // A disabled field is drawn faded and takes no input.
     in property <bool> enabled: true;
+    // A field holding what cannot be used is marked with an `err` border.
+    in property <bool> bad: false;
 
     callback edited(string);
     callback accepted();
@@ -44,7 +46,7 @@ export component PanelField inherits Rectangle {
     height: root.field-height;
     border-radius: 6px;
     border-width: 1px;
-    border-color: input.has-focus ? Tokens.accent : Tokens.line2;
+    border-color: root.bad ? Tokens.err : input.has-focus ? Tokens.accent : Tokens.line2;
     background: Tokens.sunk;
     opacity: root.enabled ? 1 : 0.5;
 

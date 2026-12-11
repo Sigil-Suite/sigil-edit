@@ -217,6 +217,7 @@ use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -231,33 +232,44 @@ use sigiledit_model::{
     AddTarget, ApplyError, Change, CheckOptions, Clipboard, Command, CommandKind, ComplianceCache,
     CrossPatient, Edit, FileId, FileSource, Finding, ItemDirection, ItemError, LoadBatch, Location,
     NodePath, OpenReport, OpenSkipReason, Part, PastePlan, Profile, ReferenceIndex, Results,
-    Selection, Skipped, Source, SwitchError, Workspace, WorkspaceCounts, dose_grid, open,
-    referenced_plans, rt, structures, tags,
+    Selection, Skipped, Source, StructureEditError, SwitchError, Workspace, WorkspaceCounts,
+    dose_grid, open, referenced_plans, rt, structures, tags,
 };
 use sigiledit_save::{ChangeLog, JournalSpec, SaveMode, UidChoice};
 
 use crate::add_element::{AddElementState, AddRequest};
 use crate::add_missing::AddMissingState;
+use crate::arc_edit::{ArcEditState, CHOICES};
 use crate::bulk_edit::BulkEditState;
 use crate::check_references::CheckReferencesState;
 use crate::compare_view::CompareState;
 use crate::compliance_view::{self, ComplianceViewState};
+use crate::deid_values::DeidValuesStore;
+use crate::deidentify::{DeidentifyState, current_patient};
+
+/// What a *De-identify* run ended with.
+type DeidRunResult = Result<crate::deid_run::RunOutcome, crate::deid_run::RunError>;
 use crate::disk::Disk;
 use crate::dose_view::DoseViewState;
 use crate::edit_uid::{EditUidState, followed_kind};
 use crate::find_replace::ReplaceState;
 use crate::find_view::{self, FindState};
+use crate::graphics::GraphicsState;
 use crate::inspector_view::view_for;
 use crate::links::LinkOpener;
 use crate::patient_commands::{IdentityField, PatientDialogState, PatientRequest};
 use crate::patient_tree::TreeState;
 use crate::pending::PendingState;
 use crate::plan_view::{self, PlanViewState};
+use crate::recolor_structure::RecolorStructureState;
 use crate::recovery::{self, RecoveryClaim, RecoveryStore, Stored};
 use crate::reference_graph::{self, ReferenceGraphState};
 use crate::regenerate_uids::RegenerateState;
+use crate::rename_structure::RenameStructureState;
 use crate::save_dialog::{self, SaveState};
+use crate::scale_mu::ScaleMuState;
 use crate::settings::SharedSettings;
+use crate::shift_isocenter::ShiftIsocenterState;
 use crate::skipped;
 use crate::structure_view::StructureViewState;
 use crate::tag_card::ui_card;
@@ -272,6 +284,11 @@ pub const OPENING: &str = "Opening…";
 /// (9.7). Changes made meanwhile do not put it off, so a file is written
 /// within this time of any change.
 pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+
+/// How long a card stays on screen after a click on a row below it, so the
+/// second click of a double-click lands on the same row (Bug 709): Slint's
+/// default double-click interval, which is also Windows' default.
+pub const CARD_CLOSE_DELAY: Duration = Duration::from_millis(500);
 
 /// Asks the user what to open. Each method returns the paths picked, or
 /// none when the user cancels.
@@ -307,6 +324,13 @@ pub trait Picker {
     /// written to, or `None` when the user cancels or there is no folder
     /// dialog.
     fn pick_report_folder(&self) -> Option<PathBuf> {
+        None
+    }
+    /// *Add folder…* in Tools › Agent Access (MCP)… and the agent consent
+    /// prompt, and the panel's output folder *Choose…*: a folder agents may
+    /// use (12.10), or `None` when the user cancels or there is no folder
+    /// dialog. Desktop only.
+    fn pick_agent_folder(&self) -> Option<PathBuf> {
         None
     }
     /// [`Picker::pick_files`], for a picker that answers later, as the
@@ -417,6 +441,12 @@ impl Picker for RfdPicker {
             .set_title("Export Compliance Report")
             .pick_folder()
     }
+
+    fn pick_agent_folder(&self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Agent Folder")
+            .pick_folder()
+    }
 }
 
 /// A picker that picks nothing, where there are no file dialogs.
@@ -514,6 +544,17 @@ impl Default for Opener {
     }
 }
 
+/// What the Graphics tab's overlays were last read from: the chosen
+/// series, the workspace's revision and file count then, and its RT
+/// objects then. A file of a later revision was changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GraphicsSeen {
+    key: sigiledit_model::tree::SeriesKey,
+    revision: u64,
+    files: usize,
+    rt: BTreeSet<FileId>,
+}
+
 /// The part of a session the window's callbacks share. It holds the window
 /// only weakly, so the window's callbacks can hold it without a cycle.
 struct Inner {
@@ -529,6 +570,13 @@ struct Inner {
     compare: RefCell<CompareState>,
     /// The Compliance view.
     compliance_view: RefCell<ComplianceViewState>,
+    /// The Graphics tab and its renderer, shared with the renderer's
+    /// answer in the web build.
+    graphics: Rc<RefCell<GraphicsState>>,
+    /// What the Graphics tab's overlays were last read from, so an edit to
+    /// another file reads nothing again; `None` until they are read, and
+    /// while the tab is closed.
+    graphics_seen: RefCell<Option<GraphicsSeen>>,
     /// The *Pending changes* section.
     pending: RefCell<PendingState>,
     /// The structure set view, above pending changes.
@@ -537,6 +585,9 @@ struct Inner {
     plan_view: RefCell<PlanViewState>,
     /// The number of the plan view's last scroll request.
     plan_scrolls: Cell<i32>,
+    /// Set while the Graphics tab's selection is shown in the tag tree, so
+    /// the tag tree's selection is not read back into it meanwhile.
+    graphics_revealing: Cell<bool>,
     /// The dose view, above pending changes.
     dose_view: RefCell<DoseViewState>,
     /// The reference graph, while its tab is open.
@@ -551,8 +602,27 @@ struct Inner {
     bulk: RefCell<BulkEditState>,
     /// The *Edit a UID* dialog.
     edit_uid: RefCell<EditUidState>,
+    /// The *Scale MU* dialog.
+    scale_mu: RefCell<ScaleMuState>,
+    /// The *Shift isocenter* dialog.
+    shift_isocenter: RefCell<ShiftIsocenterState>,
+    /// The *Rename structure* dialog.
+    rename_structure: RefCell<RenameStructureState>,
+    /// The *Change color* dialog.
+    recolor_structure: RefCell<RecolorStructureState>,
+    /// The arc dialog.
+    arc_edit: RefCell<ArcEditState>,
     /// The *Regenerate UIDs* dialog.
     regenerate: RefCell<RegenerateState>,
+    /// The *De-identify* dialog.
+    deidentify: RefCell<DeidentifyState>,
+    /// The cancel flag of the *De-identify* run writing, when one is.
+    deid_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    /// The thread of the *De-identify* run writing on the desktop, when
+    /// one is, so closing the window can wait for it to clean up.
+    deid_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
+    /// A *De-identify* run's result, from its thread, until shown.
+    deid_arrived: Arc<Mutex<Option<DeidRunResult>>>,
     /// The *Find and replace* dialog.
     replace: RefCell<ReplaceState>,
     /// The *Merge patients*, *Split patient* and *Move files to patient*
@@ -592,8 +662,21 @@ struct Inner {
     /// The app's data folder, where every save's change log is kept (9.5);
     /// `None` keeps none, as in tests and the web build.
     change_logs: RefCell<Option<PathBuf>>,
-    /// The session's own `Inner`, for the autosave timer, which must not
-    /// keep it alive.
+    /// Closes a card left on screen by a click on a row below it, after
+    /// [`CARD_CLOSE_DELAY`] ([`TagTableState::settle_card`]).
+    card_timer: slint::Timer,
+    /// Agent access (12.1), once connected; the web build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    agent: RefCell<Option<Rc<crate::agent::AgentAccess>>>,
+    /// Where the answer goes to the agent whose save the user approved,
+    /// while that save runs (12.7).
+    #[cfg(not(target_arch = "wasm32"))]
+    agent_save_reply: RefCell<Option<std::sync::mpsc::Sender<crate::agent::view::SaveAnswer>>>,
+    /// Window › Job History (12.9); the web build has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    job_history: RefCell<crate::job_history::JobHistoryState>,
+    /// The session's own `Inner`, for the autosave and card timers, which
+    /// must not keep it alive.
     this: Weak<Inner>,
 }
 
@@ -648,6 +731,22 @@ fn close_add_panels(window: &AppWindow) {
     window.set_add_missing_open(false);
 }
 
+/// Closes the *Rename structure* and *Change color* dialogs: what opens
+/// another dialog, so that only one shows.
+fn close_structure_dialogs(window: &AppWindow) {
+    window.set_rename_structure_open(false);
+    window.set_recolor_structure_open(false);
+}
+
+/// Gives the structure set view's footer (5.5) its state for the selected
+/// structure.
+fn sync_structure_footer(window: &AppWindow, view: &StructureViewState) {
+    let footer = view.footer();
+    window.set_structure_rename_enabled(footer.rename_enabled);
+    window.set_structure_color_enabled(footer.color_enabled);
+    window.set_structure_color_tooltip(footer.color_tooltip.into());
+}
+
 /// The workspace window and the files open in it.
 pub struct Session {
     window: AppWindow,
@@ -681,10 +780,13 @@ impl Session {
             find: RefCell::new(FindState::new()),
             compare: RefCell::new(CompareState::new()),
             compliance_view: RefCell::new(ComplianceViewState::new()),
+            graphics: Rc::new(RefCell::new(GraphicsState::new())),
+            graphics_seen: RefCell::new(None),
             pending: RefCell::new(PendingState::new()),
             structure_view: RefCell::new(StructureViewState::new()),
             plan_view: RefCell::new(PlanViewState::new()),
             plan_scrolls: Cell::new(0),
+            graphics_revealing: Cell::new(false),
             dose_view: RefCell::new(DoseViewState::new()),
             reference_graph: RefCell::new(ReferenceGraphState::new()),
             check_references: RefCell::new(CheckReferencesState::new()),
@@ -692,7 +794,16 @@ impl Session {
             missing: RefCell::new(AddMissingState::new()),
             bulk: RefCell::new(BulkEditState::new()),
             edit_uid: RefCell::new(EditUidState::new()),
+            scale_mu: RefCell::new(ScaleMuState::new()),
+            shift_isocenter: RefCell::new(ShiftIsocenterState::new()),
+            rename_structure: RefCell::new(RenameStructureState::new()),
+            recolor_structure: RefCell::new(RecolorStructureState::new()),
+            arc_edit: RefCell::new(ArcEditState::new()),
             regenerate: RefCell::new(RegenerateState::new()),
+            deidentify: RefCell::new(DeidentifyState::new()),
+            deid_cancel: RefCell::new(None),
+            deid_thread: RefCell::new(None),
+            deid_arrived: Arc::default(),
             replace: RefCell::new(ReplaceState::new()),
             patient_dialog: RefCell::new(PatientDialogState::new()),
             clipboard: RefCell::new(None),
@@ -713,6 +824,13 @@ impl Session {
                 ..ComplianceState::default()
             }),
             change_logs: RefCell::new(None),
+            card_timer: slint::Timer::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            agent: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            agent_save_reply: RefCell::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            job_history: RefCell::default(),
             this: this.clone(),
         });
         let session = Session { window, inner };
@@ -722,6 +840,91 @@ impl Session {
 
     fn connect(&self, picker: Rc<dyn Picker>) {
         let window = &self.window;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let agent = crate::agent::AgentAccess::connect(
+                window,
+                self.inner.settings.clone(),
+                picker.clone(),
+            );
+            *self.inner.agent.borrow_mut() = Some(agent.clone());
+            // The read tools (12.3) read what the session publishes, and
+            // files an agent opens are added as the user's are. The edit
+            // tools (12.4) run the UI's own operations here, and a save an
+            // agent asks for runs the app's one save once approved (12.7).
+            let publish = self.inner.this.clone();
+            let open = self.inner.this.clone();
+            let edit = self.inner.this.clone();
+            let ask_save = self.inner.this.clone();
+            let save = self.inner.this.clone();
+            let review = self.inner.this.clone();
+            let pending_paths = self.inner.this.clone();
+            let dry_run = self.inner.this.clone();
+            let deid = self.inner.this.clone();
+            agent.connect_session(
+                crate::agent::SessionHooks {
+                    publish: Box::new(move || {
+                        if let Some(inner) = publish.upgrade() {
+                            inner.publish_to_agents();
+                        }
+                    }),
+                    edit: Box::new(move |tool, op| match edit.upgrade() {
+                        Some(inner) => inner.agent_edit(tool, op),
+                        None => Err("SigilEdit is closing.".to_owned()),
+                    }),
+                    ask_save: Box::new(move || match ask_save.upgrade() {
+                        Some(inner) => inner.agent_ask_save(),
+                        None => Err("SigilEdit is closing.".to_owned()),
+                    }),
+                    save: Box::new(move |mode, folder, reply| {
+                        if let Some(inner) = save.upgrade() {
+                            inner.agent_save(mode, folder, reply);
+                        }
+                    }),
+                    review: Box::new(move || {
+                        if let Some(inner) = review.upgrade() {
+                            inner.agent_review();
+                        }
+                    }),
+                    pending_paths: Box::new(move || {
+                        pending_paths
+                            .upgrade()
+                            .map(|inner| inner.pending_paths())
+                            .unwrap_or_default()
+                    }),
+                    dry_run: Box::new(move |spec| match dry_run.upgrade() {
+                        Some(inner) => inner.agent_dry_run(spec),
+                        None => Err("SigilEdit is closing.".to_owned()),
+                    }),
+                    deid: Box::new(move |spec, output| match deid.upgrade() {
+                        Some(inner) => inner.agent_deid(spec, output),
+                        None => Err("SigilEdit is closing.".to_owned()),
+                    }),
+                    open: Box::new(move |batch| {
+                        let inner = open.upgrade();
+                        let window = inner.as_ref().and_then(|inner| inner.window.upgrade());
+                        match (inner, window) {
+                            (Some(inner), Some(window)) => inner.apply(&window, batch),
+                            _ => OpenReport {
+                                opened: 0,
+                                found: 0,
+                                skipped: Vec::new(),
+                                root: PathBuf::new(),
+                            },
+                        }
+                    }),
+                },
+                self.inner.disk.files(),
+            );
+
+            // Window › Job History (12.9): the runs recorded in the data
+            // folder, read each time it opens.
+            let inner = self.inner.clone();
+            window.on_job_history_requested(move || inner.open_job_history());
+            let inner = self.inner.clone();
+            window.on_job_report_clicked(move |index| inner.open_job_report(index));
+        }
 
         let inner = self.inner.clone();
         window.on_batches_arrived(move || inner.take_arrived());
@@ -772,6 +975,7 @@ impl Session {
                 let auto_open = window.get_auto_open_info();
                 inner.tags.borrow_mut().click(&workspace, index, auto_open);
                 inner.sync_tag_notice();
+                inner.schedule_card_close();
             }
         });
         let inner = self.inner.clone();
@@ -846,23 +1050,48 @@ impl Session {
         window.on_plan_row_toggled(move |index| {
             if let Ok(index) = usize::try_from(index) {
                 inner.plan_view.borrow_mut().toggle(index);
+                inner.sync_plan_angle();
             }
         });
+        // Its angles (5.5, 5.9): a click edits one in place, or opens the
+        // arc dialog; Enter adds the edit, Esc gives it up.
+        let inner = self.inner.clone();
+        window.on_plan_angle_clicked(move |index, field| {
+            if let (Ok(index), Some(angle)) =
+                (usize::try_from(index), plan_view::field_angle(field))
+            {
+                inner.click_plan_angle(index, angle);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_plan_angle_committed(move |text| inner.commit_plan_angle(&text));
+        let inner = self.inner.clone();
+        window.on_plan_angle_cancelled(move || {
+            inner.plan_view.borrow_mut().end_edit();
+            inner.sync_plan_angle();
+        });
 
-        // The dose view: one model of fields for the window's life,
-        // refilled. It has no callbacks: nothing in it can be clicked.
+        // The dose view: one model of fields, and one of the stale-dose
+        // banner's lines, for the window's life, refilled. It has no
+        // callbacks: nothing in it can be clicked.
         window.set_dose_fields(self.inner.dose_view.borrow().model());
+        window.set_dose_banner(self.inner.dose_view.borrow().banner_model());
 
         self.connect_references();
         self.connect_find(picker.clone());
         self.connect_compare();
         self.connect_compliance(picker.clone());
+        self.connect_graphics();
         self.connect_edits();
         self.connect_value_editing();
         self.connect_adding();
         self.connect_add_missing();
         self.connect_fixes();
         self.connect_bulk_edit();
+        self.connect_scale_mu();
+        self.connect_shift_isocenter();
+        self.connect_structure_edits();
+        self.connect_arc_edit();
         self.connect_edit_uid();
         self.connect_find_replace();
         self.connect_patient_commands();
@@ -870,6 +1099,7 @@ impl Session {
         self.connect_recovery();
         self.connect_save(picker.clone());
         self.connect_regenerate_uids(picker.clone());
+        self.connect_deidentify(picker.clone());
 
         // Each command asks its picker, then opens what was picked: at
         // once on the desktop, once the user has picked in the browser.
@@ -1082,6 +1312,288 @@ impl Session {
         });
     }
 
+    /// Connects the Graphics tab (1.16, 1.18; [`crate::graphics`]): View ›
+    /// Graphics and the Layers panel's image series select.
+    fn connect_graphics(&self) {
+        let window = &self.window;
+        window.set_graphics_series(self.inner.graphics.borrow().labels_model());
+        window.set_graphics_structures(self.inner.graphics.borrow().structure_rows_model());
+        window.set_graphics_dose_levels(self.inner.graphics.borrow().dose_rows_model());
+        window.set_graphics_linked_rows(self.inner.graphics.borrow().linked_rows_model());
+        let inner = self.inner.clone();
+        window.on_graphics_linked_edit(move |index, text| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.edit_linked_tag(index, &text);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_open_in_tags(move || inner.open_linked_in_tags());
+        let inner = self.inner.clone();
+        window.on_open_graphics(move || {
+            if let Some(window) = inner.window.upgrade() {
+                // The overlays were not read while the tab was closed.
+                inner.sync_graphics_series_and(true);
+                crate::graphics::open(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_choose_series(move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let request = inner.graphics.borrow_mut().choose(index);
+            inner.refresh_graphics_overlays();
+            if let Some(request) = request {
+                inner.load_graphics_pixels(request);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_pixels_arrived(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::take_arrived(&inner.graphics, &window);
+            }
+        });
+        self.connect_graphics_views();
+    }
+
+    /// Connects the 2D viewports' raw input, keys, toolbars, slice slider,
+    /// NM selectors, Stack select and *Move crosshair here* to the native
+    /// view, and the shortcut card (SE-69, SE-69b, SE-70;
+    /// [`crate::graphics::view_input`], [`crate::graphics::view_key`]).
+    fn connect_graphics_views(&self) {
+        use crate::graphics::{pointer_input, view_input, wheel_input};
+        use sigiledit_model::graphics::input::{Action, Modifiers, RawInput};
+        use sigiledit_model::graphics::keymap::KeyCommand;
+        use sigiledit_model::graphics::view::Point;
+
+        let window = &self.window;
+        let view_of = |view: i32| usize::try_from(view).ok();
+        let inner = self.inner.clone();
+        window.on_graphics_view_pointer(
+            move |view, kind, button, x, y, shift, control, alt, meta, touch| {
+                let modifiers = Modifiers {
+                    shift,
+                    control,
+                    alt,
+                    meta,
+                };
+                if let (Some(window), Some(view), Some(input)) = (
+                    inner.window.upgrade(),
+                    view_of(view),
+                    pointer_input(kind, button, x, y, modifiers, touch),
+                ) {
+                    view_input(&inner.graphics, &window, view, input);
+                    if inner.graphics.borrow_mut().take_clicked() {
+                        inner.graphics_selection_clicked();
+                    }
+                }
+            },
+        );
+        let inner = self.inner.clone();
+        window.on_graphics_view_scrolled(move |view, x, y, dx, dy, shift, control, meta| {
+            let modifiers = Modifiers {
+                shift,
+                control,
+                alt: false,
+                meta,
+            };
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                view_input(
+                    &inner.graphics,
+                    &window,
+                    view,
+                    wheel_input(x, y, dx, dy, modifiers),
+                );
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_double_clicked(move |view, x, y| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                let at = Point::new(x, y);
+                view_input(&inner.graphics, &window, view, RawInput::DoubleClick { at });
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_pinched(move |view, x, y, factor| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                let at = Point::new(x, y);
+                view_input(
+                    &inner.graphics,
+                    &window,
+                    view,
+                    RawInput::Pinch { at, factor },
+                );
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_left(move |view| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                view_input(&inner.graphics, &window, view, RawInput::Leave);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_key(move |view, text, shift, control, alt, meta| {
+            let modifiers = Modifiers {
+                shift,
+                control,
+                alt,
+                meta,
+            };
+            match (inner.window.upgrade(), view_of(view)) {
+                (Some(window), Some(view)) => {
+                    crate::graphics::view_key(&inner.graphics, &window, view, &text, modifiers)
+                }
+                _ => false,
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_focused(move |view| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                crate::graphics::view_focused(&inner.graphics, &window, view);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_tool(move |view| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                crate::graphics::view_command(
+                    &inner.graphics,
+                    &window,
+                    view,
+                    KeyCommand::ToggleWindowLevelTool,
+                );
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_zoom(move |view, steps| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                crate::graphics::view_zoom(&inner.graphics, &window, view, steps);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_fit(move |view| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                crate::graphics::view_command(
+                    &inner.graphics,
+                    &window,
+                    view,
+                    KeyCommand::Action(Action::Fit),
+                );
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_help(move |_view, touch| {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::view_help(&inner.graphics, &window, touch);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_shortcuts_select(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::shortcuts_select(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_shortcuts_close(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::shortcuts_close(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_slice_moved(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::go_to_slice(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_nm_choose(move |selector, index| {
+            if let (Some(window), Ok(selector), Ok(index)) = (
+                inner.window.upgrade(),
+                usize::try_from(selector),
+                usize::try_from(index),
+            ) {
+                crate::graphics::nm_choose(&inner.graphics, &window, selector, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_choose_stack(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::choose_stack(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_view_crosshair(move |view, x, y| {
+            if let (Some(window), Some(view)) = (inner.window.upgrade(), view_of(view)) {
+                crate::graphics::move_crosshair_here(&inner.graphics, &window, view, x, y);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_choose_window(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::choose_window(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_native_resized(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::native_resized(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_structure_toggled(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::toggle_structure(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_structure_style(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::toggle_structure_style(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_unit(move |percent| {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::choose_dose_unit(&inner.graphics, &window, percent);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_isodose_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::toggle_isodose(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_wash_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::toggle_wash(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_level_toggled(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::toggle_dose_level(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_edit_levels(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::edit_dose_levels(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_apply_levels(move |text| {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::apply_dose_levels(&inner.graphics, &window, &text);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_dose_cancel_levels(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::cancel_dose_levels(&inner.graphics, &window);
+            }
+        });
+    }
+
     /// Connects the Compliance view (13.3): View › Compliance and its tab,
     /// Tools › Check Compliance…, the Scope menu, the *Failed only* / *All
     /// rules* switch, *Re-check*, each row's *Go to tag*, Fix and source
@@ -1163,6 +1675,7 @@ impl Session {
             let pending = self.inner.pending.borrow();
             window.set_pending_patients(pending.patients_model());
             window.set_pending_cards(pending.cards_model());
+            window.set_pending_stale(pending.stale_model());
         }
         self.inner.sync_pending();
 
@@ -1191,10 +1704,13 @@ impl Session {
             }
         });
 
-        // With pending changes, closing asks first: Discard closes, and
-        // Cancel keeps the window and the changes.
+        // A *De-identify* run writing is cancelled first, and waited for,
+        // so it removes what it made before the app can end. With pending
+        // changes, closing then asks: Discard closes, and Cancel keeps the
+        // window and the changes.
         let inner = self.inner.clone();
         window.window().on_close_requested(move || {
+            inner.stop_deidentify_run();
             if inner.workspace.borrow().pending().is_empty() {
                 return CloseRequestResponse::HideWindow;
             }
@@ -1351,9 +1867,20 @@ impl Session {
         window.on_edit_value(move || inner.start_edit());
         let inner = self.inner.clone();
         window.on_tag_row_value_double_clicked(move |index| {
-            if let Ok(index) = usize::try_from(index)
-                && inner.select_row(index)
-            {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            // A row that cannot be edited in place: the status bar says why,
+            // and nothing else changes.
+            let refused = {
+                let workspace = inner.workspace.borrow();
+                inner.tags.borrow().why_not_editable(&workspace, index)
+            };
+            if let Some(reason) = refused {
+                if let Some(window) = inner.window.upgrade() {
+                    window.set_tag_note(reason.into());
+                }
+            } else if inner.select_row(index) {
                 inner.start_edit();
             }
         });
@@ -1613,6 +2140,122 @@ impl Session {
         });
     }
 
+    /// Connects the *Scale MU* dialog (5.5): *Scale MU…* in the plan view's
+    /// footer, the group, mode and value chosen, and *Add to pending
+    /// changes*.
+    fn connect_scale_mu(&self) {
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_scale_mu_requested(move || inner.open_scale_mu());
+        let inner = self.inner.clone();
+        window.on_scale_mu_group_chosen(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.scale_mu.borrow_mut().choose_group(index);
+            }
+            inner.sync_scale_mu();
+        });
+        let inner = self.inner.clone();
+        window.on_scale_mu_mode_chosen(move |by_total| {
+            inner.scale_mu.borrow_mut().set_by_total(by_total);
+            inner.sync_scale_mu();
+        });
+        let inner = self.inner.clone();
+        window.on_scale_mu_value_edited(move |text| {
+            inner.scale_mu.borrow_mut().set_value(&text);
+            inner.sync_scale_mu();
+        });
+        let inner = self.inner.clone();
+        window.on_scale_mu_confirmed(move || {
+            if inner.scale_mu.borrow().can_confirm() {
+                inner.scale_mu();
+            }
+        });
+    }
+
+    /// Connects the *Shift isocenter* dialog (5.5, 5.8): *Shift isocenter…*
+    /// in the plan view's footer, the three fields, and *Add to pending
+    /// changes*.
+    fn connect_shift_isocenter(&self) {
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_shift_isocenter_requested(move || inner.open_shift_isocenter());
+        let inner = self.inner.clone();
+        window.on_shift_isocenter_edited(move |axis, text| {
+            if let Ok(axis) = usize::try_from(axis) {
+                inner.shift_isocenter.borrow_mut().set_field(axis, &text);
+            }
+            inner.sync_shift_isocenter();
+        });
+        let inner = self.inner.clone();
+        window.on_shift_isocenter_confirmed(move || {
+            if inner.shift_isocenter.borrow().can_confirm() {
+                inner.shift_isocenter();
+            }
+        });
+    }
+
+    /// Connects the structure set view's footer and its two dialogs (5.5):
+    /// *Rename…* and *Change color…*, their fields, and *Add to pending
+    /// changes*.
+    fn connect_structure_edits(&self) {
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_structure_rename_requested(move || inner.open_rename_structure());
+        let inner = self.inner.clone();
+        window.on_rename_structure_edited(move |text| {
+            inner.rename_structure.borrow_mut().set_name(&text);
+            inner.sync_rename_structure();
+        });
+        let inner = self.inner.clone();
+        window.on_rename_structure_confirmed(move || {
+            if inner.rename_structure.borrow().can_confirm() {
+                inner.confirm_rename_structure();
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_structure_color_requested(move || inner.open_recolor_structure());
+        let inner = self.inner.clone();
+        window.on_recolor_structure_edited(move |channel, text| {
+            if let Ok(channel) = usize::try_from(channel) {
+                inner
+                    .recolor_structure
+                    .borrow_mut()
+                    .set_field(channel, &text);
+            }
+            inner.sync_recolor_structure();
+        });
+        let inner = self.inner.clone();
+        window.on_recolor_structure_confirmed(move || {
+            if inner.recolor_structure.borrow().can_confirm() {
+                inner.confirm_recolor_structure();
+            }
+        });
+    }
+
+    /// Connects the arc dialog (5.9): the choice and the change, and *Add to
+    /// pending changes*. It is opened from the plan view's angles.
+    fn connect_arc_edit(&self) {
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_arc_edit_choice_chosen(move |index| {
+            if let Some(choice) = usize::try_from(index).ok().and_then(|i| CHOICES.get(i)) {
+                inner.arc_edit.borrow_mut().choose(*choice);
+            }
+            inner.sync_arc_edit();
+        });
+        let inner = self.inner.clone();
+        window.on_arc_edit_value_edited(move |text| {
+            inner.arc_edit.borrow_mut().set_value(&text);
+            inner.sync_arc_edit();
+        });
+        let inner = self.inner.clone();
+        window.on_arc_edit_confirmed(move || {
+            if inner.arc_edit.borrow().can_confirm() {
+                inner.edit_arc();
+            }
+        });
+    }
+
     /// Connects the *Edit a UID* dialog: the UID typed, *Also update
     /// references*, *Stage edit* and *Cancel*.
     fn connect_edit_uid(&self) {
@@ -1639,6 +2282,99 @@ impl Session {
         window.on_edit_uid_confirmed(move || inner.stage_edit_uid());
         let inner = self.inner.clone();
         window.on_edit_uid_cancelled(move || inner.close_edit_uid());
+    }
+
+    /// Connects the *De-identify* dialog: File › De-identify…, each setting,
+    /// which works the dry run out again, *Choose…*, the primary button and
+    /// *Cancel*.
+    fn connect_deidentify(&self, picker: Rc<dyn Picker>) {
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_deidentify_requested(move || {
+            inner.open_deidentify();
+        });
+        let inner = self.inner.clone();
+        window.on_deid_scope_chosen(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.change_deidentify(true, |state| state.choose_scope(index));
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_deid_option_toggled(move |index, on| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.change_deidentify(true, |state| state.set_option(index, on));
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_deid_value_edited(move |index, text| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.change_deidentify(true, |state| state.set_value(index, &text));
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_deid_row_removed(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.change_deidentify(true, |state| state.remove_row(index));
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_deid_add_requested(move || {
+            inner.change_deidentify(false, DeidentifyState::start_adding);
+        });
+        let inner = self.inner.clone();
+        window.on_deid_add_query_edited(move |query| {
+            inner.change_deidentify(false, |state| state.set_add_query(&query));
+        });
+        let inner = self.inner.clone();
+        window.on_deid_add_picked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.change_deidentify(true, |state| state.add_match(index));
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_deid_add_cancelled(move || {
+            inner.change_deidentify(false, DeidentifyState::cancel_adding);
+        });
+        let inner = self.inner.clone();
+        window.on_deid_save_toggled(move |on| {
+            inner.change_deidentify(false, |state| state.set_save_values(on));
+        });
+        let inner = self.inner.clone();
+        window.on_deid_load_saved(move || {
+            inner.change_deidentify(true, |state| {
+                state.load_saved();
+            });
+        });
+        let inner = self.inner.clone();
+        window.on_deid_forget_saved(move || {
+            inner.change_deidentify(false, DeidentifyState::forget_saved);
+        });
+        let inner = self.inner.clone();
+        window.on_deid_regenerate_toggled(move |on| {
+            inner.change_deidentify(true, |state| state.set_regenerate(on));
+        });
+        let inner = Rc::downgrade(&self.inner);
+        window.on_deid_choose_output_folder(move || {
+            let inner = inner.clone();
+            picker.pick_output_folder_then(Box::new(move |picked| {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                match picked {
+                    Ok(Some(folder)) => inner.change_deidentify(false, |state| {
+                        state.set_output_folder(canonical(folder));
+                    }),
+                    Ok(None) => {}
+                    Err(reason) => inner.show_error(FOLDER_NOT_CHOSEN, reason),
+                }
+            }));
+        });
+        let inner = self.inner.clone();
+        window.on_deid_confirmed(move || inner.run_deidentify());
+        let inner = self.inner.clone();
+        window.on_deid_run_finished(move || inner.deidentify_finished());
+        let inner = self.inner.clone();
+        window.on_deid_cancelled(move || inner.cancel_deidentify());
     }
 
     /// Connects the *Regenerate UIDs* dialog: Tools › Regenerate UIDs… and
@@ -1858,6 +2594,51 @@ impl Session {
         self.inner.apply_command(kind, edits, source)
     }
 
+    /// [`Session::apply`] for an agent's tool `tool`: one command from
+    /// [`Source::Agent`], named with the tool in pending changes and the
+    /// change log (12.8).
+    pub fn apply_by_tool(
+        &self,
+        kind: CommandKind,
+        edits: Vec<Edit>,
+        tool: &str,
+    ) -> Result<Command, ApplyError> {
+        self.inner
+            .apply_named(kind, edits, Source::Agent, Some(tool))
+    }
+
+    /// Renames the structure `roi_number` of the open RT Structure Set
+    /// `file` to `name` as one command from `source`, as *Rename…* does, and
+    /// shows the result everywhere (5.5, 12.2). Returns the command, or why
+    /// it was refused, in which case nothing changed. Nothing is written to
+    /// disk.
+    pub fn rename_structure(
+        &self,
+        file: FileId,
+        roi_number: &str,
+        name: &str,
+        source: Source,
+    ) -> Result<Command, StructureEditError> {
+        self.inner
+            .rename_structure_command(file, roi_number, name, source, None)
+    }
+
+    /// Sets the display colour of the structure `roi_number` of the open RT
+    /// Structure Set `file` to `color` (red, green, blue) as one command
+    /// from `source`, as *Change color…* does, and shows the result
+    /// everywhere (5.5, 12.2). Returns the command, or why it was refused,
+    /// in which case nothing changed. Nothing is written to disk.
+    pub fn recolor_structure(
+        &self,
+        file: FileId,
+        roi_number: &str,
+        color: [u8; 3],
+        source: Source,
+    ) -> Result<Command, StructureEditError> {
+        self.inner
+            .recolor_structure_command(file, roi_number, color, source, None)
+    }
+
     /// *Switch file to UTF-8 (ISO_IR 192)*, confirmed: re-encodes `file`'s
     /// text values in UTF-8 and sets its (0008,0005), as one command, and
     /// shows the result everywhere; the value being edited stays in its
@@ -1960,6 +2741,15 @@ impl Session {
         true
     }
 
+    /// Keeps each save's change log in the data folder `dir` (9.5), as
+    /// [`Session::enable_recovery`] does, without the recovery file: for a
+    /// headless run (12.9), which autosaves nothing. Window › Job History
+    /// lists the runs recorded there.
+    pub fn keep_change_logs(&self, dir: PathBuf) {
+        self.inner.change_logs.replace(Some(dir));
+        self.inner.sync_change_log_export();
+    }
+
     /// Writes the recovery file now, as the autosave does: the pending
     /// commands, or no file when there are none.
     pub fn autosave_now(&self) {
@@ -1986,6 +2776,91 @@ impl Session {
     /// second running copy, nothing is recovered.
     pub fn recover_at_launch(&self) -> bool {
         self.inner.recover_at_launch()
+    }
+
+    /// Agent access (12.1) in this window. Desktop only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agent(&self) -> Rc<crate::agent::AgentAccess> {
+        self.inner
+            .agent
+            .borrow()
+            .clone()
+            .expect("agent access is connected with the session")
+    }
+
+    /// Starts the Graphics tab's renderer with `start` when the tab first
+    /// opens, in place of the real one: for tests that must not open an
+    /// adapter.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_renderer_start(&self, start: crate::graphics::StartRenderer) {
+        self.inner.graphics.borrow_mut().set_start(start);
+    }
+
+    /// How often the Graphics tab did its costly work since the session
+    /// started: draws, resamples, Contour Data reads and isodose tracings.
+    /// What the pilot gate measures and the tests of its speed fixes count.
+    pub fn graphics_counts(&self) -> crate::graphics::GraphicsCounts {
+        self.inner.graphics.borrow().counts()
+    }
+
+    /// Reads `clock` for the reformats' once-a-frame gate from now on, in
+    /// place of the app's clock: for tests that must say when a frame has
+    /// passed.
+    pub fn set_graphics_clock(&self, clock: crate::graphics::FrameClock) {
+        self.inner.graphics.borrow_mut().set_clock(clock);
+    }
+
+    /// The adapter the Graphics tab renders on, once its renderer started.
+    pub fn graphics_adapter(&self) -> Option<sigiledit_render::AdapterCandidate> {
+        self.inner
+            .graphics
+            .borrow()
+            .renderer()
+            .map(|renderer| renderer.adapter().clone())
+    }
+
+    /// The Graphics tab's state, for tests.
+    #[cfg(test)]
+    pub(crate) fn graphics(&self) -> std::cell::Ref<'_, GraphicsState> {
+        self.inner.graphics.borrow()
+    }
+
+    /// The Graphics tab's state, to change, for tests.
+    #[cfg(test)]
+    pub(crate) fn graphics_mut(&self) -> std::cell::RefMut<'_, GraphicsState> {
+        self.inner.graphics.borrow_mut()
+    }
+
+    /// The Graphics tab's state, shared, for tests that draw the views.
+    #[cfg(test)]
+    pub(crate) fn graphics_cell(&self) -> &Rc<RefCell<GraphicsState>> {
+        &self.inner.graphics
+    }
+
+    /// Selects row `path` of `file` in the tag tree, as a click on it does,
+    /// with `file` selected in the patient tree; the main view stays as it
+    /// is. For tests.
+    #[cfg(test)]
+    pub(crate) fn select_tag_row(&self, file: FileId, path: &NodePath) {
+        self.inner
+            .tree
+            .borrow_mut()
+            .select(Selection::Instances(vec![file]));
+        self.inner.show_selected();
+        self.inner.reveal_row(path);
+    }
+
+    /// The lines the Graphics tab's 2D views draw over their images now
+    /// (contours and isodose lines, and the halo under a selected one),
+    /// each in patient mm: what is drawn, with or without a graphics
+    /// adapter. None before a series is loaded.
+    pub fn graphics_lines(&self) -> Vec<crate::graphics::DrawnLine> {
+        crate::graphics::drawn_lines(&self.inner.graphics, &self.window)
+    }
+
+    /// What is selected in the Graphics tab's views (11.14), if anything.
+    pub fn graphics_selected(&self) -> Option<sigiledit_model::graphics::link::Selected> {
+        self.inner.graphics.borrow().selected().cloned()
     }
 
     /// The window.
@@ -2118,11 +2993,23 @@ impl Inner {
         edits: Vec<Edit>,
         source: Source,
     ) -> Result<Command, ApplyError> {
-        let command = self
-            .workspace
-            .borrow_mut()
-            .apply(kind, edits, source)?
-            .clone();
+        self.apply_named(kind, edits, source, None)
+    }
+
+    /// [`Inner::apply_command`], the command named with `tool`, the agent
+    /// tool that asked for it, when one did (12.8).
+    fn apply_named(
+        &self,
+        kind: CommandKind,
+        edits: Vec<Edit>,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, ApplyError> {
+        let command = {
+            let mut workspace = self.workspace.borrow_mut();
+            workspace.apply(kind, edits, source)?;
+            name_last(&mut workspace, tool)
+        };
         self.edits_changed();
         Ok(command)
     }
@@ -2136,6 +3023,30 @@ impl Inner {
         };
         self.sync_tag_notice();
         selected
+    }
+
+    /// Closes the card a click left on screen above the row clicked, once
+    /// the double-click interval has passed, unless something else in the
+    /// table closes it first; stops the timer when no card stays.
+    fn schedule_card_close(&self) {
+        if !self.tags.borrow().card_closing() {
+            self.card_timer.stop();
+            return;
+        }
+        let this = self.this.clone();
+        self.card_timer
+            .start(slint::TimerMode::SingleShot, CARD_CLOSE_DELAY, move || {
+                let Some(inner) = this.upgrade() else {
+                    return;
+                };
+                let settled = {
+                    let workspace = inner.workspace.borrow();
+                    inner.tags.borrow_mut().settle_card(&workspace)
+                };
+                if settled {
+                    inner.sync_tag_notice();
+                }
+            });
     }
 
     /// Starts editing the selected row's value in place, when it can be.
@@ -2636,6 +3547,188 @@ impl Inner {
         window.set_regenerate_open(true);
     }
 
+    /// File › De-identify…: opens the *De-identify* dialog on the current
+    /// patient, the selection's or else the first in the patient tree,
+    /// unless a value is being edited in place. The saved replacement
+    /// values are read from the app's data folder, when there is one.
+    fn open_deidentify(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.tags.borrow().editing().is_some() || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        {
+            let workspace = self.workspace.borrow();
+            let tree = self.tree.borrow();
+            let selection = tree.selection_scope();
+            let Some(patient) = current_patient(tree.tree(), selection.as_ref()) else {
+                return;
+            };
+            let store = self
+                .change_logs
+                .borrow()
+                .as_deref()
+                .map(DeidValuesStore::in_data_dir);
+            self.deidentify
+                .borrow_mut()
+                .open(patient, selection, &workspace, tree.tree(), store);
+        }
+        self.sync_deidentify();
+        window.set_bulk_open(false);
+        window.set_replace_open(false);
+        window.set_patient_dialog_open(false);
+        window.set_regenerate_open(false);
+        close_add_panels(&window);
+        window.set_deid_open(true);
+    }
+
+    /// Changes the open *De-identify* dialog's state with `change`, works
+    /// its dry run out again when `rerun`, and shows it. Nothing changes
+    /// while a run writes.
+    fn change_deidentify(&self, rerun: bool, change: impl FnOnce(&mut DeidentifyState)) {
+        {
+            let mut state = self.deidentify.borrow_mut();
+            if !state.is_open() || state.is_running() {
+                return;
+            }
+            change(&mut state);
+            if rerun {
+                state.update(&self.workspace.borrow());
+            }
+        }
+        self.sync_deidentify();
+    }
+
+    /// Gives the *De-identify* dialog's state to the window.
+    fn sync_deidentify(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.deidentify.borrow().sync(&window);
+        }
+    }
+
+    /// Works the open *De-identify* dialog out again from the loaded files,
+    /// after files were added.
+    fn refresh_deidentify(&self) {
+        if !self.deidentify.borrow().is_open() {
+            return;
+        }
+        {
+            let workspace = self.workspace.borrow();
+            let tree = self.tree.borrow();
+            self.deidentify
+                .borrow_mut()
+                .refresh(&workspace, tree.tree());
+        }
+        self.sync_deidentify();
+    }
+
+    /// The primary button of *De-identify*: starts a run of the files in
+    /// scope ([`crate::deid_run::run`]), which writes the de-identified
+    /// copies and the change report. On the desktop it runs on a thread of
+    /// its own and raises `deid-run-finished` when it ends; with
+    /// [`Loader::Inline`] it runs before this returns. The dialog says
+    /// *Writing…* until then, and *Cancel* stops the run.
+    fn run_deidentify(&self) {
+        let data_dir = self.change_logs.borrow().clone();
+        let input = {
+            let workspace = self.workspace.borrow();
+            let mut state = self.deidentify.borrow_mut();
+            if !state.is_open() || state.is_running() {
+                return;
+            }
+            state.start_run(&workspace, data_dir.as_deref())
+        };
+        let Ok(input) = input else {
+            self.sync_deidentify();
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.deid_cancel.replace(Some(cancel.clone()));
+        self.sync_deidentify();
+        match self.loader {
+            Loader::Inline => {
+                let result = crate::deid_run::run(input, self.disk.save_fs(), &cancel);
+                *self.deid_arrived.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                self.deidentify_finished();
+            }
+            Loader::Background => {
+                let arrived = self.deid_arrived.clone();
+                let weak = self.window.clone();
+                let thread = std::thread::spawn(move || {
+                    // De-identify is desktop-only, where the disk is the
+                    // real one.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::deid_run::run(input, &sigiledit_save::StdSaveFs, &cancel)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(crate::deid_run::RunError {
+                            reason: "The run stopped unexpectedly.".to_owned(),
+                            refused: Vec::new(),
+                            cancelled: false,
+                        })
+                    });
+                    *arrived.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                    let _ = weak.upgrade_in_event_loop(|window| window.invoke_deid_run_finished());
+                });
+                self.deid_thread.replace(Some(thread));
+            }
+        }
+    }
+
+    /// The window is closing: a *De-identify* run writing is cancelled, and
+    /// its thread waited for, so the run removes its temporary folder, its
+    /// report's temporary files and anything else it made before the
+    /// process can end (requirement 7.5: a cancelled run leaves nothing).
+    /// Its result is taken, so the dialog is no longer writing.
+    fn stop_deidentify_run(&self) {
+        if let Some(cancel) = self.deid_cancel.borrow().as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let thread = self.deid_thread.borrow_mut().take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        self.deidentify_finished();
+    }
+
+    /// A run of *De-identify* ended: the dialog shows what it did.
+    fn deidentify_finished(&self) {
+        let result = self
+            .deid_arrived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(result) = result else {
+            return;
+        };
+        self.deid_cancel.replace(None);
+        self.deid_thread.replace(None);
+        self.deidentify.borrow_mut().finish_run(result);
+        self.sync_deidentify();
+    }
+
+    /// ✕, *Cancel*, Esc or a click outside *De-identify*: stops a run that
+    /// is writing, which then leaves nothing behind; otherwise closes the
+    /// dialog.
+    fn cancel_deidentify(&self) {
+        if self.deidentify.borrow().is_running() {
+            if let Some(cancel) = self.deid_cancel.borrow().as_ref() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        self.close_deidentify();
+    }
+
+    /// Closes *De-identify*. Nothing is saved or written.
+    fn close_deidentify(&self) {
+        self.deidentify.borrow_mut().close();
+        if let Some(window) = self.window.upgrade() {
+            window.set_deid_open(false);
+        }
+    }
+
     /// Gives the *Regenerate UIDs* dialog's state to the window.
     fn sync_regenerate(&self) {
         if let Some(window) = self.window.upgrade() {
@@ -2677,7 +3770,7 @@ impl Inner {
         if !state.can_confirm() {
             return;
         }
-        let result = state.regenerate(&mut self.workspace.borrow_mut());
+        let result = self.command_by(None, |workspace| state.regenerate(workspace));
         if let Err(error) = result {
             self.regenerate
                 .borrow_mut()
@@ -2685,7 +3778,6 @@ impl Inner {
             self.sync_regenerate();
             return;
         }
-        self.edits_changed();
         self.close_regenerate();
     }
 
@@ -2725,6 +3817,509 @@ impl Inner {
         window.set_bulk_open(true);
     }
 
+    /// *Scale MU…* in the plan view's footer: opens the *Scale MU* dialog on
+    /// the plan shown, unless a value is being edited in place or MU
+    /// scaling is not offered for it (5.10).
+    fn open_scale_mu(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(plan) = self.tags.borrow().shown() else {
+            return;
+        };
+        if self.tags.borrow().editing().is_some() {
+            return;
+        }
+        let opened = self
+            .scale_mu
+            .borrow_mut()
+            .open(plan, &self.workspace.borrow());
+        if opened.is_err() {
+            return;
+        }
+        self.sync_scale_mu();
+        self.plan_view.borrow_mut().end_edit();
+        self.sync_plan_angle();
+        window.set_bulk_open(false);
+        window.set_replace_open(false);
+        window.set_patient_dialog_open(false);
+        window.set_regenerate_open(false);
+        window.set_arc_edit_open(false);
+        window.set_shift_isocenter_open(false);
+        close_structure_dialogs(&window);
+        close_add_panels(&window);
+        window.set_scale_mu_open(true);
+    }
+
+    /// *Shift isocenter…* in the plan view's footer: opens the *Shift
+    /// isocenter* dialog on the plan shown, unless a value is being edited
+    /// in place or the shift is not offered for it (5.10).
+    fn open_shift_isocenter(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(plan) = self.tags.borrow().shown() else {
+            return;
+        };
+        if self.tags.borrow().editing().is_some() {
+            return;
+        }
+        let opened = self
+            .shift_isocenter
+            .borrow_mut()
+            .open(plan, &self.workspace.borrow());
+        if opened.is_err() {
+            return;
+        }
+        self.sync_shift_isocenter();
+        self.plan_view.borrow_mut().end_edit();
+        self.sync_plan_angle();
+        window.set_bulk_open(false);
+        window.set_replace_open(false);
+        window.set_patient_dialog_open(false);
+        window.set_regenerate_open(false);
+        window.set_arc_edit_open(false);
+        window.set_scale_mu_open(false);
+        close_structure_dialogs(&window);
+        close_add_panels(&window);
+        window.set_shift_isocenter_open(true);
+    }
+
+    /// Gives the *Shift isocenter* dialog's state to the window.
+    fn sync_shift_isocenter(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.shift_isocenter.borrow().sync(&window);
+        }
+    }
+
+    /// Shifts the dialog's plan's isocenter as one command and closes the
+    /// dialog. When the shift is refused, the dialog stays open with the
+    /// reason, and nothing changes.
+    fn shift_isocenter(&self) {
+        let (plan, offset) = {
+            let state = self.shift_isocenter.borrow();
+            let (Some(plan), Some(offset)) = (state.plan(), state.offset()) else {
+                return;
+            };
+            (plan, offset)
+        };
+        let result = self.shift_isocenter_command(plan, offset, Source::User, None);
+        if let Err(error) = result {
+            self.shift_isocenter.borrow_mut().refuse(error.to_string());
+            self.sync_shift_isocenter();
+            return;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_shift_isocenter_open(false);
+        }
+    }
+
+    /// Shifts the isocenter of every beam of the plan `plan` by `offset`,
+    /// as one command from `source`, named with `tool` when an agent's tool
+    /// asked (12.8), and shows it everywhere: what the *Shift isocenter*
+    /// dialog and the `shift_isocenter` tool share (12.2).
+    fn shift_isocenter_command(
+        &self,
+        plan: FileId,
+        offset: [f64; 3],
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, sigiledit_model::IsocenterError> {
+        self.command_by(tool, |workspace| {
+            workspace.shift_isocenter(plan, offset, source).map(|_| ())
+        })
+    }
+
+    /// Runs `make`, a workspace operation that applies one command, then
+    /// names that command with `tool` when an agent's tool asked for it
+    /// (12.8), and shows it everywhere. Returns the command, or why `make`
+    /// refused, in which case nothing changed.
+    fn command_by<E>(
+        &self,
+        tool: Option<&str>,
+        make: impl FnOnce(&mut Workspace) -> Result<(), E>,
+    ) -> Result<Command, E> {
+        let command = {
+            let mut workspace = self.workspace.borrow_mut();
+            make(&mut workspace)?;
+            name_last(&mut workspace, tool)
+        };
+        self.edits_changed();
+        Ok(command)
+    }
+
+    /// Angle `angle` of row `index` of the plan view was clicked: edits it
+    /// in place, or, for the gantry angle of an arc beam, opens the arc
+    /// dialog on the beam (5.9). Nothing while a value is edited in the tag
+    /// table, or for an angle that cannot be edited.
+    fn click_plan_angle(&self, index: usize, angle: sigiledit_model::Angle) {
+        if self.tags.borrow().editing().is_some() {
+            return;
+        }
+        let click = self.plan_view.borrow_mut().click_angle(index, angle);
+        if let Some(plan_view::AngleClick::Arc(beam)) = click {
+            self.open_arc_edit(beam);
+        }
+        self.sync_plan_angle();
+    }
+
+    /// The angle edited in place in the plan view was entered as `text`:
+    /// sets it on its beam as one command (5.5). When the text is not a
+    /// number, or the edit is refused, it stays open, marked, with why, and
+    /// nothing changes.
+    fn commit_plan_angle(&self, text: &str) {
+        let Some(plan) = self.tags.borrow().shown() else {
+            return;
+        };
+        let Some((beam, angle)) = self.plan_view.borrow().editing() else {
+            return;
+        };
+        let result = plan_view::parse_angle(text).and_then(|value| {
+            self.set_angle_command(plan, beam, angle, value, Source::User, None)
+                .map(|_| ())
+        });
+        match result {
+            Ok(()) => {
+                self.plan_view.borrow_mut().end_edit();
+            }
+            Err(error) => self.plan_view.borrow_mut().refuse_edit(text, &error),
+        }
+        self.sync_plan_angle();
+    }
+
+    /// Gives the plan view's angle edit state to the window: why the last
+    /// edit was refused, and whether one is edited in place.
+    fn sync_plan_angle(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let plan = self.plan_view.borrow();
+            window.set_plan_angle_message(plan.angle_message().into());
+            window.set_plan_angle_editing(plan.editing().is_some());
+        }
+    }
+
+    /// Opens the arc dialog on beam `beam` of the plan shown (5.9), unless
+    /// its angles are not edited (5.10) or it is not an arc.
+    fn open_arc_edit(&self, beam: usize) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(plan) = self.tags.borrow().shown() else {
+            return;
+        };
+        let opened = self
+            .arc_edit
+            .borrow_mut()
+            .open(plan, beam, &self.workspace.borrow());
+        if opened.is_err() {
+            return;
+        }
+        self.sync_arc_edit();
+        window.set_bulk_open(false);
+        window.set_replace_open(false);
+        window.set_patient_dialog_open(false);
+        window.set_regenerate_open(false);
+        window.set_scale_mu_open(false);
+        window.set_shift_isocenter_open(false);
+        close_structure_dialogs(&window);
+        close_add_panels(&window);
+        window.set_arc_edit_open(true);
+    }
+
+    /// Gives the arc dialog's state to the window.
+    fn sync_arc_edit(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.arc_edit.borrow().sync(&window);
+        }
+    }
+
+    /// Makes the arc dialog's change as one command and closes the dialog.
+    /// When the change is refused, the dialog stays open with the reason,
+    /// and nothing changes.
+    fn edit_arc(&self) {
+        let (plan, beam, change, choice) = {
+            let state = self.arc_edit.borrow();
+            let (Some((plan, beam)), Some(change)) = (state.target(), state.change()) else {
+                return;
+            };
+            (plan, beam, change, state.choice())
+        };
+        let result = self.edit_arc_command(plan, beam, change, choice, Source::User, None);
+        if let Err(error) = result {
+            self.arc_edit.borrow_mut().refuse(error.to_string());
+            self.sync_arc_edit();
+            return;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_arc_edit_open(false);
+        }
+    }
+
+    /// Sets `angle` of beam `beam` of the plan `plan` to `value`, as one
+    /// command from `source`, named with `tool` when an agent's tool asked
+    /// (12.8), and shows it everywhere: what the plan view's angle edit and
+    /// the `set_beam_angle` tool share (12.2).
+    fn set_angle_command(
+        &self,
+        plan: FileId,
+        beam: usize,
+        angle: sigiledit_model::Angle,
+        value: f64,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, sigiledit_model::AngleError> {
+        self.command_by(tool, |workspace| {
+            workspace
+                .set_angle(plan, beam, angle, value, source)
+                .map(|_| ())
+        })
+    }
+
+    /// Makes `change` to the gantry angles of the arc beam `beam` of the
+    /// plan `plan` by `choice`, as one command from `source`, named with
+    /// `tool` when an agent's tool asked (12.8), and shows it everywhere:
+    /// what the arc dialog and the `set_beam_angle` tool share (12.2).
+    fn edit_arc_command(
+        &self,
+        plan: FileId,
+        beam: usize,
+        change: f64,
+        choice: sigiledit_model::ArcChoice,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, sigiledit_model::AngleError> {
+        self.command_by(tool, |workspace| {
+            workspace
+                .edit_arc(plan, beam, change, choice, source)
+                .map(|_| ())
+        })
+    }
+
+    /// Scales the MU of Fraction Group `group` of the plan `plan` by `mode`,
+    /// as one command from `source`, named with `tool` when an agent's tool
+    /// asked (12.8), and shows it everywhere: what the *Scale MU* dialog and
+    /// the `scale_mu` tool share (12.2).
+    fn scale_mu_command(
+        &self,
+        plan: FileId,
+        group: usize,
+        mode: sigiledit_model::ScaleMode,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, sigiledit_model::MuError> {
+        self.command_by(tool, |workspace| {
+            workspace.scale_mu(plan, group, mode, source).map(|_| ())
+        })
+    }
+
+    /// Gives the *Scale MU* dialog's state to the window.
+    fn sync_scale_mu(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.scale_mu.borrow().sync(&window);
+        }
+    }
+
+    /// The structure set shown and its selected structure's ROI Number,
+    /// unless a value is being edited in place.
+    fn selected_structure(&self) -> Option<(FileId, String)> {
+        let file = self.tags.borrow().shown()?;
+        if self.tags.borrow().editing().is_some() {
+            return None;
+        }
+        let view = self.structure_view.borrow();
+        let (_, structure) = view.selected()?;
+        Some((file, structure.roi_number.clone()))
+    }
+
+    /// Closes every other dialog before a structure dialog opens.
+    fn close_for_structure_dialog(&self, window: &AppWindow) {
+        self.plan_view.borrow_mut().end_edit();
+        self.sync_plan_angle();
+        window.set_bulk_open(false);
+        window.set_replace_open(false);
+        window.set_patient_dialog_open(false);
+        window.set_regenerate_open(false);
+        window.set_arc_edit_open(false);
+        window.set_scale_mu_open(false);
+        window.set_shift_isocenter_open(false);
+        close_structure_dialogs(window);
+        close_add_panels(window);
+    }
+
+    /// *Rename…* in the structure set view's footer: opens the *Rename
+    /// structure* dialog on the selected structure. Nothing with none
+    /// selected, or while a value is being edited in place.
+    fn open_rename_structure(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if !self.structure_view.borrow().footer().rename_enabled {
+            return;
+        }
+        let Some((file, roi_number)) = self.selected_structure() else {
+            return;
+        };
+        let opened =
+            self.rename_structure
+                .borrow_mut()
+                .open(file, &roi_number, &self.workspace.borrow());
+        if opened.is_err() {
+            return;
+        }
+        self.sync_rename_structure();
+        self.close_for_structure_dialog(&window);
+        window.set_rename_structure_open(true);
+    }
+
+    /// Gives the *Rename structure* dialog's state to the window.
+    fn sync_rename_structure(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.rename_structure.borrow().sync(&window);
+        }
+    }
+
+    /// Renames the dialog's structure as one command and closes the dialog.
+    /// When the rename is refused, the dialog stays open with the reason,
+    /// and nothing changes.
+    fn confirm_rename_structure(&self) {
+        let (file, roi_number, name) = {
+            let state = self.rename_structure.borrow();
+            let (Some(file), Some(roi), Some(name)) =
+                (state.file(), state.roi_number(), state.new_name())
+            else {
+                return;
+            };
+            (file, roi.to_owned(), name)
+        };
+        if let Err(error) =
+            self.rename_structure_command(file, &roi_number, &name, Source::User, None)
+        {
+            self.rename_structure.borrow_mut().refuse(error.to_string());
+            self.sync_rename_structure();
+            return;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_rename_structure_open(false);
+        }
+    }
+
+    /// Renames a structure as one command, named with `tool` when an
+    /// agent's tool asked (12.8), and shows it everywhere: see
+    /// [`Session::rename_structure`].
+    fn rename_structure_command(
+        &self,
+        file: FileId,
+        roi_number: &str,
+        name: &str,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, StructureEditError> {
+        self.command_by(tool, |workspace| {
+            workspace
+                .rename_structure(file, roi_number, name, source)
+                .map(|_| ())
+        })
+    }
+
+    /// *Change color…* in the structure set view's footer: opens the
+    /// *Change color* dialog on the selected structure. Nothing with none
+    /// selected, for a structure with no ROI Contour item, or while a value
+    /// is being edited in place.
+    fn open_recolor_structure(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if !self.structure_view.borrow().footer().color_enabled {
+            return;
+        }
+        let Some((file, roi_number)) = self.selected_structure() else {
+            return;
+        };
+        let opened =
+            self.recolor_structure
+                .borrow_mut()
+                .open(file, &roi_number, &self.workspace.borrow());
+        if opened.is_err() {
+            return;
+        }
+        self.sync_recolor_structure();
+        self.close_for_structure_dialog(&window);
+        window.set_recolor_structure_open(true);
+    }
+
+    /// Gives the *Change color* dialog's state to the window.
+    fn sync_recolor_structure(&self) {
+        if let Some(window) = self.window.upgrade() {
+            self.recolor_structure.borrow().sync(&window);
+        }
+    }
+
+    /// Recolours the dialog's structure as one command and closes the
+    /// dialog. When the change is refused, the dialog stays open with the
+    /// reason, and nothing changes.
+    fn confirm_recolor_structure(&self) {
+        let (file, roi_number, color) = {
+            let state = self.recolor_structure.borrow();
+            let (Some(file), Some(roi), Some(color)) =
+                (state.file(), state.roi_number(), state.color())
+            else {
+                return;
+            };
+            (file, roi.to_owned(), color)
+        };
+        if let Err(error) =
+            self.recolor_structure_command(file, &roi_number, color, Source::User, None)
+        {
+            self.recolor_structure
+                .borrow_mut()
+                .refuse(error.to_string());
+            self.sync_recolor_structure();
+            return;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_recolor_structure_open(false);
+        }
+    }
+
+    /// Recolours a structure as one command, named with `tool` when an
+    /// agent's tool asked (12.8), and shows it everywhere: see
+    /// [`Session::recolor_structure`].
+    fn recolor_structure_command(
+        &self,
+        file: FileId,
+        roi_number: &str,
+        color: [u8; 3],
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, StructureEditError> {
+        self.command_by(tool, |workspace| {
+            workspace
+                .recolor_structure(file, roi_number, color, source)
+                .map(|_| ())
+        })
+    }
+
+    /// Scales the dialog's plan's MU as one command and closes the dialog.
+    /// When the scaling is refused, the dialog stays open with the reason,
+    /// and nothing changes.
+    fn scale_mu(&self) {
+        let (plan, group, mode) = {
+            let state = self.scale_mu.borrow();
+            let (Some(plan), Some(mode)) = (state.plan(), state.mode()) else {
+                return;
+            };
+            (plan, state.group(), mode)
+        };
+        let result = self.scale_mu_command(plan, group, mode, Source::User, None);
+        if let Err(error) = result {
+            self.scale_mu.borrow_mut().refuse(error.to_string());
+            self.sync_scale_mu();
+            return;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_scale_mu_open(false);
+        }
+    }
+
     /// Gives the *Bulk edit* dialog's state to the window.
     fn sync_bulk_edit(&self) {
         if let Some(window) = self.window.upgrade() {
@@ -2743,22 +4338,35 @@ impl Inner {
             };
             (scope, state.tag(), state.value().to_owned())
         };
-        let result = {
-            let tree = self.tree.borrow();
-            self.workspace
-                .borrow_mut()
-                .bulk_edit(tree.tree(), &scope, tag, &value, Source::User)
-                .map(|_| ())
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.bulk_at(&scope, tag, &value, Source::User, None) {
             self.bulk.borrow_mut().refuse(error.to_string());
             self.sync_bulk_edit();
             return;
         }
-        self.edits_changed();
         if let Some(window) = self.window.upgrade() {
             window.set_bulk_open(false);
         }
+    }
+
+    /// Sets `value` in `scope`, as one bulk edit from `source`, named with
+    /// `tool` when an agent's tool asked (12.8), and shows it everywhere:
+    /// what the dialog's set and the `bulk_edit` tool share (12.2).
+    fn bulk_at(
+        &self,
+        scope: &sigiledit_model::BulkScope,
+        tag: Option<u32>,
+        value: &str,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<Command, sigiledit_model::BulkError> {
+        let command = {
+            let tree = self.tree.borrow();
+            let mut workspace = self.workspace.borrow_mut();
+            workspace.bulk_edit(tree.tree(), scope, tag, value, source)?;
+            name_last(&mut workspace, tool)
+        };
+        self.edits_changed();
+        Ok(command)
     }
 
     /// The files selected in the patient tree: a selected series'
@@ -2963,41 +4571,14 @@ impl Inner {
         let Some(target) = self.adding.borrow().target().cloned() else {
             return;
         };
-        let result = {
-            let mut workspace = self.workspace.borrow_mut();
-            match &request {
-                AddRequest::Standard { tag, vr } => {
-                    workspace.add_element(&target, *tag, vr, Source::User)
-                }
-                AddRequest::Private { group, creator, vr } => {
-                    workspace.add_private_element(&target, *group, creator, vr, Source::User)
-                }
-            }
-            .cloned()
-        };
-        let command = match result {
-            Ok(command) => command,
+        let added = match self.add_at(&target, &request, Source::User, None) {
+            Ok((_, added)) => added,
             Err(error) => {
                 self.adding.borrow_mut().refuse(error.to_string());
                 self.sync_adding();
                 return;
             }
         };
-        // The rows after each added element move on: what is open and the
-        // selection follow their elements.
-        let mut added = None;
-        for change in &command.changes {
-            if let Change::InsertElement { index, element, .. } = change {
-                self.tags.borrow_mut().inserted(
-                    target.file,
-                    Part::Body,
-                    target.item.as_ref(),
-                    *index,
-                );
-                added = Some((*index, element.tag));
-            }
-        }
-        self.edits_changed();
         if let Some(window) = self.window.upgrade() {
             window.set_add_open(false);
         }
@@ -3019,6 +4600,45 @@ impl Inner {
         if let (Some(row), Some(window)) = (row, self.window.upgrade()) {
             window.invoke_scroll_tag_table_to_row(row as i32);
         }
+    }
+
+    /// Adds what `request` asks at `target`, as one command from `source`,
+    /// named with `tool` when an agent's tool asked (12.8), and shows it
+    /// everywhere: what the panel's add and the `add_element` tool share
+    /// (12.2). Returns the command and the place and tag of the element
+    /// asked for. The rows after each added element move on: what is open,
+    /// the selection and a value being edited follow their elements.
+    fn add_at(
+        &self,
+        target: &AddTarget,
+        request: &AddRequest,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<(Command, Option<(usize, u32)>), sigiledit_model::AddError> {
+        let command = {
+            let mut workspace = self.workspace.borrow_mut();
+            match request {
+                AddRequest::Standard { tag, vr } => workspace.add_element(target, *tag, vr, source),
+                AddRequest::Private { group, creator, vr } => {
+                    workspace.add_private_element(target, *group, creator, vr, source)
+                }
+            }?;
+            name_last(&mut workspace, tool)
+        };
+        let mut added = None;
+        for change in &command.changes {
+            if let Change::InsertElement { index, element, .. } = change {
+                self.tags.borrow_mut().inserted(
+                    target.file,
+                    Part::Body,
+                    target.item.as_ref(),
+                    *index,
+                );
+                added = Some((*index, element.tag));
+            }
+        }
+        self.edits_changed();
+        Ok((command, added))
     }
 
     /// The file shown and its selected row, while no value is being edited:
@@ -3185,50 +4805,61 @@ impl Inner {
         let Some((file, node)) = self.selected_row() else {
             return;
         };
-        let place = self.workspace.borrow().item_place(file, &node);
-        let result = place.and_then(|place| {
-            let mut workspace = self.workspace.borrow_mut();
-            let (applied, shift, shown) = match command {
-                ItemCommand::Add => {
-                    let index = place.insert_index();
-                    (
-                        workspace.add_item(file, &node, Source::User).map(|_| ()),
-                        ItemShift::Inserted(index),
-                        place.item_node(index),
-                    )
-                }
-                ItemCommand::Remove => (
-                    workspace.remove_item(file, &node, Source::User).map(|_| ()),
-                    ItemShift::Removed(place.selected.unwrap_or_default()),
-                    Some(place.node.clone()),
-                ),
-                ItemCommand::Move(direction) => {
-                    let from = place.selected.unwrap_or_default();
-                    let to = match direction {
-                        ItemDirection::Up => from.saturating_sub(1),
-                        ItemDirection::Down => from + 1,
-                    };
-                    (
-                        workspace
-                            .move_item(file, &node, direction, Source::User)
-                            .map(|_| ()),
-                        ItemShift::Moved { from, to },
-                        place.item_node(to),
-                    )
-                }
-            };
-            applied.map(|()| (place.node, shift, shown))
-        });
-        match result {
-            Ok((sequence, shift, shown)) => {
-                self.tags.borrow_mut().item_changed(file, &sequence, shift);
-                self.edits_changed();
+        match self.item_at(file, &node, command, Source::User, None) {
+            Ok((_, shown)) => {
                 if let Some(node) = shown {
                     self.reveal_row(&node);
                 }
             }
             Err(error) => self.show_error(command.error_title(), error.to_string()),
         }
+    }
+
+    /// Runs the item `command` at the row `node` of `file`, as one command
+    /// from `source`, named with `tool` when an agent's tool asked (12.8),
+    /// and shows it everywhere: what the item commands and the item tools
+    /// share (12.2). What is open, the selection and a value being edited
+    /// in the sequence's items follow their items. Returns the command and
+    /// the row to show after it.
+    fn item_at(
+        &self,
+        file: FileId,
+        node: &NodePath,
+        command: ItemCommand,
+        source: Source,
+        tool: Option<&str>,
+    ) -> Result<(Command, Option<NodePath>), ItemError> {
+        let (applied, sequence, shift, shown) = {
+            let mut workspace = self.workspace.borrow_mut();
+            let place = workspace.item_place(file, node)?;
+            let (shift, shown) = match command {
+                ItemCommand::Add => {
+                    let index = place.insert_index();
+                    workspace.add_item(file, node, source)?;
+                    (ItemShift::Inserted(index), place.item_node(index))
+                }
+                ItemCommand::Remove => {
+                    workspace.remove_item(file, node, source)?;
+                    (
+                        ItemShift::Removed(place.selected.unwrap_or_default()),
+                        Some(place.node.clone()),
+                    )
+                }
+                ItemCommand::Move(direction) => {
+                    let from = place.selected.unwrap_or_default();
+                    let to = match direction {
+                        ItemDirection::Up => from.saturating_sub(1),
+                        ItemDirection::Down => from + 1,
+                    };
+                    workspace.move_item(file, node, direction, source)?;
+                    (ItemShift::Moved { from, to }, place.item_node(to))
+                }
+            };
+            (name_last(&mut workspace, tool), place.node, shift, shown)
+        };
+        self.tags.borrow_mut().item_changed(file, &sequence, shift);
+        self.edits_changed();
+        Ok((applied, shown))
     }
 
     /// See [`Session::undo`].
@@ -3342,6 +4973,19 @@ impl Inner {
         let result =
             sigiledit_save::write_change_log(plan, &log, data_file.as_deref(), self.disk.save_fs());
         self.sync_change_log_export();
+        // A headless run's write of copies: its change log goes in the
+        // run's report too (12.9).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.agent_save_reply.borrow().is_some()
+            && let Some(journal) = self.agent_journal()
+        {
+            journal.update(|run| {
+                run.add_copies(crate::jobs::CopiesWritten {
+                    files: None,
+                    log: Some(log.clone()),
+                })
+            });
+        }
         result.err()
     }
 
@@ -3533,6 +5177,7 @@ impl Inner {
                     inner.replan_save();
                     inner.save.borrow_mut().refuse(reason);
                     inner.sync_save();
+                    inner.agent_save_failed();
                 }
             }
         }));
@@ -3551,6 +5196,7 @@ impl Inner {
             }
         }
         self.clear_history();
+        self.agent_saved(SaveMode::InPlace, report.written.len(), log_error.is_none());
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -3625,6 +5271,7 @@ impl Inner {
             eprintln!("SigilEdit wrote the copies, but {reason}.");
         }
         self.discard();
+        self.agent_saved(SaveMode::Copies, report.copies.len(), log_error.is_none());
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -3676,6 +5323,8 @@ impl Inner {
         self.rerun_compare();
         self.sync_pending();
         self.sync_reference_graph();
+        self.sync_graphics_series();
+        self.refresh_graphics_info();
         if self.reading.get() == 0
             && let Some(window) = self.window.upgrade()
         {
@@ -3884,6 +5533,7 @@ impl Inner {
     /// A change to the profiles selected checks again too, though the
     /// workspace did not change ([`Inner::choose_profile`]).
     fn recheck(&self) {
+        self.publish_to_agents();
         let revision = self.workspace.borrow().revision();
         let mut state = self.compliance.borrow_mut();
         if state.running {
@@ -3927,6 +5577,22 @@ impl Inner {
                 // ones arrive, as the tag table shows no warning.
                 self.tree.borrow_mut().set_issue_counts(HashMap::new());
                 self.sync_compliance_header();
+            }
+        }
+    }
+
+    /// Publishes the workspace as it is now, and the profiles selected, to
+    /// the agents' read tools (12.3), while agent access is on: after
+    /// every change, as [`Inner::recheck`] runs. The web build has none.
+    fn publish_to_agents(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let agent = self.agent.borrow().clone();
+            if let Some(agent) = agent {
+                agent.publish(
+                    &self.workspace.borrow(),
+                    &self.compliance.borrow().options.profiles,
+                );
             }
         }
     }
@@ -4281,6 +5947,423 @@ impl Inner {
         self.sync_reference_graph();
     }
 
+    /// Lists the workspace's image series again in the Graphics tab's
+    /// select, keeping the one chosen while it is open, and the structures
+    /// shown on it. While the tab is closed the overlays are not read
+    /// again: opening it does that.
+    fn sync_graphics_series(&self) {
+        let shown = self
+            .window
+            .upgrade()
+            .is_some_and(|window| window.get_main_view() == MainView::Graphics);
+        self.sync_graphics_series_and(shown);
+    }
+
+    /// [`Inner::sync_graphics_series`], reading the overlays again only
+    /// when `overlays`.
+    fn sync_graphics_series_and(&self, overlays: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let index = self
+            .graphics
+            .borrow_mut()
+            .set_series(self.tree.borrow().tree());
+        window.set_graphics_series_index(i32::try_from(index).unwrap_or(0));
+        crate::graphics::show_load(&self.graphics.borrow(), &window);
+        crate::graphics::show_native(&self.graphics.borrow(), &window);
+        if overlays {
+            self.refresh_graphics_overlays();
+        } else {
+            self.graphics_seen.replace(None);
+        }
+    }
+
+    /// What [`Inner::refresh_graphics_overlays`] must read again for the
+    /// series `key`, from the files changed since it last read them, and
+    /// what it reads them from now. All of it the first time, for another
+    /// series, or once files were added.
+    fn graphics_read(
+        &self,
+        key: &sigiledit_model::tree::SeriesKey,
+    ) -> (crate::graphics::OverlayRead, u64, usize) {
+        use crate::graphics::OverlayRead;
+
+        let workspace = self.workspace.borrow();
+        let (revision, files) = (workspace.revision(), workspace.files().len());
+        let seen = self.graphics_seen.borrow();
+        let Some(seen) = seen
+            .as_ref()
+            .filter(|seen| &seen.key == key && seen.files == files)
+        else {
+            return (OverlayRead::Contours, revision, files);
+        };
+        if seen.revision == revision {
+            return (OverlayRead::Nothing, revision, files);
+        }
+        let edited: Vec<(FileId, bool)> = workspace
+            .files()
+            .iter()
+            .filter(|open| open.revision() > seen.revision)
+            .map(|open| {
+                let rt =
+                    seen.rt.contains(&open.id) || sigiledit_model::rt::kind(&open.file).is_some();
+                (open.id, rt)
+            })
+            .collect();
+        let series: Vec<FileId> = self
+            .tree
+            .borrow()
+            .tree()
+            .find_series(key)
+            .map(|series| series.instances.iter().map(|i| i.id).collect())
+            .unwrap_or_default();
+        let shown_set = self.graphics.borrow().overlays().set();
+        let read = crate::graphics::overlay_read(&edited, &series, shown_set);
+        (read, revision, files)
+    }
+
+    /// Finds the RT Structure Set and the RT Dose shown on the chosen
+    /// series again, from the files as they are now, pending edits included
+    /// ([`crate::graphics::structures_for`], [`crate::graphics::dose_for`]),
+    /// and checks them and the patient's RT Plan against the series' Frame
+    /// of Reference ([`crate::graphics::frame_check`], 11.15): each is
+    /// drawn only when it shares that frame, whatever the others do. Then
+    /// shows the Structures and Dose
+    /// sections, the check, and the Linked tags panel, and redraws the
+    /// views when what they draw changed, as after a new ROI Display Color
+    /// or Dose Grid Scaling. A dose shown for the first time has its pixels
+    /// loaded, as the series' are. Reads only; nothing is edited or
+    /// written.
+    ///
+    /// After an edit, what is read again depends on the files it changed
+    /// ([`crate::graphics::overlay_read`]): nothing for a file that is no
+    /// RT object and not of the chosen series, and the structure set's
+    /// Contour Data only when the set itself or the series changed.
+    fn refresh_graphics_overlays(&self) {
+        use crate::graphics::OverlayRead;
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let chosen = self.graphics.borrow().chosen().cloned();
+        let read = match &chosen {
+            Some(key) => {
+                let (read, revision, files) = self.graphics_read(key);
+                if read == OverlayRead::Nothing {
+                    if let Some(seen) = self.graphics_seen.borrow_mut().as_mut() {
+                        seen.revision = revision;
+                    }
+                    return;
+                }
+                let rt = self
+                    .workspace
+                    .borrow()
+                    .files()
+                    .iter()
+                    .filter(|open| sigiledit_model::rt::kind(&open.file).is_some())
+                    .map(|open| open.id)
+                    .collect();
+                self.graphics_seen.replace(Some(GraphicsSeen {
+                    key: key.clone(),
+                    revision,
+                    files,
+                    rt,
+                }));
+                read
+            }
+            None => {
+                self.graphics_seen.replace(None);
+                OverlayRead::Contours
+            }
+        };
+        let mut keep_contours = false;
+        let (shown, dose, check, cbct) = match chosen {
+            Some(key) => {
+                let workspace = self.workspace.borrow();
+                let tree = self.tree.borrow();
+                // Built once for every object looked up below (PR 411's
+                // review): the refresh runs after every edit.
+                let index = ReferenceIndex::build(&workspace);
+                let mut shown = match read {
+                    OverlayRead::Contours => {
+                        crate::graphics::structures_for(&workspace, &index, tree.tree(), &key)
+                    }
+                    _ => {
+                        let set = crate::graphics::structure_set_for(
+                            &workspace,
+                            &index,
+                            tree.tree(),
+                            &key,
+                        );
+                        match set {
+                            // The same set, not edited: its contours stay.
+                            Some(set)
+                                if Some(set.file) == self.graphics.borrow().overlays().set() =>
+                            {
+                                keep_contours = true;
+                                Some(set)
+                            }
+                            _ => crate::graphics::structures_for(
+                                &workspace,
+                                &index,
+                                tree.tree(),
+                                &key,
+                            ),
+                        }
+                    }
+                };
+                let mut dose = crate::graphics::dose_for(&workspace, &index, tree.tree(), &key);
+                let plan = crate::graphics::plan_for(&workspace, &index, tree.tree(), &key);
+                let series = crate::graphics::series_frame(&workspace, &index, tree.tree(), &key);
+                let check = crate::graphics::frame_check(
+                    series.as_deref(),
+                    shown.as_ref(),
+                    dose.as_ref(),
+                    plan.as_ref(),
+                );
+                // Each is drawn only when it shares the series' frame: a
+                // mismatch of one does not hide another that matches.
+                if let Some(shown) = shown.as_mut() {
+                    shown.enabled &=
+                        check.draws(sigiledit_model::graphics::frames::Shown::Structures);
+                }
+                if let Some(dose) = dose.as_mut() {
+                    dose.enabled &= check.draws(sigiledit_model::graphics::frames::Shown::Dose);
+                }
+                let cbct = crate::graphics::is_cbct(tree.tree(), &key);
+                (shown, dose, check, cbct)
+            }
+            None => (None, None, Default::default(), false),
+        };
+        let mut changed = self.graphics.borrow_mut().set_check(check, cbct);
+        changed |= match shown {
+            Some(set) if keep_contours => self.graphics.borrow_mut().keep_structures(set.enabled),
+            shown => self.graphics.borrow_mut().set_structures(shown),
+        };
+        let (dose_changed, load) = self.graphics.borrow_mut().set_dose(dose);
+        changed |= dose_changed;
+        self.graphics
+            .borrow_mut()
+            .refresh_linked(&self.workspace.borrow());
+        crate::graphics::show_structures(&self.graphics.borrow(), &window);
+        crate::graphics::show_dose(&self.graphics.borrow(), &window);
+        crate::graphics::show_frame(&self.graphics.borrow(), &window);
+        crate::graphics::show_linked(&self.graphics.borrow(), &window);
+        if changed {
+            crate::graphics::refresh(&self.graphics, &window);
+        }
+        if let Some(file) = load {
+            let mode = match self.loader {
+                Loader::Background => crate::graphics::LoadMode::Background,
+                Loader::Inline => crate::graphics::LoadMode::Inline,
+            };
+            let workspace = self.workspace.borrow();
+            crate::graphics::start_dose_load(
+                &self.graphics,
+                &window,
+                file,
+                &workspace,
+                self.disk.files(),
+                mode,
+            );
+        }
+    }
+
+    /// A click in a view changed what is selected there (11.14): selects
+    /// its file in the patient tree, so the tag tree shows it, and its
+    /// element or item in the tag tree, opening what is above it and
+    /// scrolling to it; the Graphics tab stays shown. The Linked tags panel
+    /// lists its tags. With nothing selected, the tag tree is left as it
+    /// is. Nothing changes in the file.
+    fn graphics_selection_clicked(&self) {
+        let row = self
+            .graphics
+            .borrow()
+            .selected_row(&self.workspace.borrow());
+        if let Some((file, path)) = row {
+            self.graphics_revealing.set(true);
+            self.tree
+                .borrow_mut()
+                .select(Selection::Instances(vec![file]));
+            self.show_selected();
+            if self.tags.borrow().shown() == Some(file) {
+                self.reveal_row(&path);
+            }
+            self.graphics_revealing.set(false);
+        }
+        self.show_graphics_selection();
+    }
+
+    /// Shows the Graphics tab's selection: the Linked tags panel listed
+    /// again, from the files as they are now, and the views redrawn with
+    /// it highlighted.
+    fn show_graphics_selection(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        self.graphics
+            .borrow_mut()
+            .refresh_linked(&self.workspace.borrow());
+        crate::graphics::show_linked(&self.graphics.borrow(), &window);
+        crate::graphics::refresh(&self.graphics, &window);
+    }
+
+    /// The tag tree's selection changed (11.14): what its selected row is
+    /// in, a structure or contour of the structure set shown on the chosen
+    /// series or its dose, is selected in the views and highlighted there;
+    /// a row in nothing drawn there selects nothing. Not while the views'
+    /// own selection is being shown in the tag tree, and only once a
+    /// series is chosen in the Graphics tab.
+    fn link_tag_selection(&self) {
+        if self.graphics_revealing.get() || self.graphics.borrow().chosen().is_none() {
+            return;
+        }
+        let selected = {
+            let tags = self.tags.borrow();
+            let graphics = self.graphics.borrow();
+            tags.shown()
+                .and_then(|file| graphics.selected_by(file, tags.selected()))
+        };
+        if self.graphics.borrow_mut().select(selected) {
+            self.show_graphics_selection();
+        }
+    }
+
+    /// The Linked tags panel's row `index` was given the value `text`: the
+    /// edit is made as the tag table makes one, checked against the
+    /// element's VR and VM, as one pending change to that one element
+    /// (4.1). A value that cannot be stored is not, and the panel says why.
+    fn edit_linked_tag(&self, index: usize, text: &str) {
+        let Some((file, node)) = self.graphics.borrow().linked_row(index) else {
+            return;
+        };
+        let target = self.workspace.borrow().edit_target(file, &node);
+        let error = match target {
+            Err(why) => Some(format!("Can't be edited: {why}.")),
+            Ok(target) => {
+                let mut editor = ValueEditor::start(target, node);
+                editor.edited(text.to_owned());
+                match editor.enter() {
+                    EnterOutcome::Unchanged => None,
+                    EnterOutcome::Blocked => Some(editor.message()),
+                    EnterOutcome::Stage(edit) if followed_kind(&edit).is_some() => {
+                        Some("This UID is edited in the Tags tab.".to_owned())
+                    }
+                    EnterOutcome::Stage(edit) => self
+                        .apply_command(CommandKind::SetValue, vec![edit], Source::User)
+                        .err()
+                        .map(|error| match &error {
+                            ApplyError::Edit { error, .. } => format!("Can't be stored: {error}."),
+                            other => format!("Can't be stored: {other}."),
+                        }),
+                }
+            }
+        };
+        self.graphics
+            .borrow_mut()
+            .set_linked_error(error.unwrap_or_default());
+        if let Some(window) = self.window.upgrade() {
+            crate::graphics::show_linked(&self.graphics.borrow(), &window);
+        }
+    }
+
+    /// The Linked tags panel's *Open in Tags*: shows the Tags tab with the
+    /// selection's file shown and its element or item selected.
+    fn open_linked_in_tags(&self) {
+        let row = self
+            .graphics
+            .borrow()
+            .selected_row(&self.workspace.borrow());
+        if let Some((file, path)) = row {
+            if let Some(window) = self.window.upgrade() {
+                window.set_graph_active(false);
+            }
+            self.reveal(BTreeSet::from([file]), file, &path);
+        }
+    }
+
+    /// After an edit: reads the headers of the loaded series' files again
+    /// and shows what changed (title, unit, chip, values), keeping its
+    /// pixels, slice, zoom and pan; after an edit to Rows, Columns or the
+    /// slices' count, loads its pixels again, whether they were loaded,
+    /// still loading or failed to load. Nothing changes when the edit was
+    /// to another series.
+    fn refresh_graphics_info(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let ids: Vec<FileId> = {
+            let graphics = self.graphics.borrow();
+            match (graphics.pixels(), graphics.chosen()) {
+                (crate::graphics::PixelState::Loaded(pixels), _) => {
+                    pixels.files.iter().map(|file| file.id).collect()
+                }
+                (
+                    crate::graphics::PixelState::Loading { .. }
+                    | crate::graphics::PixelState::Failed(_),
+                    Some(key),
+                ) => self.series_files(key),
+                _ => return,
+            }
+        };
+        let info =
+            sigiledit_model::graphics::series::SeriesInfo::read(&self.workspace.borrow(), &ids);
+        let refreshed = self.graphics.borrow_mut().refresh_info(info);
+        match refreshed {
+            crate::graphics::Refreshed::Unchanged => {}
+            crate::graphics::Refreshed::Changed => {
+                crate::graphics::refresh(&self.graphics, &window);
+            }
+            // Rows, Columns or the slices' count changed: the pixels are
+            // decoded again with them.
+            crate::graphics::Refreshed::Reload(request) => {
+                crate::graphics::refresh(&self.graphics, &window);
+                self.load_graphics_pixels(request);
+            }
+        }
+    }
+
+    /// The files of the series `key` names, as the patient tree groups
+    /// them now; none when it is gone.
+    fn series_files(&self, key: &sigiledit_model::tree::SeriesKey) -> Vec<FileId> {
+        self.tree
+            .borrow()
+            .tree()
+            .find_series(key)
+            .map(|series| {
+                series
+                    .instances
+                    .iter()
+                    .map(|instance| instance.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Loads the pixels of the series `request` names, and only its files
+    /// (2.3), through the files the session opened them with.
+    fn load_graphics_pixels(&self, request: crate::graphics::PixelRequest) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let ids = self.series_files(&request.key);
+        let mode = match self.loader {
+            Loader::Background => crate::graphics::LoadMode::Background,
+            Loader::Inline => crate::graphics::LoadMode::Inline,
+        };
+        let workspace = self.workspace.borrow();
+        crate::graphics::start_load(
+            &self.graphics,
+            &window,
+            request,
+            &workspace,
+            &ids,
+            self.disk.files(),
+            mode,
+        );
+    }
+
     /// Builds the reference graph again from the files as they are now,
     /// pending edits included, while its tab is open, and says whether any
     /// file is open, for the items that need one.
@@ -4346,6 +6429,7 @@ impl Inner {
         let mut state = self.structure_view.borrow_mut();
         state.refresh(set.as_ref(), self.tree.borrow().tree(), tags.selected());
         window.set_structure_subtitle(state.subtitle().into());
+        sync_structure_footer(&window, &state);
         let content = (view == InspectorView::Plan)
             .then(|| file.and_then(plan_view::content_of))
             .flatten();
@@ -4353,6 +6437,12 @@ impl Inner {
         plan.refresh(tags.shown(), content, tags.selected());
         window.set_plan_subtitle(plan.subtitle().into());
         window.set_plan_summary(plan.is_summary());
+        let footer = plan_view::edit_footer(file.filter(|_| view == InspectorView::Plan));
+        window.set_plan_edits_shown(footer.shown);
+        window.set_plan_mu_message(footer.mu_message.into());
+        window.set_plan_isocenter_message(footer.isocenter_message.into());
+        window.set_plan_angle_message(plan.angle_message().into());
+        window.set_plan_angle_editing(plan.editing().is_some());
         // The referenced plans are resolved only while a dose is shown.
         let dose = (view == InspectorView::Dose)
             .then(|| {
@@ -4365,8 +6455,17 @@ impl Inner {
                 })
             })
             .flatten();
+        // The stale-dose banner (5.7): the flags of the dose shown.
+        let stale: Vec<sigiledit_model::StaleDoseInfo> = match file {
+            Some(file) if view == InspectorView::Dose => sigiledit_model::stale_doses(&workspace)
+                .into_iter()
+                .filter(|info| info.dose == file.id)
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut dose_view = self.dose_view.borrow_mut();
         dose_view.refresh(dose);
+        dose_view.set_stale(&stale);
         window.set_dose_subtitle(dose_view.subtitle().into());
         window.set_inspector_view(view);
     }
@@ -4407,6 +6506,8 @@ impl Inner {
             return;
         };
         let tags = self.tags.borrow();
+        // Why a value could not be edited is said until the table changes.
+        window.set_tag_note(Default::default());
         window.set_tag_no_matches(tags.no_matches());
         window.set_tag_filter_text(tags.filter_text().into());
         window.set_tag_card(
@@ -4448,6 +6549,14 @@ impl Inner {
         // bulk edit. Rebuild DICOMDIR…: a DICOMDIR was opened, on the
         // desktop.
         window.set_can_regenerate_uids(!editing && self.tree.borrow().selection_scope().is_some());
+        // File › De-identify…: a patient is loaded, no value is being
+        // edited, on the desktop.
+        window.set_can_deidentify(
+            !editing && !cfg!(target_arch = "wasm32") && {
+                let tree = self.tree.borrow();
+                current_patient(tree.tree(), tree.selection_scope().as_ref()).is_some()
+            },
+        );
         window.set_can_rebuild_dicomdir(
             !editing
                 && !cfg!(target_arch = "wasm32")
@@ -4520,8 +6629,12 @@ impl Inner {
             }
         }
         // The structure set view selects the structure the selected row is
-        // in.
-        self.structure_view.borrow_mut().select(tags.selected());
+        // in, and its footer acts on it.
+        {
+            let mut structures = self.structure_view.borrow_mut();
+            structures.select(tags.selected());
+            sync_structure_footer(&window, &structures);
+        }
         // The plan view selects the beam or control point the selected row
         // is in, opening its beam, and brings it into view.
         let mut plan = self.plan_view.borrow_mut();
@@ -4535,6 +6648,10 @@ impl Inner {
             window.set_plan_scroll_height(height);
             window.set_plan_scroll_request(request);
         }
+        drop(plan);
+        drop(tags);
+        // The Graphics tab selects what the selected row is in (11.14).
+        self.link_tag_selection();
     }
 
     /// Loads the private dictionary at `path` for the rest of the session
@@ -4615,7 +6732,7 @@ impl Inner {
     /// the counts, and the Files skipped dialog when anything was skipped.
     /// Adding drops files already open, so two opens read at the same time
     /// load a file once.
-    fn apply(&self, window: &AppWindow, batch: LoadBatch) {
+    fn apply(&self, window: &AppWindow, batch: LoadBatch) -> OpenReport {
         let report = self.workspace.borrow_mut().add(batch);
         let mut tree = self.tree.borrow_mut();
         tree.rebuild(&self.workspace.borrow());
@@ -4625,11 +6742,596 @@ impl Inner {
         self.rerun_find();
         self.sync_pending();
         self.sync_reference_graph();
+        self.sync_graphics_series();
         self.refresh_regenerate();
+        self.refresh_deidentify();
         window.set_status_left(status_text(&counts, &report, self.reading.get() > 0).into());
         if !report.skipped.is_empty() {
             show_skipped(window, &report);
         }
+        report
+    }
+}
+
+/// The latest pending command of `workspace`, just applied, named with
+/// `tool`, the agent tool that asked for it, when one did (12.8).
+fn name_last(workspace: &mut Workspace, tool: Option<&str>) -> Command {
+    if let Some(tool) = tool {
+        workspace.name_tool_of_last(tool);
+    }
+    workspace
+        .pending()
+        .last()
+        .expect("a command was just applied")
+        .clone()
+}
+
+/// The agent's tag tools and save (12.4, 12.7): the desktop only.
+#[cfg(not(target_arch = "wasm32"))]
+impl Inner {
+    /// Runs the edit `op` of the agent tool `tool` as the matching UI
+    /// action runs it, with the same checks, as one command from
+    /// [`Source::Agent`] named with the tool, and shows it everywhere
+    /// (12.2, 12.8). An agent never writes against a warning, and its UID
+    /// edit changes no reference (4.1). Returns what the edit did, or why
+    /// it was refused, in which case nothing changed.
+    fn agent_edit(
+        &self,
+        tool: &'static str,
+        op: crate::agent::edit_tools::EditOp,
+    ) -> crate::agent::view::EditAnswer {
+        use crate::agent::edit_tools::{EditOp, EditOutcome, NewElement, Note, Skipped};
+        // The values an RT command's title quotes, for masking (12.11).
+        const BEAM_SEQUENCE: u32 = 0x300A_00B0;
+        const BEAM_NAME: u32 = 0x300A_00C2;
+        const RT_PLAN_LABEL: u32 = 0x300A_0002;
+        const STRUCTURE_SET_ROI_SEQUENCE: u32 = 0x3006_0020;
+        const ROI_NAME: u32 = 0x3006_0026;
+        const RT_ROI_OBSERVATIONS_SEQUENCE: u32 = 0x3006_0080;
+        const ROI_OBSERVATION_LABEL: u32 = 0x3006_0085;
+        if self.persisting.get() {
+            return Err(
+                "A save is under way in SigilEdit. Try again once it has ended.".to_owned(),
+            );
+        }
+        // The dialog's dry run lists what its save writes (9.4): no agent
+        // edit lands under it unseen (12.7).
+        if self
+            .window
+            .upgrade()
+            .is_some_and(|window| window.get_save_open())
+        {
+            return Err(crate::agent::edit_tools::SAVE_DIALOG_OPEN.to_owned());
+        }
+        let named = Some(tool);
+        let mut skipped = None;
+        let mut title_source = None;
+        let mut notes = Vec::new();
+        let command = match op {
+            EditOp::Set { file, path, value } => {
+                let edit = {
+                    let workspace = self.workspace.borrow();
+                    let node = agent_node(&workspace, file, &path)?;
+                    let target = workspace
+                        .edit_target(file, &node)
+                        .map_err(|why| format!("{why}. Nothing was changed."))?;
+                    if target.text == value {
+                        return Err(
+                            "The element already holds this value. Nothing was changed.".to_owned()
+                        );
+                    }
+                    target
+                        .stage(&value, false)
+                        .map_err(|error| error.reason())?
+                };
+                self.apply_named(CommandKind::SetValue, vec![edit], Source::Agent, named)
+                    .map_err(|error| match &error {
+                        ApplyError::Edit { error, .. } => format!("Can't be stored: {error}."),
+                        other => format!("Can't be stored: {other}."),
+                    })?
+            }
+            EditOp::Add {
+                file,
+                into,
+                element,
+            } => {
+                let target = {
+                    let workspace = self.workspace.borrow();
+                    let item = match &into {
+                        Some(into) => {
+                            let node = agent_node(&workspace, file, into)?;
+                            if !node.is_item() {
+                                return Err(format!(
+                                    "into must name an item, such as {into}[1]. Nothing was added."
+                                ));
+                            }
+                            Some(node)
+                        }
+                        None => None,
+                    };
+                    workspace
+                        .add_target(file, item.as_ref())
+                        .map_err(|why| format!("{why}. Nothing was added."))?
+                };
+                let request = match element {
+                    NewElement::Standard { tag, vr } => AddRequest::Standard {
+                        tag,
+                        vr: match vr {
+                            Some(vr) => vr,
+                            None => dictionary_vr(tag)?,
+                        },
+                    },
+                    NewElement::Private { group, creator, vr } => {
+                        AddRequest::Private { group, creator, vr }
+                    }
+                };
+                self.add_at(&target, &request, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+                    .0
+            }
+            EditOp::Delete { file, path } => {
+                let edit =
+                    {
+                        let workspace = self.workspace.borrow();
+                        let node = agent_node(&workspace, file, &path)?;
+                        let tags = self.tags.borrow();
+                        if tags.shown() == Some(file) && tags.editing().is_some() {
+                            return Err(
+                                "The user is editing a value of this file in SigilEdit. Try \
+                                    again once they have finished. Nothing was deleted."
+                                    .to_owned(),
+                            );
+                        }
+                        let path = workspace
+                        .can_delete(file, &node)
+                        .then(|| workspace.get(file).and_then(|open| node.element_path(&open.file)))
+                        .flatten()
+                        .ok_or_else(|| {
+                            format!(
+                                "{path} can't be deleted: SigilEdit deletes only the first element \
+                                 with a tag in its data set, never an item, the top-level Pixel \
+                                 Data, the Transfer Syntax UID or an element of a deflated file. \
+                                 Nothing was deleted."
+                            )
+                        })?;
+                        Edit::delete_element(file, path)
+                    };
+                // As the UI's delete does, the selection in the file ends.
+                if self.tags.borrow().shown() == Some(file) {
+                    let workspace = self.workspace.borrow();
+                    self.tags.borrow_mut().clear_selection(&workspace);
+                }
+                self.apply_named(CommandKind::DeleteElement, vec![edit], Source::Agent, named)
+                    .map_err(|error| match &error {
+                        ApplyError::Edit { error, .. } => format!("Can't be deleted: {error}."),
+                        other => format!("Can't be deleted: {other}."),
+                    })?
+            }
+            EditOp::AddItem { file, path } => {
+                let node = agent_node(&self.workspace.borrow(), file, &path)?;
+                self.item_at(file, &node, ItemCommand::Add, Source::Agent, named)
+                    .map_err(|error| format!("{error}"))?
+                    .0
+            }
+            EditOp::RemoveItem { file, path } => {
+                let item_command = ItemCommand::Remove;
+                let node = agent_node(&self.workspace.borrow(), file, &path)?;
+                self.item_at(file, &node, item_command, Source::Agent, named)
+                    .map_err(|error| format!("{error}"))?
+                    .0
+            }
+            EditOp::Bulk { files, tag, value } => {
+                let scope = sigiledit_model::BulkScope::Files(files.clone());
+                {
+                    let workspace = self.workspace.borrow();
+                    if let Some(missing) = files.iter().find(|id| workspace.get(**id).is_none()) {
+                        return Err(format!(
+                            "No open file has file_id {}. list_series gives the file_ids.",
+                            missing.0
+                        ));
+                    }
+                    let tree = self.tree.borrow();
+                    let plan = workspace.bulk_plan(tree.tree(), &scope, Some(tag), &value);
+                    skipped = Some(Skipped {
+                        missing: plan.missing,
+                        unchanged: plan.unchanged,
+                        not_editable: plan.not_editable,
+                        blocked: plan.blocked.len(),
+                    });
+                }
+                self.bulk_at(&scope, Some(tag), &value, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::SetAngle {
+                file,
+                beam,
+                angle,
+                value,
+            } => {
+                title_source = Some(vec![BEAM_SEQUENCE, BEAM_NAME]);
+                self.set_angle_command(file, beam, angle, value, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::EditArc {
+                file,
+                beam,
+                change,
+                choice,
+            } => {
+                title_source = Some(vec![BEAM_SEQUENCE, BEAM_NAME]);
+                self.edit_arc_command(file, beam, change, choice, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::ShiftIsocenter { file, offset } => {
+                title_source = Some(vec![RT_PLAN_LABEL]);
+                self.shift_isocenter_command(file, offset, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::ScaleMu { file, group, mode } => {
+                title_source = Some(vec![RT_PLAN_LABEL]);
+                self.scale_mu_command(file, group, mode, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::RenameStructure {
+                file,
+                roi_number,
+                name,
+            } => {
+                title_source = Some(vec![STRUCTURE_SET_ROI_SEQUENCE, ROI_NAME]);
+                // What the rename leaves, read before it, as the dialog
+                // reads it: a label kept is said in words.
+                let kept = self
+                    .workspace
+                    .borrow()
+                    .structure_edit_view(file, &roi_number)
+                    .ok()
+                    .and_then(|view| sigiledit_model::label_kept(&view.targets, &name));
+                let command = self
+                    .rename_structure_command(file, &roi_number, &name, Source::Agent, named)
+                    .map_err(|error| error.to_string())?;
+                if let Some(text) = kept {
+                    notes.push(Note {
+                        text,
+                        source: Some(vec![RT_ROI_OBSERVATIONS_SEQUENCE, ROI_OBSERVATION_LABEL]),
+                    });
+                }
+                command
+            }
+            EditOp::RecolorStructure {
+                file,
+                roi_number,
+                color,
+            } => {
+                title_source = Some(vec![STRUCTURE_SET_ROI_SEQUENCE, ROI_NAME]);
+                self.recolor_structure_command(file, &roi_number, color, Source::Agent, named)
+                    .map_err(|error| error.to_string())?
+            }
+            EditOp::RegenerateUids { files, kinds } => {
+                // The dialog's default state: no duplicate reference
+                // picked, no shared UID given to the files outside the set.
+                self.command_by(named, |workspace| {
+                    workspace
+                        .regenerate_uids(
+                            &files,
+                            kinds,
+                            &sigiledit_model::DuplicatePicks::default(),
+                            &sigiledit_model::JoinedUids::default(),
+                            Source::Agent,
+                        )
+                        .map(|_| ())
+                })
+                .map_err(|error| format!("Can't regenerate: {error}."))?
+            }
+        };
+        let workspace = self.workspace.borrow();
+        let mut outcome = EditOutcome::of(&workspace, &command);
+        outcome.skipped = skipped;
+        outcome.title_source = title_source;
+        outcome.notes = notes;
+        Ok(outcome)
+    }
+
+    /// `dry_run`: what a save of the pending edits would do now, as the
+    /// *Regenerate UIDs* dialog's *Dry run* works it out: in place, or
+    /// copies where in place is not available; with `spec`'s regeneration
+    /// first, on a copy of the workspace. Nothing is staged or written.
+    fn agent_dry_run(
+        &self,
+        spec: crate::agent::rt_tools::DryRunSpec,
+    ) -> crate::agent::view::DryRunAnswer {
+        use sigiledit_save::{Availability, SaveOptions, plan};
+        let workspace = self.workspace.borrow();
+        let mut preview;
+        let shown: &Workspace = match spec.regenerate {
+            Some((files, kinds)) => {
+                preview = workspace.clone();
+                preview
+                    .regenerate_uids(
+                        &files,
+                        kinds,
+                        &sigiledit_model::DuplicatePicks::default(),
+                        &sigiledit_model::JoinedUids::default(),
+                        Source::Agent,
+                    )
+                    .map_err(|error| format!("Can't regenerate: {error}."))?;
+                &preview
+            }
+            None => &workspace,
+        };
+        let mut options = SaveOptions::new(&today());
+        // As the Save changes dialog's dry run counts them (5.7).
+        options.stale_doses = save_dialog::stale_doses(shown);
+        let fs = self.disk.save_fs();
+        if plan(shown, &options, fs).availability(SaveMode::InPlace) != Availability::Available {
+            options.mode = SaveMode::Copies;
+        }
+        Ok(plan(shown, &options, fs).dry_run())
+    }
+
+    /// `deidentify`: the run the *De-identify* dialog would start for
+    /// `spec`, into `output`, set up and checked by the dialog's own state
+    /// ([`DeidentifyState`]) without a window: its blockers refuse what the
+    /// dialog refuses. No saved values are read or written, and no copy of
+    /// the report is kept in the data folder. Nothing is written here.
+    fn agent_deid(
+        &self,
+        spec: crate::agent::rt_tools::DeidSpec,
+        output: PathBuf,
+    ) -> crate::agent::view::DeidAnswer {
+        let workspace = self.workspace.borrow();
+        let tree = self.tree.borrow();
+        let tree = tree.tree();
+        let mut state = DeidentifyState::new();
+        let selection = match &spec.files {
+            Some(files) => {
+                if let Some(missing) = files.iter().find(|id| workspace.get(**id).is_none()) {
+                    return Err(format!(
+                        "No open file has file_id {}. list_series gives the file_ids.",
+                        missing.0
+                    ));
+                }
+                Some(sigiledit_model::BulkScope::Files(files.clone()))
+            }
+            None => None,
+        };
+        let patient = match (spec.patient, &selection) {
+            (Some(index), None) => tree
+                .patients
+                .get(index)
+                .map(|patient| patient.key.clone())
+                .ok_or_else(|| format!("No patient {index}. list_patients gives the handles."))?,
+            (None, Some(_)) => current_patient(tree, selection.as_ref())
+                .ok_or_else(|| "No patient is open.".to_owned())?,
+            _ => return Err("Give patient or file_ids, not both.".to_owned()),
+        };
+        state.open(patient, selection, &workspace, tree, None);
+        if let Some(files) = &spec.files {
+            state.choose_scope(1);
+            if state.scope_index() != 1 || state.files().len() != files.len() {
+                return Err(
+                    "file_ids must all be files of one patient. Nothing was written.".to_owned(),
+                );
+            }
+        }
+        crate::agent::rt_tools::configure_deid(&mut state, &spec)?;
+        state.update(&workspace);
+        state.set_output_folder(output);
+        state.start_run(&workspace, None)
+    }
+
+    /// Where each file with pending edits lies: its path on disk, or its
+    /// zip archive's. What an agent's save in place would write (12.10).
+    fn pending_paths(&self) -> Vec<PathBuf> {
+        let workspace = self.workspace.borrow();
+        let mut paths: Vec<PathBuf> = workspace
+            .pending_files()
+            .into_iter()
+            .filter_map(|id| workspace.get(id))
+            .map(|open| match &open.location {
+                Location::Disk(path) => path.clone(),
+                Location::ZipEntry { archive, .. } => archive.clone(),
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// What the *Agent asks to save* prompt says of the save an agent asks
+    /// for: refused while a save runs, and with nothing pending.
+    fn agent_ask_save(&self) -> Result<crate::agent::SaveSummary, String> {
+        if self.persisting.get() {
+            return Err("A save is under way in SigilEdit. Nothing else was saved.".to_owned());
+        }
+        crate::agent::SaveSummary::of(&self.workspace.borrow())
+            .ok_or_else(|| crate::agent::NOTHING_PENDING.to_owned())
+    }
+
+    /// *Approve save*: saves the pending edits in `mode`, copies to
+    /// `folder`, through the app's one save, the *Save changes* dialog's, as
+    /// its primary button would with the default options; the dialog stays
+    /// closed. `reply` is answered once the save has ended: with what was
+    /// written, or with why nothing was, the dialog then open to show the
+    /// user why, and the edits still pending.
+    fn agent_save(
+        &self,
+        mode: SaveMode,
+        folder: Option<PathBuf>,
+        reply: std::sync::mpsc::Sender<crate::agent::view::SaveAnswer>,
+    ) {
+        if self.persisting.get() {
+            let _ = reply.send(Err(
+                "A save is under way in SigilEdit. Nothing else was saved.".to_owned(),
+            ));
+            return;
+        }
+        if self.workspace.borrow().pending().is_empty() {
+            let _ = reply.send(Err(crate::agent::NOTHING_PENDING.to_owned()));
+            return;
+        }
+        let remembered = match mode {
+            SaveMode::Copies => folder.map(canonical),
+            SaveMode::InPlace => self.settings.get().copies_folder.map(canonical),
+        };
+        let stale = save_dialog::stale_doses(&self.workspace.borrow());
+        self.save.borrow_mut().open(
+            &self.workspace.borrow(),
+            self.disk.save_fs(),
+            &today(),
+            mode,
+            remembered,
+            stale,
+        );
+        if self.save.borrow().mode() != mode {
+            let reason = self.save.borrow().in_place_reason();
+            let _ = reply.send(Err(format!(
+                "SigilEdit cannot save these files in place: {reason} Nothing was written; ask \
+                 for copies instead."
+            )));
+            return;
+        }
+        self.sync_save();
+        *self.agent_save_reply.borrow_mut() = Some(reply);
+        self.save_confirmed();
+        if !self.persisting.get() {
+            self.agent_save_failed();
+        }
+    }
+
+    /// The agent's approved save ended without writing: its agent is told
+    /// why, and the *Save changes* dialog opens on it, so the user sees why
+    /// too. Nothing when no agent's save is running.
+    fn agent_save_failed(&self) {
+        let Some(reply) = self.agent_save_reply.borrow_mut().take() else {
+            return;
+        };
+        let reason = {
+            let save = self.save.borrow();
+            match save.error() {
+                "" => "the save needs the user's attention in the Save changes dialog.".to_owned(),
+                error => error.to_owned(),
+            }
+        };
+        let _ = reply.send(Err(format!(
+            "SigilEdit did not save: {reason} The edits are still pending."
+        )));
+        if let Some(journal) = self.agent_journal() {
+            journal.update(|run| {
+                run.failure
+                    .get_or_insert_with(|| format!("Copies not written: {reason}"));
+            });
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_save_show_dry_run(false);
+            window.set_save_open(true);
+        }
+    }
+
+    /// The agent's approved save is written, in `mode`: `files` files, and
+    /// the change log when `logged`. Nothing when no agent's save is
+    /// running.
+    fn agent_saved(&self, mode: SaveMode, files: usize, logged: bool) {
+        if self.agent_save_reply.borrow().is_some()
+            && let Some(journal) = self.agent_journal()
+        {
+            journal.update(|run| match run.copies.last_mut() {
+                Some(last) if last.files.is_none() => last.files = Some(files),
+                _ => run.add_copies(crate::jobs::CopiesWritten {
+                    files: Some(files),
+                    log: None,
+                }),
+            });
+        }
+        if let Some(reply) = self.agent_save_reply.borrow_mut().take() {
+            let _ = reply.send(Ok(crate::agent::edit_tools::SaveOutcome {
+                mode,
+                files_written: files,
+                change_log_written: logged,
+            }));
+        }
+    }
+
+    /// Window › Job History: reads the history in the data folder again,
+    /// and opens the dialog on it.
+    fn open_job_history(&self) {
+        let store = self
+            .change_logs
+            .borrow()
+            .as_deref()
+            .map(crate::jobs::JobStore::in_data_dir);
+        self.job_history.borrow_mut().load(store);
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let now = chrono::Local::now().fixed_offset();
+        let rows = crate::job_history::rows(self.job_history.borrow().records(), now);
+        window.set_job_rows(ModelRc::new(VecModel::from(rows)));
+        window.set_job_history_open(true);
+    }
+
+    /// A row's *Report*: opens the report of the job at `index`.
+    fn open_job_report(&self, index: i32) {
+        let report = usize::try_from(index)
+            .ok()
+            .and_then(|index| self.job_history.borrow().report(index));
+        if let Some(report) = report {
+            self.links.open(&report.to_string_lossy());
+        }
+    }
+
+    /// The headless run's journal (12.9); `None` with the window.
+    fn agent_journal(&self) -> Option<Arc<crate::agent::headless::RunJournal>> {
+        self.agent.borrow().as_ref()?.view().journal()
+    }
+
+    /// *Review changes*: shows pending changes, in the inspector, opening
+    /// it when collapsed.
+    fn agent_review(&self) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_inspector_collapsed(false);
+            window.invoke_layout_changed();
+        }
+    }
+}
+
+/// The web build has no agents: nothing to answer.
+#[cfg(target_arch = "wasm32")]
+impl Inner {
+    fn agent_save_failed(&self) {}
+    fn agent_saved(&self, _: SaveMode, _: usize, _: bool) {}
+}
+
+/// The row `path` names in the open file `file`, as the agent tools read
+/// it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_node(workspace: &Workspace, file: FileId, path: &str) -> Result<NodePath, String> {
+    let open = workspace.get(file).ok_or_else(|| {
+        format!(
+            "No open file has file_id {}. list_series gives the file_ids.",
+            file.0
+        )
+    })?;
+    tags::parse_path(&open.file, path)
+}
+
+/// The one VR the dictionary gives the standard element `tag`; refused,
+/// naming them, when it gives several, as the panel then asks for one.
+#[cfg(not(target_arch = "wasm32"))]
+fn dictionary_vr(tag: u32) -> Result<String, String> {
+    let vrs = sigiledit_standard::element(tag)
+        .map(|row| row.vr.clone())
+        .unwrap_or_default();
+    match vrs.as_slice() {
+        [vr] => Ok(vr.clone()),
+        [] => Err(format!(
+            "{} can't be added here. Nothing was added.",
+            tags::rows::tag_text(tag)
+        )),
+        several => Err(format!(
+            "{} can be {}: give its vr. Nothing was added.",
+            tags::rows::tag_text(tag),
+            several.join(" or ")
+        )),
     }
 }
 
@@ -6979,6 +9681,353 @@ mod tests {
         }
     }
 
+    /// Every file under `dir`, with its bytes, in path order.
+    fn tree_bytes(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    found.push((path, bytes));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // @req-7.2 @req-7.6 @unit: File › De-identify… is enabled once a
+    // patient is loaded and opens the dialog on it: the patient and *always
+    // written as copies*, the whole patient first in the scope list, every
+    // option off, the no-guarantee statement; settings work the dry run out
+    // again; ✕ and Cancel close it, and nothing is written or staged.
+    #[test]
+    fn de_identify_opens_from_the_file_menu_and_cancel_writes_nothing() {
+        let dir = SessionDir::new("deid-dialog");
+        let picker = Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..crate::test_support::FakePicker::default()
+        });
+        let session = open_session(picker);
+        let window = session.window();
+        assert!(!window.get_can_deidentify(), "no patient yet");
+        session.open_paths(vec![dir.path("patient")]);
+        assert!(window.get_can_deidentify());
+        let on_disk = tree_bytes(&dir.path(""));
+        let before = files(&session);
+
+        window.invoke_deidentify_requested();
+        assert!(window.get_deid_open());
+        assert_eq!(
+            window.get_deid_patient(),
+            format!(
+                "{} · {}",
+                test_corpus::PATIENT_NAME,
+                crate::deidentify::COPIES_NOTE
+            )
+        );
+        assert!(
+            window
+                .get_deid_scopes()
+                .row_data(0)
+                .unwrap()
+                .starts_with("Whole patient · ")
+        );
+        assert_eq!(window.get_deid_options().row_count(), 7);
+        assert!(window.get_deid_options().iter().all(|o| !o.checked));
+        assert_eq!(window.get_deid_warning(), sigiledit_model::NO_GUARANTEE);
+        assert_eq!(
+            window.get_deid_copies(),
+            session.workspace().files().len().to_string()
+        );
+        assert_eq!(window.get_deid_burned_count(), "0");
+        assert_eq!(window.get_deid_dry_status(), crate::deidentify::UP_TO_DATE);
+        assert!(!window.get_deid_can_run(), "no output folder yet");
+        assert!(!window.get_deid_can_save_values(), "no data folder here");
+
+        // A setting works the dry run out again.
+        let rows = window.get_deid_dry_rows().row_count();
+        let offset = window
+            .get_deid_rows()
+            .iter()
+            .position(|row| row.name == crate::deidentify::OFFSET_NAME)
+            .unwrap();
+        window.invoke_deid_value_edited(i32::try_from(offset).unwrap(), "-42 days".into());
+        assert!(window.get_deid_options().row_data(0).unwrap().checked);
+        assert_eq!(window.get_deid_dry_rows().row_count(), rows + 1);
+        assert!(
+            window
+                .get_deid_dry_rows()
+                .iter()
+                .any(|row| row.label == "Dates shifted \u{2212}42 days")
+        );
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run());
+
+        // ✕ and Cancel raise `deid-cancelled`.
+        crate::test_support::find(window, "Close").invoke_accessible_default_action();
+        assert!(!window.get_deid_open());
+        window.invoke_deidentify_requested();
+        assert!(window.get_deid_open());
+        window.invoke_deid_cancelled();
+        assert!(!window.get_deid_open());
+        assert_eq!(tree_bytes(&dir.path("")), on_disk, "nothing written");
+        assert_eq!(files(&session), before);
+        assert!(session.workspace().pending().is_empty());
+    }
+
+    // @req-7.6 @unit: the De-identify dialog fits the 1024 × 700 window in
+    // both themes: the title bar, both columns and the footer.
+    #[test]
+    fn the_de_identify_dialog_fits_the_minimum_window_in_both_themes() {
+        let dir = SessionDir::new("deid-fit");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        for theme in [crate::ui::ThemeChoice::Dark, crate::ui::ThemeChoice::Light] {
+            window.invoke_choose_theme(theme);
+            window.invoke_deidentify_requested();
+            window.invoke_deid_regenerate_toggled(true);
+            slint::platform::update_timers_and_animations();
+            for label in [
+                "De-identify",
+                "Scope",
+                "Close",
+                "Profile",
+                "No guarantee",
+                "copies to write",
+                "files with burned-in text",
+                "De-identify note",
+                "Cancel",
+            ] {
+                let element = crate::test_support::find(window, label);
+                let (at, size) = (element.absolute_position(), element.size());
+                assert!(size.width > 0.0 && size.height > 0.0, "{theme:?}: {label}");
+                assert!(
+                    at.x >= 0.0
+                        && at.y >= 0.0
+                        && at.x + size.width <= 1024.5
+                        && at.y + size.height <= 700.5,
+                    "{theme:?}: {label} at {at:?}, {size:?}"
+                );
+            }
+            let primary = window.get_deid_primary_text();
+            let element = crate::test_support::find(window, &primary);
+            let (at, size) = (element.absolute_position(), element.size());
+            assert!(at.x + size.width <= 1024.5 && at.y + size.height <= 700.5);
+            window.invoke_deid_cancelled();
+        }
+    }
+
+    // @req-7.3 @req-7.5 @unit: the primary button writes the de-identified
+    // copies and the change report beside the output folder; the dialog
+    // shows what was written, inside the 1024 × 700 window in both themes,
+    // and *Cancel* becomes *Close*. The loaded files, the originals on
+    // disk and the pending edits are unchanged.
+    #[test]
+    fn de_identify_writes_the_copies_and_shows_what_it_did() {
+        let dir = SessionDir::new("deid-run-window");
+        let picker = Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..crate::test_support::FakePicker::default()
+        });
+        let session = open_session(picker);
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        let originals = tree_bytes(&dir.path("patient"));
+        let before = files(&session);
+        window.invoke_deidentify_requested();
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run());
+        window.invoke_deid_confirmed();
+
+        assert!(!window.get_deid_busy());
+        assert!(!window.get_deid_result_failed());
+        let result: Vec<String> = window
+            .get_deid_result()
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert_eq!(
+            result[0],
+            format!(
+                "Wrote {} de-identified copies to {}.",
+                before.len(),
+                dir.shown("out")
+            ),
+            "{result:?}"
+        );
+        assert!(
+            result[1].contains(&dir.shown("out-report.json")),
+            "{result:?}"
+        );
+        assert!(dir.path("out-report.json").exists());
+        assert!(dir.path("out-report.csv").exists());
+        assert_eq!(window.get_deid_cancel_text(), crate::deidentify::CLOSE_TEXT);
+        assert_eq!(tree_bytes(&dir.path("patient")), originals);
+        assert_eq!(files(&session), before);
+        assert!(session.workspace().pending().is_empty());
+
+        for theme in [crate::ui::ThemeChoice::Dark, crate::ui::ThemeChoice::Light] {
+            window.invoke_choose_theme(theme);
+            slint::platform::update_timers_and_animations();
+            for label in ["Run result", "Close", "De-identify note"] {
+                let element = crate::test_support::find(window, label);
+                let (at, size) = (element.absolute_position(), element.size());
+                assert!(size.width > 0.0 && size.height > 0.0, "{theme:?}: {label}");
+                assert!(
+                    at.x >= 0.0
+                        && at.y >= 0.0
+                        && at.x + size.width <= 1024.5
+                        && at.y + size.height <= 700.5,
+                    "{theme:?}: {label} at {at:?}, {size:?}"
+                );
+            }
+        }
+        window.invoke_deid_cancelled();
+        assert!(!window.get_deid_open());
+    }
+
+    /// The disk, its writes of a copy held until `cancel` is set, as a run
+    /// cancelled partway sees it.
+    struct HeldUntilCancelled(Arc<AtomicBool>);
+
+    impl sigiledit_save::SaveFs for HeldUntilCancelled {
+        fn stamp(&self, path: &Path) -> std::io::Result<sigiledit_model::FileStamp> {
+            StdSaveFs.stamp(path)
+        }
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            StdSaveFs.list(dir)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            StdSaveFs.exists(path)
+        }
+        fn open_source(&self, path: &Path) -> std::io::Result<Box<dyn sigiledit_dicom::ReadSeek>> {
+            StdSaveFs.open_source(path)
+        }
+        fn write_temp(
+            &self,
+            temp: &Path,
+            write: &mut dyn FnMut(
+                &mut dyn std::io::Write,
+            ) -> Result<(), sigiledit_dicom::WriteError>,
+        ) -> Result<(), sigiledit_dicom::WriteError> {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !self.0.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            StdSaveFs.write_temp(temp, write)
+        }
+        fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+            StdSaveFs.create_dir_all(dir)
+        }
+        fn copy_backup(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            StdSaveFs.copy_backup(from, to)
+        }
+        fn swap(&self, temp: &Path, target: &Path) -> std::io::Result<()> {
+            StdSaveFs.swap(temp, target)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            StdSaveFs.remove_file(path)
+        }
+        fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+            StdSaveFs.remove_dir(dir)
+        }
+        fn read_back(&self, path: &Path) -> std::io::Result<Box<dyn std::io::Read>> {
+            StdSaveFs.read_back(path)
+        }
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            StdSaveFs.write_journal(path, bytes)
+        }
+        fn write_private(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            StdSaveFs.write_private(path, bytes)
+        }
+        fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            StdSaveFs.write_new(path, bytes)
+        }
+        fn read_journal(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+            StdSaveFs.read_journal(path)
+        }
+        fn remove_journal(&self, path: &Path) -> std::io::Result<()> {
+            StdSaveFs.remove_journal(path)
+        }
+    }
+
+    // @req-7.5 @unit: closing the window while a De-identify run is writing
+    // on its thread cancels the run and waits for it, so it leaves no output
+    // folder, no temporary folder, no report or temporary report file, and
+    // no report in the data folder before the app can end.
+    #[test]
+    fn closing_the_window_during_a_run_cancels_it_and_leaves_nothing() {
+        let dir = SessionDir::new("deid-run-close");
+        let data = dir.path("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let picker = Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..crate::test_support::FakePicker::default()
+        });
+        let session = open_session(picker);
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        let originals = tree_bytes(&dir.path("patient"));
+        window.invoke_deidentify_requested();
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run());
+
+        // A run on a thread of its own, as on the desktop, held partway
+        // through writing the copies.
+        let inner = &session.inner;
+        let input = {
+            let workspace = inner.workspace.borrow();
+            inner
+                .deidentify
+                .borrow_mut()
+                .start_run(&workspace, Some(&data))
+                .expect("the run starts")
+        };
+        assert!(inner.deidentify.borrow().is_running());
+        let cancel = Arc::new(AtomicBool::new(false));
+        inner.deid_cancel.replace(Some(cancel.clone()));
+        let arrived = inner.deid_arrived.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.store(true, Ordering::SeqCst);
+                let disk = HeldUntilCancelled(cancel.clone());
+                let result = crate::deid_run::run(input, &disk, &cancel);
+                *arrived.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            })
+        };
+        inner.deid_thread.replace(Some(thread));
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(inner.deid_thread.borrow().is_none(), "waited for");
+        assert!(!inner.deidentify.borrow().is_running());
+        assert!(window.get_deid_result_failed());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path(""))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["data", "patient"], "nothing beside the originals");
+        assert_eq!(
+            std::fs::read_dir(&data).unwrap().count(),
+            0,
+            "no report kept"
+        );
+        assert_eq!(tree_bytes(&dir.path("patient")), originals);
+    }
+
     // @req-6.5 @unit: Tools › Rebuild DICOMDIR… opens Save changes in place
     // with Rebuild DICOMDIR ticked, the DICOMDIR its one file written.
     #[test]
@@ -8917,10 +11966,14 @@ mod tests {
         assert!(session.workspace().pending().is_empty());
     }
 
-    // @req-5.2: the plan view has no edit controls: nothing in it takes
-    // text or is a button, checkbox, switch, slider or combo box.
+    // @req-5.2 @req-5.5: the plan view's only controls are the angles a
+    // control point holds itself (SE-59), and *Scale MU…* (SE-61) and
+    // *Shift isocenter…* (SE-60) in a photon plan's footer: nothing else in its rows takes text or is a button,
+    // checkbox, switch, slider or combo box, so MLC positions, jaws and
+    // control-point weights are read-only. An ion or brachytherapy plan has
+    // no control (5.10).
     #[test]
-    fn the_plan_view_has_no_edit_controls() {
+    fn the_plan_view_has_no_edit_controls_but_its_angles() {
         use i_slint_backend_testing::{AccessibleRole, ElementHandle};
         let dir = SessionDir::with_files(
             "plan-view-controls",
@@ -8929,6 +11982,11 @@ mod tests {
         let session = open_session(Rc::default());
         session.open_paths(vec![dir.path("patient")]);
         let window = session.window();
+        let is_angle = |label: &str| {
+            ["Gantry ", "Coll ", "Couch "]
+                .iter()
+                .any(|name| label.starts_with(name))
+        };
         for name in ["photon.dcm", "ion.dcm", "brachy.dcm"] {
             click_tree_row(&session, name);
             if name == "photon.dcm" {
@@ -8938,10 +11996,31 @@ mod tests {
             }
             slint::platform::update_timers_and_animations();
             let view = crate::test_support::find(window, "Plan view");
-            let roles: Vec<AccessibleRole> = view
-                .query_descendants()
-                .find_all()
+            let controls: Vec<ElementHandle> = view.query_descendants().find_all();
+            let buttons: Vec<String> = controls
                 .iter()
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .filter_map(|e| e.accessible_label().map(|label| label.to_string()))
+                .collect();
+            let (angles, footer): (Vec<String>, Vec<String>) =
+                buttons.into_iter().partition(|label| is_angle(label));
+            let expected: &[&str] = if name == "photon.dcm" {
+                assert!(
+                    angles.iter().any(|label| label == "Gantry 181.0°"),
+                    "{angles:?}"
+                );
+                &["Scale MU…", "Shift isocenter…"]
+            } else {
+                assert!(angles.is_empty(), "{name}: {angles:?}");
+                &[]
+            };
+            assert_eq!(footer, expected, "{name}");
+            let roles: Vec<AccessibleRole> = controls
+                .iter()
+                .filter(|e| {
+                    let label = e.accessible_label().unwrap_or_default();
+                    label != "Scale MU…" && label != "Shift isocenter…" && !is_angle(&label)
+                })
                 .filter_map(ElementHandle::accessible_role)
                 .collect();
             // Its rows, or its summary's fields, are there to check.

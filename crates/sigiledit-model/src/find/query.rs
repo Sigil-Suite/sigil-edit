@@ -229,6 +229,7 @@ pub(crate) mod tests {
             deleted: false,
             issue: None,
             missing: false,
+            inside: 0,
         }
     }
 

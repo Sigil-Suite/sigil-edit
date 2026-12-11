@@ -1,0 +1,209 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+
+// A button of the card's footer (Dialogs and states page): 30 px high, 6 px
+// radius. A secondary one is transparent with a `line2` border and `fg`
+// text; the one primary, last, is filled with `accent`, with `onaccent`
+// text at weight 600. Space or Return presses it.
+component PromptButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    callback clicked();
+
+    forward-focus: keys;
+    height: 30px;
+    min-width: label.preferred-width + 24px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 2px : (root.primary ? 0px : 1px);
+    border-color: keys.has-focus ? Tokens.fg : Tokens.line2;
+    background: root.primary ? (touch.has-hover ? Tokens.accenthover : Tokens.accent)
+        : (touch.has-hover ? Tokens.bg : transparent);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.onaccent : Tokens.fg;
+        font-size: Tokens.body-size;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// *Agent asks to save* (Dialogs and states page, 12.7): shown when an agent
+// asks to save while the app is open. Nothing is written until the user
+// approves. The request line, the mode line with the folder copies go to in
+// mono, one warning per RTDOSE the edits make stale, and *Deny*, *Review
+// changes* and *Approve save*, the primary, last. Esc denies.
+export component AgentSavePrompt inherits Rectangle {
+    // *‹client› wants to save 1 pending edit: ‹title›.*
+    in property <string> request;
+    // *Mode: save in place* or *Mode: write copies to*.
+    in property <string> mode;
+    // The folder copies go to; empty in place.
+    in property <string> folder;
+    // *· 1 file*.
+    in property <string> files;
+    // One warning per stale RTDOSE.
+    in property <[string]> stale;
+
+    callback approve();
+    callback deny();
+    callback review();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Agent asks to save";
+
+    // Clicks on the card stay in it.
+    TouchArea { }
+
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.deny();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Agent asks to save";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        Text {
+            text: root.request;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Save request";
+            accessible-value: self.text;
+        }
+
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            accessible-role: text;
+            accessible-label: "Save mode";
+            accessible-value: root.folder == "" ? root.mode + " " + root.files
+                : root.mode + " " + root.folder + " " + root.files;
+
+            Text {
+                text: root.mode;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            if root.folder != "": Text {
+                text: root.folder;
+                color: Tokens.muted;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.files;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+
+        for note in root.stale: Rectangle {
+            background: Tokens.warnbg;
+            border-color: Tokens.warnline;
+            border-width: 1px;
+            border-radius: 6px;
+
+            HorizontalLayout {
+                padding: 10px;
+
+                Text {
+                    text: note;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Stale dose warning";
+                    accessible-value: self.text;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 6px;
+            spacing: 8px;
+            alignment: end;
+
+            PromptButton {
+                text: "Deny";
+                clicked => {
+                    root.deny();
+                }
+            }
+
+            PromptButton {
+                text: "Review changes";
+                clicked => {
+                    root.review();
+                }
+            }
+
+            PromptButton {
+                text: "Approve save";
+                primary: true;
+                clicked => {
+                    root.approve();
+                }
+            }
+        }
+    }
+}

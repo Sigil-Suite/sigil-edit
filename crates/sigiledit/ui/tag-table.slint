@@ -81,6 +81,11 @@ export struct TagTableRow {
     // A required attribute the file lacks, listed where it would be: it
     // reads *(missing)*.
     missing: bool,
+    // For a closed sequence or item, the number of compliance warnings
+    // below it, at any depth, and what its marker says, *3 warnings
+    // inside*: 0 and empty without any, and while it is open.
+    inside-count: int,
+    inside-label: string,
 }
 
 // Where the columns start (Workspace page, Tag table): the same on every
@@ -148,7 +153,10 @@ component Cell inherits Text {
 // *old → (deleted)*, *(deleted)* in `warn` italics. A row whose element
 // breaks a compliance rule shows a triangle and a short label in `warn` at
 // the right of its Value cell, the full rule as the tooltip; a required
-// attribute the file lacks reads *(missing)* in muted italics (13.2).
+// attribute the file lacks reads *(missing)* in muted italics (13.2). A
+// closed sequence or item with warnings below it shows a marker before
+// that: a triangle and their number in `warn`, *3 warnings inside* as its
+// name and tooltip. It goes while the row is open.
 //
 // While its value is edited (Editing page), the row is `accentbg`, or
 // `errbg` while the value cannot be stored, or `warnbg` while the edit
@@ -166,8 +174,9 @@ component TagRowView inherits Rectangle {
     callback value-double-clicked();
     callback context-edit();
     callback context-delete();
-    // The pointer moved onto or off the compliance warning.
-    callback issue-hovered(bool);
+    // The pointer moved onto or off the compliance warning, or the marker
+    // of the warnings inside: whether it is on it, and the tooltip.
+    callback issue-hovered(bool, string);
 
     // The columns' widths, from the table.
     in property <ColumnWidths> columns;
@@ -179,6 +188,8 @@ component TagRowView inherits Rectangle {
     // table's field follow (see `Columns`), so the columns after it line up.
     property <length> name-width: Columns.name-width(root.columns, root.data.depth);
     property <bool> plain: root.data.editing || (!root.data.deleted && !root.data.pending);
+    // Whether the marker of the warnings inside shows.
+    property <bool> inside-shown: root.data.inside-count > 0 && !root.data.open && !root.data.editing;
 
     height: 28px;
     background: root.data.editing ? (root.data.blocked ? Tokens.errbg : root.data.warning ? Tokens.warnbg : Tokens.accentbg)
@@ -189,10 +200,11 @@ component TagRowView inherits Rectangle {
         + (root.data.deleted ? ", pending, deleted"
         : root.data.pending ? (root.data.overridden ? ", pending, invalid value" : ", pending") : "");
     // A compliance warning is read out as the row's description, its label
-    // first, so the row keeps its name while warnings come and go.
+    // first, then the warnings inside a closed row, so the row keeps its
+    // name while warnings come and go.
     accessible-description: root.data.issue-label != ""
-        ? root.data.issue-label + ": " + root.data.issue-tooltip
-        : root.data.creator;
+        ? root.data.issue-label + ": " + root.data.issue-tooltip + (root.inside-shown ? ". " + root.data.inside-label : "")
+        : root.inside-shown ? root.data.inside-label : root.data.creator;
     accessible-value: root.data.deleted || root.data.pending ? root.data.old-value + " → " + root.data.value : root.data.value;
     accessible-item-selectable: !root.data.deleted;
     accessible-item-selected: root.data.selected;
@@ -323,6 +335,47 @@ component TagRowView inherits Rectangle {
             }
         }
 
+        // The warnings inside a closed sequence or item: a triangle and
+        // their number in `warn`, before the row's own warning. The value
+        // is cut before it; hovering it says what it counts.
+        if root.inside-shown: Rectangle {
+            horizontal-stretch: 0;
+            min-width: inside.preferred-width;
+            max-width: inside.preferred-width;
+            accessible-role: text;
+            accessible-label: root.data.inside-label;
+
+            inside := HorizontalLayout {
+                spacing: 4px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    WarnTriangle { }
+                }
+
+                Text {
+                    text: root.data.inside-count;
+                    color: Tokens.warn;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                changed has-hover => {
+                    root.issue-hovered(self.has-hover, root.data.inside-label);
+                }
+                clicked => {
+                    root.clicked();
+                }
+                double-clicked => {
+                    root.double-clicked();
+                }
+            }
+        }
+
         // A compliance warning, at the right of the Value cell: a triangle
         // and its short label in `warn`. The value is cut before it, so the
         // label always shows; hovering it shows the full rule.
@@ -351,7 +404,7 @@ component TagRowView inherits Rectangle {
 
             TouchArea {
                 changed has-hover => {
-                    root.issue-hovered(self.has-hover);
+                    root.issue-hovered(self.has-hover, root.data.issue-tooltip);
                 }
                 clicked => {
                     root.clicked();
@@ -541,7 +594,7 @@ component TagListEntry inherits VerticalLayout {
     callback switch-charset();
     callback context-edit();
     callback context-delete();
-    callback issue-hovered(bool);
+    callback issue-hovered(bool, string);
 
     if root.data.kind != TagRowKind.card && root.data.kind != TagRowKind.editor: TagRowView {
         data: root.data;
@@ -565,8 +618,8 @@ component TagListEntry inherits VerticalLayout {
         context-delete => {
             root.context-delete();
         }
-        issue-hovered(hovered) => {
-            root.issue-hovered(hovered);
+        issue-hovered(hovered, tooltip) => {
+            root.issue-hovered(hovered, tooltip);
         }
     }
 
@@ -657,7 +710,8 @@ export component TagTable inherits Rectangle {
     in property <bool> edit-warning;
     in property <string> edit-label;
 
-    // A compliance warning's tooltip, while its label is hovered, and where
+    // A compliance warning's tooltip, or a marker's of the warnings inside,
+    // while it is hovered, and where
     // it shows; -1px while none is.
     property <string> tip-text;
     property <length> tip-y: -1px;
@@ -985,11 +1039,11 @@ export component TagTable inherits Rectangle {
                 context-delete => {
                     root.row-context-delete(row.index);
                 }
-                issue-hovered(hovered) => {
+                issue-hovered(hovered, tooltip) => {
                     if hovered {
-                        root.tip-text = row.issue-tooltip;
+                        root.tip-text = tooltip;
                         root.tip-y = self.y + list.content-y + 28px;
-                    } else if root.tip-text == row.issue-tooltip {
+                    } else if root.tip-text == tooltip {
                         root.tip-y = -1px;
                     }
                 }

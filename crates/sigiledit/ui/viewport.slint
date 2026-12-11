@@ -1,0 +1,864 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// One viewport of the Graphics tab (Graphics page, 2D viewports): the image
+// the renderer drew (`sigiledit-render`, through `src/graphics.rs`), on
+// black, with the view's title at the top left. Viewports stay dark in both
+// themes, so every colour here is one of the fixed viewport colours of
+// `Tokens`, never a themed one (1.12). While a series' pixels load, a
+// centred *Loading pixels… N/M* over a thin progress bar, in the same fixed
+// colours, so they read alike in both themes.
+//
+// The native view (SE-69; 11.1, 1.19, 11.24) adds, in IBM Plex Mono 11 px:
+// the slice position and index at the top right, under the toolbar (*z
+// 31.5 mm · 88/180*),
+// the window/level at the bottom left (*W 400 L 40*) with the note chip
+// above it (Graphics edge cases page: a warning such as *No SUV: …*, or
+// information such as NM's detector, energy window, gate and frame), and
+// the value under the cursor at the bottom right (*41 HU · interp. 39.6
+// HU*). A vertical slice slider runs down the right edge, named by the
+// view's title (*Axial slice*); a PET colour bar sits left of it for SUV;
+// an NM image has three selectors under the title. Raw pointer, wheel and
+// pinch input goes to Rust as it comes, which turns it into the view's
+// actions (`sigiledit_model::graphics::input`); the view does nothing with
+// it itself.
+//
+// SE-69b adds the view's toolbar at the top right: the W/L tool, +, −, Fit,
+// ⋯ (the context menu) and ?, 28 px buttons in fixed light colours, each
+// with an accessible name, shown while the pointer is over the view, while
+// it is the active view, and after a tap. Keys pressed while the view has
+// focus go to Rust as they come, which reads them through the model's key
+// map (`sigiledit_model::graphics::keymap`). The context menu (Copy values,
+// Window/level presets ›, Fit) opens from ⋯ or when Rust asks, by a
+// right-click; Copy values copies through a hidden text field, so the
+// platform's clipboard is used without another dependency. The pointer is
+// an open hand, closed while panning, and a W/L cursor (Slint has none of
+// its own: up-down resize) while the W/L tool is on.
+//
+// SE-70 adds the reformats (Coronal and Sagittal show what Rust resampled,
+// drawn at their own size like the native view, with the crosshair's
+// dashed lines and any missing-slice band's edges already drawn in), a
+// list of warning chips above the note chip (`chips`: orientations, tilt,
+// missing slices, irregular spacing, in that order, each at most the view's
+// width less 20 px), a *Stack* select under the title for a series of more
+// than one orientation, *Move crosshair here* in the context menu opened at
+// a point, and the pointer over the crosshair: move over its centre, and
+// resize across or up and down over its vertical or horizontal line.
+//
+// SE-72 adds the dose's scale bar at the top left, under the title, while
+// dose is shown: 8 × 96 px of the colour wash's ramp, the top level at the
+// top with its label (*105%* or *73.50 Gy*) and *0* at the bottom, in the
+// fixed viewport colours. The value readout then adds the dose at the
+// cursor on a second line.
+
+import { ComboBox } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { MenuCard, MenuRow } from "compliance-view.slint";
+
+// A 28 px toolbar button: a light glyph on a dark translucent button, in
+// the fixed viewport colours. A checkable one shows the accent while on.
+// `clicked` says whether a finger clicked it.
+component ToolButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> checkable;
+    in property <bool> checked;
+
+    callback clicked(touch: bool);
+
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: root.checked ? 1px : 0px;
+    border-color: Tokens.viewport-accent;
+    background: root.checked ? Tokens.viewport-button-on : touch.has-hover ? Tokens.viewport-button-hover : Tokens.viewport-button;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.clicked(false);
+    }
+
+    touch := TouchArea {
+        property <bool> finger;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                self.finger = event.touch-finger-id != 0;
+            }
+        }
+        clicked => {
+            root.clicked(self.finger);
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: Tokens.viewport-text;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// The vertical slice slider: the track, the part done and the thumb, in
+// the viewport accent. Dragging or clicking it chooses a slice; the
+// keyboard's arrows step it once it has focus.
+component SliceSlider inherits Rectangle {
+    in property <string> label;
+    // The slices, and the one shown, from 0.
+    in property <int> count;
+    in property <int> index;
+    callback moved(int);
+
+    width: 16px;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.index + 1;
+    accessible-value-minimum: 1;
+    accessible-value-maximum: root.count;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        root.moved(min(root.index + 1, root.count - 1));
+    }
+    accessible-action-decrement => {
+        root.moved(max(root.index - 1, 0));
+    }
+    accessible-action-set-value(value) => {
+        root.moved(clamp(value.to-float() - 1, 0, root.count - 1));
+    }
+
+    // The slice under `y`, from 0.
+    function slice-at(y: length) -> int {
+        return clamp(round((y - 6px) / max(1px, root.height - 12px) * (root.count - 1)), 0, root.count - 1);
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 6px;
+        width: 2px;
+        height: parent.height - 12px;
+        background: Tokens.viewport-muted.with-alpha(0.35);
+        border-radius: 1px;
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 6px + (root.height - 12px) * (root.count > 1 ? root.index / (root.count - 1) : 0) - self.height / 2;
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: Tokens.viewport-accent;
+    }
+
+    TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.moved(root.slice-at(self.mouse-y));
+            }
+        }
+        moved => {
+            root.moved(root.slice-at(self.mouse-y));
+        }
+    }
+}
+
+// The note chip: 11 px, padding 4 × 8 px, radius 5 px, at most the width
+// given, wrapping onto a second line when it must.
+component NoteChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> warning;
+    in property <length> max-text-width;
+
+    background: root.warning ? Tokens.viewport-chip-warning : Tokens.viewport-chip-info;
+    border-radius: 5px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+
+        Text {
+            text: root.text;
+            max-width: root.max-text-width;
+            wrap: word-wrap;
+            font-size: 11px;
+            color: root.warning ? Tokens.viewport-chip-warning-text : Tokens.viewport-text;
+            accessible-role: none;
+        }
+    }
+}
+
+// One chip of a viewport's list (see `NoteChip`): its text, and whether it
+// is a warning (amber) or information.
+export struct ViewChip {
+    text: string,
+    warning: bool,
+}
+
+// A small text readout in the viewport, in IBM Plex Mono 11 px, muted.
+component Readout inherits Text {
+    font-family: Tokens.mono-font;
+    font-size: 11px;
+    color: Tokens.viewport-muted;
+    accessible-role: text;
+    accessible-label: self.text;
+}
+
+export component Viewport inherits Rectangle {
+    // *Axial*, *Coronal*, *Sagittal* or *3D*: the view's name, which its
+    // accessible name and its slider's are made from.
+    in property <string> title;
+    // The title shown in its place, such as *PET · SUVbw*; empty shows
+    // `title`.
+    in property <string> caption;
+    // What the renderer drew; empty draws nothing.
+    in property <image> source;
+    // Whether `source` was drawn at the view's own size, zoomed and panned
+    // already, so it is shown as it is; otherwise it is scaled to fit.
+    in property <bool> fill;
+    // Whether the image is dimmed (opacity 0.45): an RT object shown on the
+    // series is of another Frame of Reference, and none that shares it is
+    // left to draw (11.15).
+    in property <bool> dimmed;
+    // The pixels loading: whether they are, how far (0 to 1), and the text.
+    in property <bool> loading;
+    in property <float> progress;
+    in property <string> progress-text;
+    // The readouts: position and index, window/level, and the value under
+    // the cursor; each empty hides it.
+    in property <string> position-text;
+    in property <string> window-text;
+    in property <string> value-text;
+    // The note chip; empty hides it. Above it, the warning chips of the
+    // stack's geometry, in their order.
+    in property <string> chip-text;
+    in property <bool> chip-warning;
+    in property <[ViewChip]> chips;
+    // A series of more than one orientation: its stacks (*Axial (60)*) and
+    // the one shown; fewer than two hides the select.
+    in property <[string]> stacks;
+    in property <int> stack-index;
+    // Whether the views have a crosshair, for the context menu.
+    in property <bool> crosshair;
+    // The slices, for the slider (none hides it), and the one shown, from 0.
+    in property <int> slice-count;
+    in property <int> slice-index;
+    // The dose's scale bar (SE-72; 11.8), while dose is shown: its picture,
+    // 8 × 96 px with the top level at the top, and the top level's label
+    // in the toggle's unit; the bottom is *0*.
+    in property <bool> dose-bar;
+    in property <image> scale-bar;
+    in property <string> scale-top;
+    // The PET colour bar, with the values at its top and bottom.
+    in property <bool> colour-bar;
+    in property <string> bar-top;
+    in property <string> bar-bottom;
+    // NM's selectors, each a list of choices and the one chosen; no
+    // detectors hides them.
+    in property <[string]> detectors;
+    in property <[string]> energy-windows;
+    in property <[string]> gates;
+    in property <int> detector-index;
+    in property <int> energy-window-index;
+    in property <int> gate-index;
+    // Whether raw input is passed on.
+    in property <bool> interactive;
+    // Whether it is the active view, whether the W/L tool is on, and the
+    // pointer's shape: 0 open hand, 1 closed hand, 2 window/level, 3 move
+    // (the crosshair's centre), 4 resize across (its vertical line), 5
+    // resize up and down (its horizontal line).
+    in property <bool> active;
+    in property <bool> wl-tool;
+    in property <int> cursor;
+    // Raised by Rust each time a key (Tab, Q, E) changes the active view:
+    // the view that is then active takes keyboard focus, so the next key
+    // goes to it.
+    in property <int> focus-serial;
+    changed focus-serial => {
+        if (root.active && root.interactive) {
+            focus.focus();
+        }
+    }
+    // The context menu: Rust opens it at `menu-x`, `menu-y` by raising
+    // `menu-serial` above 0 (it cannot call a function here). `copy-text`
+    // is what Copy values copies, read when the menu opens; empty, it is
+    // disabled. Its presets are the toolbar's window/level menu's.
+    in property <int> menu-serial;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <string> copy-text;
+    in property <[string]> window-choices;
+    in property <int> window-choice-index;
+    in property <bool> window-from-file;
+
+    // Raw input, in the view's own coordinates. `pointer`'s kind: 0 down,
+    // 1 up, 2 move, 3 cancelled; its button: 0 left, 1 middle, 2 right, 3
+    // any other.
+    callback pointer(kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback scrolled(x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback double-clicked(x: length, y: length);
+    callback pinched(x: length, y: length, factor: float);
+    callback left();
+    // A key pressed while the view has focus: gives whether it was taken.
+    callback key(text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    // The view took keyboard focus, however it came (a click, Tab or
+    // Shift+Tab from another control, or `focus-serial`): Rust makes it the
+    // active view, so the view its keys act on and the view Tab steps from
+    // are one.
+    callback focused();
+    // The toolbar: the W/L tool, + (1) and − (−1), Fit, and ? (whether a
+    // finger clicked it).
+    callback tool-clicked();
+    callback zoom-step(steps: int);
+    callback fit();
+    callback help-clicked(touch: bool);
+    // The context menu chose window/level row `index`.
+    callback choose-window(int);
+    // The slider chose slice `index`, from 0.
+    callback slice-moved(int);
+    // An NM selector (0 detector, 1 energy window, 2 gate) chose `index`.
+    callback nm-choose(int, int);
+    // The Stack select chose stack `index`.
+    callback stack-chosen(int);
+    // The context menu's *Move crosshair here*, at `x`, `y` in the view.
+    callback move-crosshair(x: length, y: length);
+
+    background: Tokens.viewport-black;
+    clip: true;
+    accessible-role: image;
+    accessible-label: root.title + " view";
+
+    // A tap on a touch screen shows the toolbar until another view is made
+    // active.
+    property <bool> tapped;
+    changed active => {
+        if (!root.active) {
+            root.tapped = false;
+        }
+    }
+    property <bool> toolbar-shown: root.interactive && (image-touch.has-hover || toolbar-area.has-hover || root.active || root.tapped);
+
+    // The context menu's place and what it copies, as it opened, and
+    // whether it opened at a point of the image (a right-click), not from
+    // the toolbar.
+    property <length> menu-at-x;
+    property <length> menu-at-y;
+    property <string> menu-copy;
+    property <bool> menu-at-point;
+    function open-menu(x: length, y: length, at-point: bool) {
+        root.menu-copy = root.copy-text;
+        root.menu-at-x = x;
+        root.menu-at-y = y;
+        root.menu-at-point = at-point;
+        menu.show();
+    }
+    changed menu-serial => {
+        if (root.menu-serial > 0) {
+            root.open-menu(root.menu-x, root.menu-y, true);
+        }
+    }
+
+    // Copies through a text field, as Files skipped does. Never shown.
+    clipboard := TextInput {
+        visible: false;
+        width: 0;
+        height: 0;
+        read-only: true;
+        accessible-role: none;
+    }
+
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.source;
+        image-fit: root.fill ? ImageFit.fill : ImageFit.contain;
+        opacity: root.dimmed ? 0.45 : 1;
+        accessible-role: none;
+    }
+
+    focus := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.interactive;
+        changed has-focus => {
+            if (self.has-focus) {
+                root.focused();
+            }
+        }
+        key-pressed(event) => {
+            if (root.key(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt, event.modifiers.meta)) {
+                return accept;
+            }
+            reject
+        }
+
+        image-touch := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.interactive;
+            mouse-cursor: !root.interactive ? MouseCursor.default : root.cursor == 1 ? MouseCursor.grabbing : root.cursor == 2 ? MouseCursor.ns-resize : root.cursor == 3 ? MouseCursor.move : root.cursor == 4 ? MouseCursor.ew-resize : root.cursor == 5 ? MouseCursor.ns-resize : MouseCursor.grab;
+            // The scale the pinch had at its last update.
+            property <float> pinch-scale: 1;
+            changed has-hover => {
+                if (!self.has-hover) {
+                    root.left();
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    focus.focus();
+                    if (event.touch-finger-id != 0) {
+                        root.tapped = true;
+                    }
+                }
+                root.pointer(
+                    event.kind == PointerEventKind.down ? 0 : event.kind == PointerEventKind.up ? 1 : event.kind == PointerEventKind.move ? 2 : 3,
+                    event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.middle ? 1 : event.button == PointerEventButton.right ? 2 : 3,
+                    self.mouse-x,
+                    self.mouse-y,
+                    event.modifiers.shift,
+                    event.modifiers.control,
+                    event.modifiers.alt,
+                    event.modifiers.meta,
+                    event.touch-finger-id != 0);
+            }
+            scroll-event(event) => {
+                if (!root.interactive) {
+                    return reject;
+                }
+                root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers.shift, event.modifiers.control, event.modifiers.meta);
+                accept
+            }
+            double-clicked => {
+                root.double-clicked(self.mouse-x, self.mouse-y);
+            }
+
+            ScaleRotateGestureHandler {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.interactive;
+                started => {
+                    parent.pinch-scale = 1;
+                }
+                updated => {
+                    if (parent.pinch-scale > 0) {
+                        root.pinched(self.center.x, self.center.y, self.scale / parent.pinch-scale);
+                    }
+                    parent.pinch-scale = self.scale;
+                }
+            }
+        }
+    }
+
+    if root.loading: VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding-left: 24px;
+        padding-right: 24px;
+        accessible-role: progress-indicator;
+        accessible-label: root.progress-text;
+        accessible-value: root.progress-text;
+
+        Text {
+            text: root.progress-text;
+            horizontal-alignment: center;
+            color: Tokens.viewport-text;
+            font-size: 12px;
+            accessible-role: none;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+
+            // The track, then the part done.
+            Rectangle {
+                width: min(160px, root.width - 48px);
+                height: 3px;
+                background: Tokens.viewport-muted.with-alpha(0.35);
+                border-radius: 1.5px;
+                accessible-role: none;
+
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.progress, 0, 1);
+                    height: parent.height;
+                    background: Tokens.viewport-text;
+                    border-radius: 1.5px;
+                }
+            }
+        }
+    }
+
+    // The title sits at the top left, beside the toolbar. In a view too
+    // narrow for both, as with the Linked tags panel at the minimum window
+    // (SE-73), it goes under the position readout, and what sits under the
+    // title (NM's selectors, the Stack select, the scale bar) moves down
+    // with it.
+    property <bool> title-beside: !root.interactive || title.preferred-width + 16px <= toolbar-area.x;
+    property <length> title-y: root.title-beside ? 8px : 60px;
+    property <length> selectors-y: max(60px, root.title-y + 22px);
+
+    title := Text {
+        x: 10px;
+        y: root.title-y;
+        width: min(self.preferred-width, parent.width - 20px - (root.slice-count > 0 ? 24px : 0px));
+        overflow: elide;
+        text: root.caption != "" ? root.caption : root.title;
+        color: Tokens.viewport-text;
+        font-size: 12px;
+        font-weight: 600;
+        accessible-role: text;
+        accessible-label: self.text;
+    }
+
+    if root.position-text != "": Readout {
+        x: parent.width - self.width - (root.slice-count > 0 ? 28px : 10px);
+        y: 40px;
+        text: root.position-text;
+    }
+
+    // NM: detector, energy window and gate, under the title, clear of the
+    // toolbar and the position; they share the width, so all three fit a
+    // view at the minimum window.
+    if root.detectors.length > 0: HorizontalLayout {
+        x: 10px;
+        y: root.selectors-y;
+        width: min(parent.width - 48px, 360px);
+        height: 28px;
+        spacing: 6px;
+
+        ComboBox {
+            model: root.detectors;
+            current-index: root.detector-index;
+            accessible-label: "Detector";
+            min-width: 60px;
+            horizontal-stretch: 1;
+            selected => {
+                root.nm-choose(0, self.current-index);
+            }
+        }
+
+        ComboBox {
+            model: root.energy-windows;
+            current-index: root.energy-window-index;
+            accessible-label: "Energy window";
+            min-width: 60px;
+            horizontal-stretch: 1;
+            selected => {
+                root.nm-choose(1, self.current-index);
+            }
+        }
+
+        ComboBox {
+            model: root.gates.length > 0 ? root.gates : ["\u{2013}"];
+            current-index: root.gates.length > 0 ? root.gate-index : 0;
+            enabled: root.gates.length > 1;
+            accessible-label: "Gate";
+            min-width: 60px;
+            horizontal-stretch: 1;
+            selected => {
+                root.nm-choose(2, self.current-index);
+            }
+        }
+    }
+
+    // A series of more than one orientation: which stack the views show,
+    // under the title (never with NM's selectors: an NM image is one).
+    if root.stacks.length > 1: HorizontalLayout {
+        x: 10px;
+        y: root.selectors-y;
+        width: min(parent.width - 48px, 200px);
+        height: 28px;
+
+        ComboBox {
+            model: root.stacks;
+            current-index: root.stack-index;
+            accessible-label: "Stack";
+            selected => {
+                root.stack-chosen(self.current-index);
+            }
+        }
+    }
+
+    // Bottom left: the warning chips, then the note chip, above the
+    // window/level readout.
+    VerticalLayout {
+        x: 10px;
+        y: parent.height - self.height - 8px;
+        width: parent.width - 20px - (root.slice-count > 0 ? 24px : 0px) - (root.colour-bar ? 48px : 0px);
+        spacing: 4px;
+        alignment: end;
+
+        for chip in root.chips: HorizontalLayout {
+            alignment: start;
+
+            NoteChip {
+                text: chip.text;
+                warning: chip.warning;
+                max-text-width: max(40px, root.width - 36px - (root.slice-count > 0 ? 24px : 0px) - (root.colour-bar ? 48px : 0px));
+            }
+        }
+
+        if root.chip-text != "": HorizontalLayout {
+            alignment: start;
+
+            NoteChip {
+                text: root.chip-text;
+                warning: root.chip-warning;
+                max-text-width: max(40px, root.width - 36px - (root.slice-count > 0 ? 24px : 0px) - (root.colour-bar ? 48px : 0px));
+            }
+        }
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 12px;
+
+            if root.window-text != "": Readout {
+                text: root.window-text;
+                vertical-alignment: bottom;
+            }
+
+            if root.value-text != "": Readout {
+                text: root.value-text;
+                horizontal-alignment: right;
+                vertical-alignment: bottom;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+
+    // The dose's scale bar, at the top left under the title (under a
+    // Stack select or NM's selectors, when there are). Its labels at its
+    // right: the top level at the top, *0* at the bottom.
+    if root.dose-bar: Rectangle {
+        x: 10px;
+        y: root.stacks.length > 1 || root.detectors.length > 0 ? root.selectors-y + 34px : root.title-y + 22px;
+        width: 8px + 4px + max(top-label.preferred-width, 12px);
+        height: 96px;
+        accessible-role: image;
+        accessible-label: "Dose scale bar, " + root.scale-top + " to 0";
+
+        Rectangle {
+            x: 0;
+            width: 8px;
+            height: 96px;
+            border-width: 1px;
+            border-color: Tokens.viewport-muted.with-alpha(0.5);
+
+            Image {
+                width: 8px;
+                height: 96px;
+                source: root.scale-bar;
+                image-fit: ImageFit.fill;
+                accessible-role: none;
+            }
+        }
+
+        top-label := Readout {
+            x: 12px;
+            y: -2px;
+            text: root.scale-top;
+        }
+
+        Readout {
+            x: 12px;
+            y: parent.height - self.height + 2px;
+            text: "0";
+        }
+    }
+
+    // The PET colour bar: lowest at the bottom, highest at the top.
+    if root.colour-bar: Rectangle {
+        x: parent.width - (root.slice-count > 0 ? 28px : 10px) - self.width;
+        y: 62px;
+        width: 44px;
+        height: min(140px, parent.height - 132px);
+        accessible-role: none;
+
+        Rectangle {
+            x: parent.width - 8px;
+            width: 8px;
+            height: parent.height;
+            background: Tokens.viewport-pet-ramp;
+            border-width: 1px;
+            border-color: Tokens.viewport-muted.with-alpha(0.5);
+        }
+
+        Readout {
+            x: parent.width - 12px - self.width;
+            y: -2px;
+            text: root.bar-top;
+        }
+
+        Readout {
+            x: parent.width - 12px - self.width;
+            y: parent.height - self.height + 2px;
+            text: root.bar-bottom;
+        }
+    }
+
+    if root.slice-count > 0: SliceSlider {
+        x: parent.width - self.width - 4px;
+        y: 40px;
+        height: parent.height - 72px;
+        label: root.title + " slice";
+        count: root.slice-count;
+        index: root.slice-index;
+        moved(index) => {
+            root.slice-moved(index);
+        }
+    }
+
+    // The toolbar, at the top right. Its area takes the pointer whether
+    // the buttons show or not, so moving onto it keeps them shown and its
+    // clicks never reach the image.
+    toolbar-area := TouchArea {
+        x: parent.width - self.width - 8px;
+        y: 6px;
+        width: 6 * 28px + 5 * 2px;
+        height: 28px;
+        enabled: root.interactive;
+
+        if root.toolbar-shown: HorizontalLayout {
+            spacing: 2px;
+
+            ToolButton {
+                text: "W/L";
+                label: "Window/level tool";
+                checkable: true;
+                checked: root.wl-tool;
+                clicked => {
+                    focus.focus();
+                    root.tool-clicked();
+                }
+            }
+
+            ToolButton {
+                text: "+";
+                label: "Zoom in";
+                clicked => {
+                    focus.focus();
+                    root.zoom-step(1);
+                }
+            }
+
+            ToolButton {
+                text: "\u{2212}";
+                label: "Zoom out";
+                clicked => {
+                    focus.focus();
+                    root.zoom-step(-1);
+                }
+            }
+
+            ToolButton {
+                text: "Fit";
+                label: "Fit";
+                clicked => {
+                    focus.focus();
+                    root.fit();
+                }
+            }
+
+            more := ToolButton {
+                text: "\u{22EF}";
+                label: "More";
+                clicked => {
+                    focus.focus();
+                    root.open-menu(toolbar-area.x + toolbar-area.width - 200px, toolbar-area.y + toolbar-area.height + 4px, false);
+                }
+            }
+
+            ToolButton {
+                text: "?";
+                label: "Shortcuts";
+                clicked(touch) => {
+                    focus.focus();
+                    root.help-clicked(touch);
+                }
+            }
+        }
+    }
+
+    // The context menu. *Move crosshair here* moves it to the point the
+    // menu was opened at, so it is offered only when there is a crosshair
+    // and the menu opened at a point of the image.
+    menu := PopupWindow {
+        x: clamp(root.menu-at-x, 0px, max(0px, root.width - 200px));
+        y: clamp(root.menu-at-y, 0px, max(0px, root.height - 132px));
+        width: 200px;
+
+        MenuCard { }
+
+        VerticalLayout {
+            padding: 4px;
+
+            if root.crosshair && root.menu-at-point: MenuRow {
+                text: "Move crosshair here";
+                activated => {
+                    root.move-crosshair(root.menu-at-x, root.menu-at-y);
+                    menu.close();
+                }
+            }
+
+            MenuRow {
+                text: "Copy values";
+                clickable: root.menu-copy != "";
+                activated => {
+                    clipboard.text = root.menu-copy;
+                    clipboard.select-all();
+                    clipboard.copy();
+                    menu.close();
+                }
+            }
+
+            MenuRow {
+                text: "Window/level presets \u{203A}";
+                activated => {
+                    menu.close();
+                    presets.show();
+                }
+            }
+
+            MenuRow {
+                text: "Fit";
+                activated => {
+                    root.fit();
+                    menu.close();
+                }
+            }
+        }
+    }
+
+    // The presets, beside the menu: the toolbar's window/level menu's rows.
+    presets := PopupWindow {
+        x: clamp(root.menu-at-x + 196px, 0px, max(0px, root.width - 200px));
+        y: clamp(root.menu-at-y + 32px, 0px, max(0px, root.height - 200px));
+        width: 200px;
+
+        MenuCard { }
+
+        VerticalLayout {
+            padding: 4px;
+
+            for choice[index] in root.window-choices: MenuRow {
+                text: choice;
+                checked: index == root.window-choice-index;
+                clickable: index < root.window-choices.length - 1 || root.window-from-file;
+                activated => {
+                    root.choose-window(index);
+                    presets.close();
+                }
+            }
+        }
+    }
+}

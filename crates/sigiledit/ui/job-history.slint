@@ -1,0 +1,206 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+
+// One finished job: when it started, who ran it, what it did, how many
+// files it wrote, and how it ended.
+export struct JobRow {
+    when: string,
+    who: string,
+    what: string,
+    files: string,
+    result: string,
+    // Whether it failed: its Result is then the failure, in `err`.
+    failed: bool,
+}
+
+// The Job history card (Dialogs and states page, 12.9), from Window › Job
+// History: the title, then one row per headless run, the newest first, in
+// a list with a 1 px `line` border, 6 px radius and 12 px text, rows at
+// least 32 px high divided by `line3`, and no header row. Columns: When
+// (mono, muted), Who, What, Files (mono), Result (*Completed* in `ok`, a
+// failure in `err`) and a *Report* link in `accent`, which opens the run's
+// report. *Close* ends it. Drawn as the page's shared card. Rust fills in
+// the rows (`src/job_history.rs`).
+export component JobHistoryCard inherits Rectangle {
+    in property <[JobRow]> rows;
+    // The tallest the list may grow before it scrolls.
+    in property <length> max-list-height: 320px;
+
+    // The *Report* link of the row at the index was clicked.
+    callback report(int);
+    // *Close* was pressed.
+    callback close();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Job history";
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "Job history";
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: no-wrap;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        Rectangle {
+            height: root.rows.length == 0 ? 40px : min(root.rows.length * 32px + 2px, root.max-list-height);
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            clip: true;
+            accessible-role: list;
+            accessible-label: "Jobs";
+
+            if root.rows.length == 0: Text {
+                text: "No jobs yet";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+
+                for row[index] in root.rows: Rectangle {
+                    height: 32px;
+                    accessible-role: list-item;
+                    accessible-label: row.when + ", " + row.who + ", " + row.what + ", " + row.files + " files, " + row.result;
+
+                    if index > 0: Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Tokens.line3;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        Text {
+                            width: 128px;
+                            text: row.when;
+                            color: Tokens.muted;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            width: 120px;
+                            text: row.who;
+                            color: Tokens.fg;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            min-width: 0;
+                            horizontal-stretch: 2;
+                            text: row.what;
+                            color: Tokens.fg;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            width: 56px;
+                            text: row.files;
+                            color: Tokens.fg;
+                            font-family: Tokens.mono-font;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Text {
+                            min-width: 0;
+                            horizontal-stretch: 2;
+                            text: row.result;
+                            color: row.failed ? Tokens.err : Tokens.ok;
+                            font-size: Tokens.small-size;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+
+                        Rectangle {
+                            width: report-text.preferred-width;
+                            accessible-role: button;
+                            accessible-label: "Report";
+                            accessible-description: "Opens the report of the job of " + row.when;
+                            accessible-action-default => {
+                                root.report(index);
+                            }
+
+                            report-text := Text {
+                                text: "Report";
+                                color: link.has-hover ? Tokens.accenthover : Tokens.accent;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+
+                            // Underlined, as a link.
+                            Rectangle {
+                                y: parent.height / 2 + 8px;
+                                height: 1px;
+                                background: report-text.color;
+                            }
+
+                            link := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.report(index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            CardButton {
+                text: "Close";
+                primary: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+}

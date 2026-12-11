@@ -302,7 +302,7 @@ fn source<'a>(
 ) -> io::Result<Box<dyn ReadSeek + 'a>> {
     match (&entry.source, &open.bytes) {
         (Location::Disk(path), _) => Ok(fs.open_source(path)?),
-        (Location::ZipEntry { .. }, Some(bytes)) => Ok(Box::new(Cursor::new(bytes.as_slice()))),
+        (Location::ZipEntry { .. }, Some(bytes)) => Ok(Box::new(Cursor::new(&bytes[..]))),
         (Location::ZipEntry { entry, .. }, None) => Err(io::Error::other(format!(
             "the bytes of {entry} are no longer in memory"
         ))),

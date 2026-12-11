@@ -60,7 +60,8 @@ impl Drop for TempDir {
 
 /// The synthetic patient, opened, with edits in two CTs: Series
 /// Description set by the user against a warning, Institution Name set in
-/// both by an agent, and Accession Number deleted from the second.
+/// both by an agent's `bulk_edit` tool, and Accession Number deleted from
+/// the second.
 fn edited(dir: &TempDir) -> (Workspace, [FileId; 2]) {
     std::fs::create_dir_all(dir.session()).unwrap();
     write_files(session(DEFAULT_SEED, &SessionSpec::SMALL), &dir.session()).unwrap();
@@ -97,6 +98,7 @@ fn edited(dir: &TempDir) -> (Workspace, [FileId; 2]) {
             Source::Agent,
         )
         .unwrap();
+    workspace.name_tool_of_last("bulk_edit");
     workspace
         .apply(
             CommandKind::DeleteElement,
@@ -124,8 +126,9 @@ fn read_log(path: &Path) -> ChangeLog {
     ChangeLog::from_json(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// The columns of a row: file, tag, old, new, source, action, override.
-fn columns(row: &ChangeLogRow) -> [String; 7] {
+/// The columns of a row: file, tag, old, new, source, action, override,
+/// tool.
+fn columns(row: &ChangeLogRow) -> [String; 8] {
     [
         row.file.clone(),
         row.tag.clone(),
@@ -134,11 +137,12 @@ fn columns(row: &ChangeLogRow) -> [String; 7] {
         row.source.clone(),
         row.action.clone(),
         if row.overridden { "yes" } else { "no" }.to_owned(),
+        row.tool.clone(),
     ]
 }
 
 /// The rows the edits of [`edited`] give, each file at `files`.
-fn expected(files: [&Path; 2]) -> Vec<[String; 7]> {
+fn expected(files: [&Path; 2]) -> Vec<[String; 8]> {
     let [ct1, ct2] = files.map(display_path);
     let s = |text: &str| text.to_owned();
     vec![
@@ -150,6 +154,7 @@ fn expected(files: [&Path; 2]) -> Vec<[String; 7]> {
             s("You"),
             s("edit"),
             s("yes"),
+            s(""),
         ],
         [
             ct1,
@@ -159,6 +164,7 @@ fn expected(files: [&Path; 2]) -> Vec<[String; 7]> {
             s("Agent"),
             s("bulk edit"),
             s("no"),
+            s("bulk_edit"),
         ],
         [
             ct2.clone(),
@@ -168,6 +174,7 @@ fn expected(files: [&Path; 2]) -> Vec<[String; 7]> {
             s("Agent"),
             s("bulk edit"),
             s("no"),
+            s("bulk_edit"),
         ],
         [
             ct2,
@@ -179,6 +186,7 @@ fn expected(files: [&Path; 2]) -> Vec<[String; 7]> {
             s("You"),
             s("delete"),
             s("no"),
+            s(""),
         ],
     ]
 }
@@ -232,7 +240,7 @@ fn every_save_writes_a_change_log() {
     let log = read_log(&dir.data_file());
     assert_eq!(log.mode, "in place");
     assert_eq!(log.saved, "2026-12-07 14:02:00");
-    let rows: Vec<[String; 7]> = log.rows.iter().map(columns).collect();
+    let rows: Vec<[String; 8]> = log.rows.iter().map(columns).collect();
     assert_eq!(rows, expected([&files[0], &files[1]]));
     assert!(log.rows.iter().any(|row| row.source == "Agent"));
 
@@ -262,7 +270,7 @@ fn writing_copies_exports_the_change_log_to_the_output_folder() {
     let log = read_log(&dir.data_file());
     assert_eq!(log.mode, "copies");
     let copies: Vec<&PathBuf> = plan.entries.iter().map(|entry| &entry.target).collect();
-    let rows: Vec<[String; 7]> = log.rows.iter().map(columns).collect();
+    let rows: Vec<[String; 8]> = log.rows.iter().map(columns).collect();
     assert_eq!(rows, expected([copies[0], copies[1]]));
     assert_eq!(read_log(&dir.out().join("changelog.json")), log);
     assert!(dir.out().join("changelog.csv").is_file());
@@ -282,4 +290,64 @@ fn unticked_the_log_is_kept_and_not_exported() {
     let backups = plan.backup_folder.clone().unwrap();
     assert!(!backups.join("changelog.csv").exists());
     assert!(!backups.join("changelog.json").exists());
+}
+
+// @req-12.8 @integration
+// Scenario: The change log records agent edits
+//   Given a save that contained one user edit and one agent edit
+//   Then the change log marks the agent edit as from an agent and names the
+//   tool that made it
+#[test]
+fn the_change_log_records_agent_edits() {
+    let dir = TempDir::new("agent");
+    std::fs::create_dir_all(dir.session()).unwrap();
+    write_files(session(DEFAULT_SEED, &SessionSpec::SMALL), &dir.session()).unwrap();
+    let mut workspace = Workspace::new();
+    workspace.open(&[dir.session()], &StdFs);
+    let ct = dir.session().join("ct").join("ct-001.dcm");
+    let id = workspace
+        .files()
+        .iter()
+        .find(|open| open.location == Location::Disk(ct.clone()))
+        .expect("the CT is open")
+        .id;
+    workspace
+        .apply(
+            CommandKind::SetValue,
+            vec![Edit::set_value(
+                id,
+                ElementPath::top(SERIES_DESCRIPTION),
+                "BY USER",
+            )],
+            Source::User,
+        )
+        .unwrap();
+    workspace
+        .apply(
+            CommandKind::SetValue,
+            vec![Edit::set_value(
+                id,
+                ElementPath::top(INSTITUTION_NAME),
+                "BY AGENT",
+            )],
+            Source::Agent,
+        )
+        .unwrap();
+    workspace.name_tool_of_last("set_element");
+    let plan = save(&dir, &workspace, &SaveOptions::new("2026-12-07"));
+
+    let log = read_log(&dir.data_file());
+    let marks: Vec<(&str, &str, &str)> = log
+        .rows
+        .iter()
+        .map(|row| (row.new.as_str(), row.source.as_str(), row.tool.as_str()))
+        .collect();
+    assert_eq!(
+        marks,
+        [("BY USER", "You", ""), ("BY AGENT", "Agent", "set_element")]
+    );
+    let csv = csv_rows(&plan.backup_folder.clone().unwrap().join("changelog.csv"));
+    assert_eq!(csv[0].last().map(String::as_str), Some("Tool"));
+    assert_eq!(csv[1][4..], ["You", "edit", "no", ""]);
+    assert_eq!(csv[2][4..], ["Agent", "edit", "no", "set_element"]);
 }

@@ -120,21 +120,66 @@
 //!   Read only, pending edits included; the checks only warn. Where a
 //!   warning's fix is clear (13.2), its Fix, and "Fix all of this kind",
 //!   each added to pending changes as one command.
+//! - [`graphics`]: the graphics view's native-plane viewport (requirements
+//!   11.1, 1.19 and 11.24), as pure logic: a series' slices in order with
+//!   their true positions, rescale to HU and PET in SUVbw or stored units
+//!   with a note naming what is missing, NM frames by detector, energy
+//!   window and gate, window/level presets and dragging, zoom and pan, the
+//!   one input layer that turns raw input into actions, and the value at a
+//!   point, nearest and trilinear. Read only.
+//! - [`deid`]: the de-identification engine (requirements 7.1 and 7.4),
+//!   the PS3.15 Annex E Basic Profile and its options applied attribute by
+//!   attribute from the bundled Table E.1-1, compound codes resolved by the
+//!   attribute's Type, and dates shifted by a fixed number of days: a pure
+//!   function returning de-identified copies and every change made, never a
+//!   value. It reads and writes no file and changes neither its input nor
+//!   the workspace.
+//! - [`mask`]: which values an agent gets masked (requirement 12.3): the
+//!   identifying attributes of the same Table E.1-1, UIDs excepted, at any
+//!   depth.
+//! - [`mu_edit`]: MU scaling (requirement 5.5), the Beam Metersets of one
+//!   Fraction Group of a photon or electron plan scaled by a factor or to
+//!   a total ([`rt::mu`]), as one command; callable without any dialog.
+//!   [`ds`] writes the numbers the semantic edits set as Decimal String.
+//! - [`stale`]: the stale-dose flag (requirement 5.7), the loaded RTDOSEs
+//!   of a plan whose geometry or MU a pending command changed, worked out
+//!   from the pending commands alone. Read only.
+//! - [`angle_edit`]: gantry, collimator and couch angle edits (requirements
+//!   5.5 and 5.9): a beam's angle set on every control point that holds its
+//!   own value, or an arc's gantry rotated or its start or stop moved
+//!   ([`rt::angle`]), each as one command; callable without any dialog.
+//! - [`isocenter_edit`]: the isocenter shift (requirements 5.5 and 5.8),
+//!   one offset in the DICOM patient coordinate system added to every
+//!   Isocenter Position a beam of a photon or electron plan holds
+//!   ([`rt::isocenter`]), as one command; callable without any dialog.
+//! - [`structure_edit`]: renaming and recolouring a structure of an RT
+//!   Structure Set (requirement 5.5), its ROI Name with the observation
+//!   label that repeats it, or its ROI Display Color
+//!   ([`rt::structures::edit_targets`]), each as one command; with the
+//!   name and colour checks the dialogs show; callable without any dialog.
 
 pub mod adding;
+pub mod angle_edit;
 pub mod bulk;
 pub mod charset_switch;
 pub mod commands;
 pub mod compliance;
+pub mod deid;
 pub mod diff;
+pub mod ds;
 pub mod editing;
 pub mod edits;
 pub mod find;
+pub mod graphics;
+pub mod isocenter_edit;
 pub mod items;
+pub mod mask;
 pub mod missing;
+pub mod mu_edit;
 pub mod open;
 pub mod paste;
 pub mod patients;
+pub mod pixels;
 pub mod private_block;
 pub mod recovery;
 pub mod references;
@@ -142,6 +187,8 @@ pub mod regenerate;
 pub mod reload;
 pub mod replace;
 pub mod rt;
+pub mod stale;
+pub mod structure_edit;
 pub mod tags;
 pub mod text;
 pub mod tree;
@@ -150,21 +197,31 @@ pub mod validate;
 pub mod workspace;
 
 pub use adding::{AddError, AddTarget, ElementMatch, NotAddable, ReservedCreator};
+pub use angle_edit::{change_text, edit_arc_title, set_angle_title};
 pub use bulk::{BlockedValue, BulkError, BulkPlan, BulkScope, ElementChoice, resolve_element};
 pub use charset_switch::SwitchError;
-pub use commands::{ApplyError, Change, Command, CommandKind, Description, Edit, Line, Source};
+pub use commands::{
+    ApplyError, Change, Command, CommandKind, Description, Edit, Line, PlanEffect, Source,
+};
 pub use compliance::{
     Cache as ComplianceCache, CheckKind, CheckOptions, Filter as ReportFilter, Finding, Fix,
     FixAllPlan, FixError, Labels as ReportLabels, ObjectCount, Origin, Outcome, PROFILE_LABEL,
     Place, Profile, Report, ReportRow, Results, Rule, RuleId, RuleResult, Summary as ReportSummary,
     Verdict, apply_fix, apply_fix_all, check, check_cached, fix_all_plan, fix_for,
 };
+pub use deid::{
+    DeidAction, DeidChange, DeidError, DeidFailure, DeidOptions, DeidResult, NO_GUARANTEE,
+    Replacements, deidentify,
+};
 pub use diff::{ABSENT, Diff, DiffOptions, DiffRow, DiffSide, DiffStatus, diff, diff_edits};
+pub use ds::{DS_MAX_LEN, DsError, ds_text};
 pub use editing::{EditTarget, NotEditable, StageError, TRANSFER_SYNTAX_WARNING};
 pub use edits::{EditSource, NoEdits};
 pub use find::{FindError, FindQuery, FindResults, GroupBy};
+pub use isocenter_edit::{IsocenterView, plan_isocenters, shift_isocenter_title};
 pub use items::{ItemDirection, ItemError, ItemPlace};
 pub use missing::{AddMissingError, MissingAttribute, MissingChoice, MissingList, RequiredType};
+pub use mu_edit::scale_mu_title;
 pub use open::{FileSource, FileStamp, LoadBatch, OpenSkipReason, Skipped, StdFs};
 pub use paste::{
     Clipboard, Copied, CrossPatient, NotCopyable, PastePlace, PastePlan, PasteRefused,
@@ -188,15 +245,33 @@ pub use regenerate::{DuplicatePicks, JoinedUids, SharedUid, UidKinds};
 pub use reload::{ReloadError, ReloadReport};
 pub use replace::{ReplaceError, ReplacePlan, ReplaceQuery, Replacer};
 pub use rt::RtKind;
-pub use rt::dose::{DoseGrid, PlanLink, ReferencedPlan, dose_grid, referenced_plans};
-pub use rt::plan::{
-    Beam, BeamPlan, ControlPoint, Held, PlanScope, PlanSummary, beams, scope, summary,
+pub use rt::angle::{
+    Angle, AngleError, ArcChoice, arc_changes, ends_after, set_changes, wrap_angle,
 };
-pub use rt::structures::{Structure, StructureSet, structures};
+pub use rt::dose::{DoseGrid, PlanLink, ReferencedPlan, dose_grid, referenced_plans};
+pub use rt::isocenter::{
+    BeamIsocenter, IsocenterError, OwnIsocenter, X_LABEL, Y_LABEL, Z_LABEL, isocenters,
+};
+pub use rt::mu::{
+    BeamMu, FractionGroupMu, MuError, ScaleMode, fraction_groups, mu_groups, unscaled_text,
+};
+pub use rt::plan::{
+    Beam, BeamPlan, ControlPoint, Held, PlanScope, PlanSummary, beams, is_editable, plan_name,
+    scope, summary,
+};
+pub use rt::structures::{EditTargets, Structure, StructureSet, edit_targets, structures};
 /// The parser's reasons, which [`OpenSkipReason::Parse`] carries.
 pub use sigiledit_dicom::SkipReason;
 /// Where an element is, by tag: what an [`Edit`] addresses.
 pub use sigiledit_dicom::{ElementPath, PathStep};
+pub use stale::{
+    PlanEffects, StaleDoseInfo, banner_text, doses_of_plan, edited_plans, stale_doses,
+};
+pub use structure_edit::{
+    StructureEditError, StructureEditView, check_color, check_name, color_text, duplicate_warning,
+    label_follows, label_kept, label_kept_note, recolor_structure_title, rename_structure_title,
+    structure_label,
+};
 pub use tags::{
     BINARY_SUMMARY_BYTES, Definitions, DictionaryError, NodePath, Part, PrivateDictionaries,
     PrivateDictionary, PrivateEntry, TagCard, TagExpansion, TagRow, TagRowKind, ValueContext,

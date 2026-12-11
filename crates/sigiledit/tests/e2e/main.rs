@@ -13,23 +13,45 @@
 //! with its module's name as the filter, such as `save::`.
 
 mod adding;
+// Agent access (12.1-12.9), which the web build does not have.
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_consent;
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_read_tools;
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_review_save;
+#[cfg(not(target_arch = "wasm32"))]
+mod agent_rt_tools;
 mod app_shell;
+mod arc_edit;
 mod bulk_edit;
 mod compare_files;
 mod compliance;
 mod compliance_report;
+mod deidentify;
 mod editing;
 mod find_in_all_files;
 mod find_replace;
 mod first_launch;
 mod follow_uid;
+// The pilot gate's helpers, for `pilot_gate` only.
+#[cfg(not(target_arch = "wasm32"))]
+mod gate;
+mod graphics;
+// Headless mode (12.9), part of agent access.
+#[cfg(not(target_arch = "wasm32"))]
+mod headless_save;
 mod items_paste;
 mod native_menus;
 mod open_session;
 mod patient_commands;
+// The pilot gate (SE-74) measures the desktop's renderer and adapters.
+#[cfg(not(target_arch = "wasm32"))]
+mod pilot_gate;
 mod regenerate_uids;
 mod rt_views;
 mod save;
+mod stale_dose;
 mod tag_filter;
 mod tag_info_card;
 mod tag_tree;

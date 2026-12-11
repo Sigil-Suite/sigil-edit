@@ -4,8 +4,9 @@
 
 //! The change log (requirement 9.5): one row per changed tag of a save,
 //! with the file, the tag, its old and new value, who made the change
-//! (*You* or *Agent*), the command that made it and whether it was written
-//! against a warning.
+//! (*You* or *Agent*), the command that made it, whether it was written
+//! against a warning and, for an agent's edit, the tool that made it
+//! (12.8).
 //!
 //! - **Rows** are worked out when the save is planned ([`rows`]), from the
 //!   pending commands, oldest first, and each command's lines: so a value
@@ -36,7 +37,7 @@ use crate::plan::{Action, PlanEntry, SaveMode, SavePlan};
 pub const CHANGE_LOG_VERSION: u32 = 1;
 
 /// The CSV's header row.
-pub const CSV_HEADER: [&str; 7] = [
+pub const CSV_HEADER: [&str; 8] = [
     "File",
     "Tag",
     "Old value",
@@ -44,6 +45,7 @@ pub const CSV_HEADER: [&str; 7] = [
     "Source",
     "Action",
     "Override",
+    "Tool",
 ];
 
 /// One changed tag.
@@ -66,6 +68,11 @@ pub struct ChangeLogRow {
     /// Whether it was written against a warning.
     #[serde(rename = "override")]
     pub overridden: bool,
+    /// The agent tool that made it (12.8), such as `set_element`; empty
+    /// for the user's own edits. Logs written before tools were named have
+    /// none, and still read.
+    #[serde(default)]
+    pub tool: String,
     /// The element's name alone, which the dry run groups a file's rows
     /// by. Not part of the log.
     #[serde(skip)]
@@ -105,6 +112,12 @@ pub fn action_label(kind: CommandKind) -> &'static str {
         CommandKind::MoveToPatient => "move to patient",
         CommandKind::FollowUid => "follow uid",
         CommandKind::RegenerateUids => "regenerate uids",
+        CommandKind::ScaleMu => "scale mu",
+        CommandKind::SetAngle => "set angle",
+        CommandKind::EditArc => "edit arc",
+        CommandKind::ShiftIsocenter => "shift isocenter",
+        CommandKind::RenameStructure => "rename structure",
+        CommandKind::RecolorStructure => "recolor structure",
     }
 }
 
@@ -150,6 +163,7 @@ pub(crate) fn command_rows(command: &Command, entries: &[PlanEntry]) -> Vec<Chan
             source: command.source.label().to_owned(),
             action: action_label(command.kind).to_owned(),
             overridden: change.overridden(),
+            tool: command.tool.clone().unwrap_or_default(),
             name: line.name.clone(),
         });
     }
@@ -189,7 +203,8 @@ impl ChangeLog {
         Ok(log)
     }
 
-    /// The log as CSV, with [`CSV_HEADER`]; *Override* reads *yes* or *no*.
+    /// The log as CSV, with [`CSV_HEADER`]; *Override* reads *yes* or *no*,
+    /// and *Tool* is empty for the user's own edits.
     /// A cell a spreadsheet would take for a formula is made safe
     /// ([`spreadsheet_safe`]); the JSON keeps every value as it is.
     pub fn to_csv(&self) -> String {
@@ -203,6 +218,7 @@ impl ChangeLog {
                 row.source.as_str(),
                 row.action.as_str(),
                 if row.overridden { "yes" } else { "no" },
+                row.tool.as_str(),
             ]
             .map(spreadsheet_safe)
         });
@@ -408,6 +424,7 @@ mod tests {
             vec![Edit::delete_element(ct, ElementPath::top(ACCESSION_NUMBER))],
             Source::Agent,
         );
+        workspace.name_tool_of_last("delete_element");
         let element = new_element(&workspace, ct, OPERATORS_NAME, "PN", "OP");
         apply(
             &mut workspace,
@@ -468,6 +485,9 @@ mod tests {
         assert_eq!(plan.change_log[2].old, "", "an addition has no old value");
         assert_eq!(plan.change_log[0].name, "Institution Name");
         assert_eq!(plan.agent_edits, 1);
+        // @req-12.8: the agent's row names its tool; the user's name none.
+        let tools: Vec<&str> = plan.change_log.iter().map(|r| r.tool.as_str()).collect();
+        assert_eq!(tools, ["", "delete_element", ""]);
     }
 
     #[test]
@@ -561,6 +581,12 @@ mod tests {
             (CommandKind::MoveToPatient, "move to patient"),
             (CommandKind::FollowUid, "follow uid"),
             (CommandKind::RegenerateUids, "regenerate uids"),
+            (CommandKind::ScaleMu, "scale mu"),
+            (CommandKind::SetAngle, "set angle"),
+            (CommandKind::EditArc, "edit arc"),
+            (CommandKind::ShiftIsocenter, "shift isocenter"),
+            (CommandKind::RenameStructure, "rename structure"),
+            (CommandKind::RecolorStructure, "recolor structure"),
         ];
         for (kind, label) in kinds {
             assert_eq!(action_label(kind), label);
@@ -576,6 +602,7 @@ mod tests {
             source: "You".to_owned(),
             action: "edit".to_owned(),
             overridden,
+            tool: String::new(),
             name: String::new(),
         }
     }
@@ -588,19 +615,31 @@ mod tests {
             mode: "in place".to_owned(),
             rows: vec![
                 row("a.dcm", "A, B", "say \"hi\"", true),
-                row("b.dcm", "", "new", false),
+                ChangeLogRow {
+                    source: "Agent".to_owned(),
+                    tool: "set_element".to_owned(),
+                    ..row("b.dcm", "", "new", false)
+                },
             ],
         };
         assert_eq!(
             log.to_csv(),
-            "File,Tag,Old value,New value,Source,Action,Override\n\
-             a.dcm,\"(0008,0080) Institution Name\",\"A, B\",\"say \"\"hi\"\"\",You,edit,yes\n\
-             b.dcm,\"(0008,0080) Institution Name\",,new,You,edit,no\n"
+            "File,Tag,Old value,New value,Source,Action,Override,Tool\n\
+             a.dcm,\"(0008,0080) Institution Name\",\"A, B\",\"say \"\"hi\"\"\",You,edit,yes,\n\
+             b.dcm,\"(0008,0080) Institution Name\",,new,Agent,edit,no,set_element\n"
         );
         let json = log.to_json();
         assert!(json.contains("\"override\": true"), "{json}");
         assert!(!json.contains("\"name\""), "{json}");
-        assert_eq!(ChangeLog::from_json(&json), Ok(log));
+        assert!(json.contains("\"tool\": \"set_element\""), "{json}");
+        assert_eq!(ChangeLog::from_json(&json), Ok(log.clone()));
+        // A log written before tools were named still reads, naming none.
+        let older = json
+            .replace(",\n      \"tool\": \"\"", "")
+            .replace(",\n      \"tool\": \"set_element\"", "");
+        assert!(!older.contains("tool"), "{older}");
+        let read = ChangeLog::from_json(&older).unwrap();
+        assert!(read.rows.iter().all(|row| row.tool.is_empty()));
         assert!(ChangeLog::from_json("{}").is_err());
         let newer = json.replacen("\"version\": 1", "\"version\": 2", 1);
         assert!(
@@ -627,11 +666,11 @@ mod tests {
         };
         assert_eq!(
             log.to_csv(),
-            "File,Tag,Old value,New value,Source,Action,Override\n\
-             '=a.dcm,\"(0008,0080) Institution Name\",'=1+1,'+cmd,You,edit,no\n\
-             b.dcm,\"(0008,0080) Institution Name\",'-2.5,'@SUM(A1),You,edit,no\n\
-             c.dcm,\"(0008,0080) Institution Name\",'\tx,\"'\ry\",You,edit,no\n\
-             d.dcm,\"(0008,0080) Institution Name\",a=b,,You,edit,no\n"
+            "File,Tag,Old value,New value,Source,Action,Override,Tool\n\
+             '=a.dcm,\"(0008,0080) Institution Name\",'=1+1,'+cmd,You,edit,no,\n\
+             b.dcm,\"(0008,0080) Institution Name\",'-2.5,'@SUM(A1),You,edit,no,\n\
+             c.dcm,\"(0008,0080) Institution Name\",'\tx,\"'\ry\",You,edit,no,\n\
+             d.dcm,\"(0008,0080) Institution Name\",a=b,,You,edit,no,\n"
         );
         let json = log.to_json();
         assert!(json.contains("\"old\": \"=1+1\""), "{json}");

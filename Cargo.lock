@@ -239,6 +239,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -741,6 +747,8 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
+ "serde",
+ "termcolor",
  "unicode-width",
 ]
 
@@ -1064,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "dmg-layout"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "resvg",
 ]
@@ -1516,6 +1524,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gate-report"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "gbm"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1728,6 +1743,21 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
 ]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "hayro-jpeg2000"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
 
 [[package]]
 name = "heck"
@@ -2098,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "icon-gen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "resvg",
@@ -2364,7 +2394,7 @@ checksum = "36eee07d8e02bd95bf52b2e642cf13d33701b94c6e4b04fbf1d1fb07e9cb19e7"
 
 [[package]]
 name = "installer-meta"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "io-lifetimes"
@@ -2478,6 +2508,12 @@ dependencies = [
  "getrandom",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
@@ -2702,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "macos-bundle"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "installer-meta",
 ]
@@ -3799,9 +3835,10 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "repo-rules"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde_json",
+ "yaml-rust2",
 ]
 
 [[package]]
@@ -4081,9 +4118,10 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sigiledit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
+ "gate-report",
  "i-slint-backend-testing",
  "i-slint-core",
  "icon-gen",
@@ -4093,7 +4131,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sigiledit-dicom",
+ "sigiledit-mcp",
  "sigiledit-model",
+ "sigiledit-render",
  "sigiledit-save",
  "sigiledit-standard",
  "slint",
@@ -4102,12 +4142,13 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "sigiledit-dicom"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "sigiledit-standard",
@@ -4116,14 +4157,20 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-mcp"
-version = "0.1.1"
+version = "0.2.0"
+dependencies = [
+ "getrandom",
+ "serde_json",
+]
 
 [[package]]
 name = "sigiledit-model"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "csv",
  "flate2",
+ "hayro-jpeg2000",
+ "jpeg-decoder",
  "regex",
  "serde",
  "serde_json",
@@ -4135,11 +4182,14 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-render"
-version = "0.1.1"
+version = "0.2.0"
+dependencies = [
+ "wgpu",
+]
 
 [[package]]
 name = "sigiledit-save"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "csv",
  "serde",
@@ -4153,7 +4203,7 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-standard"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "serde",
@@ -4472,7 +4522,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "standard-extract"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "roxmltree",
  "serde",
@@ -4627,8 +4677,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "termcolor"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "test-corpus"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "miniz_oxide 0.8.9",
@@ -5267,7 +5326,7 @@ dependencies = [
 
 [[package]]
 name = "web-smoke"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "sigiledit-dicom",
@@ -5329,12 +5388,18 @@ dependencies = [
  "cfg_aliases",
  "document-features",
  "hashbrown 0.17.2",
+ "js-sys",
  "log",
+ "naga",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
  "smallvec",
  "static_assertions",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu-core",
  "wgpu-hal",
  "wgpu-types",
@@ -5456,10 +5521,12 @@ checksum = "a9f6ee0bd50f5ab79fb8c25e3f33afb27126f034af4ba5909c7a0967058659e6"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
+ "js-sys",
  "log",
  "naga-types",
  "raw-window-handle",
  "static_assertions",
+ "web-sys",
 ]
 
 [[package]]
@@ -5931,6 +5998,16 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "yaml-rust2"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a8af4469040402b7fe43c26575bab9a3069f0717c4a2931ecf4fb8728ee4cec"
+dependencies = [
+ "arraydeque",
+ "hashlink",
+]
 
 [[package]]
 name = "yazi"

@@ -113,7 +113,7 @@ component HeaderButton inherits Rectangle {
 
 // One row of the Check or Scope menu: a ✓ column and the text. A row that
 // only shows a state is drawn at full strength and takes no clicks.
-component MenuRow inherits Rectangle {
+export component MenuRow inherits Rectangle {
     in property <string> text;
     in property <bool> checked;
     in property <bool> clickable: true;
@@ -166,7 +166,7 @@ component MenuRow inherits Rectangle {
 }
 
 // The card a menu button opens.
-component MenuCard inherits Rectangle {
+export component MenuCard inherits Rectangle {
     background: Tokens.raised;
     border-color: Tokens.line2;
     border-width: 1px;
@@ -177,7 +177,7 @@ component MenuCard inherits Rectangle {
 
 // A 32 px menu button with a down chevron: its text is cut with an
 // ellipsis when the header is narrow.
-component MenuButton inherits Rectangle {
+export component MenuButton inherits Rectangle {
     in property <string> text;
     in property <string> label;
 

@@ -269,6 +269,21 @@ fn decode_text(vr: &str, bytes: &[u8], charset: &SpecificCharacterSet) -> String
     }
 }
 
+/// The whole text of `element`, read as `vr`, when [`value_text`] shows it
+/// as decoded text: the same text, not cut at [`TEXT_CAP_CHARS`]. `None`
+/// for any other value (sequences, binary values, summaries, an empty
+/// value), whose Value cell is not cut.
+pub fn full_value_text(element: &Element, vr: &str, cx: &ValueContext) -> Option<String> {
+    match &element.value {
+        Value::Bytes(bytes)
+            if !bytes.is_empty() && !is_pixel_tag(element.tag) && TEXT_VRS.contains(&vr) =>
+        {
+            Some(full_text(vr, bytes, &cx.charset))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `vr` is one of the text VRs, whose values [`value_text`]
 /// decodes.
 pub(crate) fn is_text_vr(vr: &str) -> bool {
@@ -429,6 +444,25 @@ mod tests {
         assert_eq!((kind, length.as_str()), (ValueKind::Plain, "300"));
         let exact = text(0x0008_4000, b"LT", &long[..TEXT_CAP_CHARS]);
         assert!(!shown(&exact, &cx()).0.contains('…'));
+    }
+
+    #[test]
+    fn full_value_text_is_not_cut() {
+        let long = vec![b'A'; 300];
+        let element = text(0x0008_4000, b"LT", &long);
+        let full = full_value_text(&element, "LT", &cx()).unwrap();
+        assert_eq!(full, "A".repeat(300));
+        // Padding is trimmed as in the Value cell.
+        let ds = text(0x3006_0050, b"DS", b"1.5\\-2 \\3 ");
+        assert_eq!(
+            full_value_text(&ds, "DS", &cx()).as_deref(),
+            Some("1.5\\-2\\3")
+        );
+        // Binary, empty values and sequences have no full text.
+        let us = binary_element(b"US", &[0x00, 0x02]);
+        assert_eq!(full_value_text(&us, "US", &cx()), None);
+        let empty = text(0x0008_4000, b"LT", b"");
+        assert_eq!(full_value_text(&empty, "LT", &cx()), None);
     }
 
     #[test]

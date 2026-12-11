@@ -22,7 +22,10 @@
 //!   pull-request gate never runs it (14.2–14.5);
 //! - every file in a tier's test binary (`tests/integration/`,
 //!   `tests/e2e/`) is a module its `main.rs` declares, so none is left out
-//!   of the build.
+//!   of the build;
+//! - every pipeline file (`azure-pipelines.yml` and the YAML under `ci/`)
+//!   is valid YAML, so a broken one fails here rather than when Azure
+//!   Pipelines reads it.
 //!
 //! This crate is a tool for the repository and is not part of the app.
 
@@ -1237,5 +1240,73 @@ fn panics() {}
         // Only the shipped crates: this tool's own tests quote the patterns.
         let violations = workspace_test_tier_violations(&workspace_root().join("crates")).unwrap();
         assert!(violations.is_empty(), "test tiers broken: {violations:#?}");
+    }
+
+    // Pipeline YAML
+
+    /// Why `contents` is not valid YAML, if it is not.
+    fn yaml_error(contents: &str) -> Option<String> {
+        yaml_rust2::YamlLoader::load_from_str(contents)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    /// The pipeline's files: `azure-pipelines.yml` and every YAML file
+    /// under `ci/`.
+    fn pipeline_files(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, files);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "yml" || extension == "yaml")
+                {
+                    files.push(path);
+                }
+            }
+        }
+        let mut files = vec![root.join("azure-pipelines.yml")];
+        walk(&root.join("ci"), &mut files);
+        files.sort();
+        files
+    }
+
+    // PR 411's review: a script whose plain value ends in `::` (a Rust test
+    // filter) is read as a mapping, and the whole pipeline fails to load.
+    #[test]
+    fn a_plain_value_ending_in_a_colon_is_not_valid_yaml() {
+        let step = |script: &str| {
+            format!(
+                "steps:
+  - bash: {script}
+"
+            )
+        };
+        assert!(yaml_error(&step("cargo test -- pilot_gate::")).is_some());
+        assert_eq!(yaml_error(&step("'cargo test -- pilot_gate::'")), None);
+        assert_eq!(yaml_error(&step("cargo test -- pilot_gate")), None);
+    }
+
+    #[test]
+    fn every_pipeline_file_is_valid_yaml() {
+        let files = pipeline_files(&workspace_root());
+        assert!(files.len() > 1, "the pipeline's files are found: {files:?}");
+        let broken: Vec<String> = files
+            .iter()
+            .filter_map(|path| {
+                let contents = fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                yaml_error(&contents).map(|error| format!("{}: {error}", path.display()))
+            })
+            .collect();
+        assert!(
+            broken.is_empty(),
+            "pipeline files that are not YAML: {broken:#?}"
+        );
     }
 }

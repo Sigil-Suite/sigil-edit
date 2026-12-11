@@ -9,7 +9,11 @@
 //!   1.3's "The web build edits local files without a server": the web
 //!   build, served as static files, opens a folder, edits a tag and saves
 //!   in place, and the file holds the new value; no request carried file
-//!   content. It runs once in each theme, at 1024 × 700.
+//!   content. It runs once in each theme, at 1024 × 700 and at 1440 × 900.
+//!   At each, the canvas the browser shows fills the window, with the
+//!   statement and then with the workspace, and is drawn on; at 1440 × 900
+//!   it follows the window when it is resized, and below 1024 × 700 it
+//!   keeps the minimum size and the page scrolls.
 //! - `smoke_unsupported_browser_shows_the_warning_and_loads_nothing` is the
 //!   smoke test of 1.4's "A browser without file access gets a warning, not
 //!   the editor": Chrome, with the File System Access API's pickers taken
@@ -19,6 +23,12 @@
 //! - `smoke_browser_without_javascript_shows_the_warning` checks the same
 //!   page's `<noscript>` copy: Chrome with JavaScript turned off shows the
 //!   warning, with its links, and loads nothing of the editor.
+//! - `smoke_web_build_without_webgpu_shows_the_message` is the smoke test
+//!   of 1.18's "The web build without WebGPU still edits tags": Chrome, with
+//!   `navigator.gpu` taken away, opens a file and View › Graphics, which
+//!   shows the no-WebGPU panel with the page's words, alike in both themes;
+//!   then a tag edit is saved as before, and Find in All Files finds the
+//!   saved value.
 //! - `smoke_webdriver_client_reads_one_response_on_a_connection_kept_open`
 //!   checks the test's own WebDriver client against a stand-in driver, so
 //!   it runs without a browser: it reads one response and returns, though
@@ -58,6 +68,12 @@ const FOLDER: &str = "smoke";
 /// The minimum window (1.13).
 const WIDTH: u64 = 1024;
 const HEIGHT: u64 = 700;
+/// The windows the edit is made in: the minimum, and a larger one.
+const VIEWPORTS: [(u64, u64); 2] = [(WIDTH, HEIGHT), (1440, 900)];
+/// What the larger window is resized to.
+const RESIZED: (u64, u64) = (1280, 800);
+/// A window smaller than the minimum.
+const SMALL: (u64, u64) = (800, 600);
 /// How long the app is given to do each thing.
 const PATIENCE: Duration = Duration::from_secs(90);
 
@@ -392,22 +408,24 @@ impl Browser {
             .expect("a session id")
             .to_owned();
         let browser = Browser { driver, session };
-        browser.fit_page();
+        browser.fit_page((WIDTH, HEIGHT));
         browser
     }
 
-    /// Gives the page itself 1024 × 700, before any page loads.
-    /// `--window-size` sets the outer window, which headless Chrome takes
-    /// its own frame out of, and growing the window does not grow the page
-    /// past Chrome's virtual screen (pipeline run 20261208.14: a window
-    /// 1129 high, a page 557 high). So the viewport is set directly, and
-    /// the override holds for every page the session opens.
-    fn fit_page(&self) {
+    /// Gives the page itself `width` × `height`: at the start, before any
+    /// page loads, 1024 × 700. `--window-size` sets the outer window, which
+    /// headless Chrome takes its own frame out of, and growing the window
+    /// does not grow the page past Chrome's virtual screen (pipeline run
+    /// 20261208.14: a window 1129 high, a page 557 high). So the viewport
+    /// is set directly; it resizes the page that is open at once, as the
+    /// user resizing the browser's window would, and the override holds for
+    /// every page the session opens after.
+    fn fit_page(&self, (width, height): (u64, u64)) {
         self.cdp(
             "Emulation.setDeviceMetricsOverride",
             json!({
-                "width": WIDTH,
-                "height": HEIGHT,
+                "width": width,
+                "height": height,
                 "deviceScaleFactor": 1,
                 "mobile": false,
             }),
@@ -415,9 +433,94 @@ impl Browser {
         let size = self.run("done([window.innerWidth, window.innerHeight]);", json!([]));
         assert_eq!(
             size,
-            json!([WIDTH, HEIGHT]),
-            "the page's size once its viewport is set to {WIDTH} × {HEIGHT}"
+            json!([width, height]),
+            "the page's size once its viewport is set to {width} × {height}"
         );
+    }
+
+    /// Accepts the "Not for clinical use" statement, and waits until the
+    /// workspace has opened. The app's exports answer once its WebAssembly
+    /// has started.
+    fn accept_statement(&self) {
+        let start = Instant::now();
+        while self.state().is_none() {
+            self.run(
+                "const app = await import(new URL('sigiledit.js', document.baseURI).href);\n\
+                 try { app.testAcceptStatement(); } catch (e) {}\n\
+                 done(null);",
+                json!([]),
+            );
+            assert!(
+                start.elapsed() < PATIENCE,
+                "the workspace opens\n{}",
+                self.console()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Waits until the editor's canvas (`#canvas`) shows at `width` ×
+    /// `height` CSS pixels and the app has sized its drawing surface to
+    /// match: the canvas's own `width` and `height`, which Slint sets in
+    /// device pixels when its window is resized. A canvas the app has not
+    /// yet sized keeps the browser's 300 × 150. What [`READ_CANVAS`] read.
+    fn wait_canvas(&self, what: &str, (width, height): (u64, u64)) -> Value {
+        let start = Instant::now();
+        loop {
+            let canvas = self.run(READ_CANVAS, json!([]));
+            let ratio = canvas["ratio"].as_f64().unwrap_or(1.0);
+            let pixels = |size: u64| (size as f64 * ratio).round();
+            if canvas["width"].as_f64() == Some(width as f64)
+                && canvas["height"].as_f64() == Some(height as f64)
+                && canvas["pixelWidth"].as_f64() == Some(pixels(width))
+                && canvas["pixelHeight"].as_f64() == Some(pixels(height))
+            {
+                return canvas;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "{what}: the canvas shows at {width} × {height}: {canvas}\n{}",
+                self.console()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Waits until the part of the editor's canvas `canvas` (as
+    /// [`READ_CANVAS`] read it) that the window shows has been drawn on:
+    /// a screenshot of it holds several colours, and is not all one.
+    /// Slint draws with WebGL, whose canvas the page cannot reliably read
+    /// back, so the screenshot is taken through the DevTools protocol and
+    /// decoded by the page in a canvas of its own.
+    fn wait_drawn(&self, what: &str, canvas: &Value) {
+        let number = |name: &str| canvas[name].as_f64().expect(name);
+        let clip = json!({
+            "x": number("left").max(0.0),
+            "y": number("top").max(0.0),
+            "width": number("width").min(number("viewportWidth")),
+            "height": number("height").min(number("viewportHeight")),
+            "scale": 1,
+        });
+        let start = Instant::now();
+        loop {
+            let shot = self.cdp(
+                "Page.captureScreenshot",
+                json!({ "format": "png", "clip": clip }),
+            );
+            let data = shot["data"].as_str().expect("a screenshot");
+            let colours = self.run(COUNT_COLOURS, json!([data]));
+            let count = colours["colours"].as_u64().unwrap_or(0);
+            let most = colours["most"].as_f64().unwrap_or(1.0);
+            if count >= 4 && most < 0.98 {
+                return;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "{what}: the canvas is drawn on: {colours} in {clip}\n{}",
+                self.console()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Value {
@@ -606,6 +709,81 @@ const READ_BACK: &str = "
     done(files);
 ";
 
+/// The editor's canvas as the browser shows it: its box in CSS pixels, its
+/// drawing surface in device pixels, the statement's canvas once the
+/// workspace has taken a new one, and the page's size and scroll size.
+const READ_CANVAS: &str = "
+    const canvas = document.getElementById('canvas');
+    const statement = document.getElementById('statement-canvas');
+    const rect = canvas.getBoundingClientRect();
+    done({
+        shown: getComputedStyle(canvas).display,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        pixelWidth: canvas.width,
+        pixelHeight: canvas.height,
+        ratio: window.devicePixelRatio,
+        statement: statement ? getComputedStyle(statement).display : null,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        scrollWidth: document.documentElement.scrollWidth,
+        scrollHeight: document.documentElement.scrollHeight,
+    });
+";
+
+/// Scrolls the page as far as it goes, reads where it went, and scrolls it
+/// back. A script can scroll a page whose overflow is `hidden`, which the
+/// user cannot, so the root's and the body's computed overflow come too.
+const SCROLL_TO_END: &str = "
+    window.scrollTo(10000, 10000);
+    const x = window.scrollX;
+    const y = window.scrollY;
+    window.scrollTo(0, 0);
+    const overflow = (element) => {
+        const style = getComputedStyle(element);
+        return { X: style.overflowX, Y: style.overflowY };
+    };
+    done({
+        x,
+        y,
+        html: overflow(document.documentElement),
+        body: overflow(document.body),
+    });
+";
+
+/// Decodes the PNG given as base64 in a canvas of the page's own, not in
+/// the document, and counts its colours: how many there are, and the share
+/// of the pixels the commonest has.
+const COUNT_COLOURS: &str = "
+    const [data] = args;
+    const image = new Image();
+    image.src = 'data:image/png;base64,' + data;
+    await image.decode();
+    const scratch = document.createElement('canvas');
+    scratch.width = image.naturalWidth;
+    scratch.height = image.naturalHeight;
+    const context = scratch.getContext('2d', { willReadFrequently: true });
+    context.drawImage(image, 0, 0);
+    const pixels = context.getImageData(0, 0, scratch.width, scratch.height).data;
+    const counts = new Map();
+    for (let i = 0; i < pixels.length; i += 4) {
+        const colour = (pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2];
+        counts.set(colour, (counts.get(colour) || 0) + 1);
+    }
+    let most = 0;
+    for (const count of counts.values()) {
+        most = Math.max(most, count);
+    }
+    done({
+        width: scratch.width,
+        height: scratch.height,
+        colours: counts.size,
+        most: most / Math.max(1, pixels.length / 4),
+    });
+";
+
 // @req-1.3 @e2e @smoke
 // Scenario: The web build edits local files without a server
 //   Given SigilEdit is served as static files and opened in Chrome or Edge
@@ -637,101 +815,46 @@ fn smoke_web_build_opens_edits_and_saves_a_file() {
     assert_ne!(text(&ct.bytes, INSTITUTION_NAME), NEW_VALUE);
 
     let browser = Browser::start(&driver);
-    for dark in [false, true] {
-        browser.open(&format!("{address}/index.html"));
-
-        // The "Not for clinical use" statement, then the workspace. The
-        // app's exports answer once its WebAssembly has started.
-        let start = Instant::now();
-        while browser.state().is_none() {
-            browser.run(
-                "const app = await import(new URL('sigiledit.js', document.baseURI).href);\n\
-                 try { app.testAcceptStatement(); } catch (e) {}\n\
-                 done(null);",
-                json!([]),
-            );
-            assert!(
-                start.elapsed() < PATIENCE,
-                "the workspace opens\n{}",
-                browser.console()
-            );
-            std::thread::sleep(Duration::from_millis(200));
+    for (width, height) in VIEWPORTS {
+        for dark in [false, true] {
+            edit_and_save(&browser, &address, (width, height), dark, &name, &ct.bytes);
         }
-        let supported = browser.app("fileAccessSupported", json!([]));
-        assert_eq!(supported, json!(true), "Chrome has the file-access feature");
-        let warned = browser.run(
-            "done(!document.getElementById('unsupported').hidden);",
-            json!([]),
-        );
-        assert_eq!(warned, json!(false), "no unsupported-browser page");
-        browser.app("testDarkTheme", json!([dark]));
-        let state = browser.wait("the theme", |state| state["dark"] == json!(dark));
-        let viewport = browser.run("done([window.innerWidth, window.innerHeight]);", json!([]));
-        assert_eq!(viewport, json!([WIDTH, HEIGHT]), "the minimum window");
-        assert_eq!(
-            (state["width"].as_f64(), state["height"].as_f64()),
-            (Some(WIDTH as f64), Some(HEIGHT as f64)),
-            "the app fills the window, dark {dark}"
-        );
+    }
 
-        // File › Open Folder…, given the test's folder.
-        browser.run(SET_UP_FOLDER, json!([name, base64(&ct.bytes)]));
-        browser.app("testOpenFolder", json!([]));
-        browser.wait("the folder opens", |state| state["files"] == json!(1));
-
-        // One tag edit, then File › Save and its primary button.
-        browser.app("testEdit", json!([INSTITUTION_NAME, NEW_VALUE]));
-        browser.wait("the edit is pending", |state| state["pending"] == json!(1));
-        browser.app("testSave", json!([]));
-        let saved = browser.wait("the save ends", |state| {
-            state["saveError"] != json!("")
-                || (state["pending"] == json!(0) && state["saveOpen"] == json!(false))
-        });
-        assert_eq!(saved["saveError"], json!(""), "the save succeeds");
-
-        // The file on disk holds the new value, and its backup the old.
-        let files = browser.run(READ_BACK, json!([]));
-        let files: BTreeMap<String, Vec<u8>> = files
-            .as_object()
-            .expect("the files")
-            .iter()
-            .map(|(path, data)| (path.clone(), unbase64(data.as_str().unwrap())))
-            .collect();
-        let saved = &files[&format!("{FOLDER}/{name}")];
-        assert_eq!(text(saved, INSTITUTION_NAME), NEW_VALUE, "dark {dark}");
-        // Exactly one backed-up DICOM file, in the save's dated folder
-        // (`.sigiledit-backups/<day>/`, the day as the browser's clock has
-        // it), holding the original's bytes.
-        let root = format!("{FOLDER}/.sigiledit-backups/");
-        let backups: Vec<_> = files
-            .iter()
-            .filter(|(path, _)| path.starts_with(&root) && path.ends_with(".dcm"))
-            .collect();
-        assert_eq!(backups.len(), 1, "one backup: {:?}", files.keys());
-        let (backup, original) = backups[0];
-        assert_eq!(original, &ct.bytes, "the backup is the original");
-        let day = backup[root.len()..]
-            .strip_suffix(&format!("/{name}"))
-            .unwrap_or_else(|| panic!("{backup} is the backup of {name}"));
-        assert!(
-            !day.is_empty() && !day.contains('/'),
-            "{backup} is in a dated folder"
-        );
-        // Beside it, the change log exported as CSV and JSON (*Also export
-        // it as CSV and JSON* is ticked by default), naming the new value.
-        for log in ["changelog.csv", "changelog.json"] {
-            let path = format!("{root}{day}/{log}");
-            let data = files
-                .get(&path)
-                .unwrap_or_else(|| panic!("{path} is written: {:?}", files.keys()));
+    // Below the minimum window, the app keeps its minimum size and the page
+    // scrolls.
+    browser.fit_page(SMALL);
+    browser.open(&format!("{address}/index.html"));
+    let canvas = browser.wait_canvas("the statement, in a small window", (WIDTH, HEIGHT));
+    assert_eq!(canvas["statement"], json!(null), "{canvas}");
+    browser.accept_statement();
+    let canvas = browser.wait_canvas("the workspace, in a small window", (WIDTH, HEIGHT));
+    assert_eq!(canvas["statement"], json!("none"), "{canvas}");
+    assert!(
+        canvas["scrollWidth"].as_u64().unwrap() >= WIDTH
+            && canvas["scrollHeight"].as_u64().unwrap() >= HEIGHT,
+        "the page scrolls to the whole canvas: {canvas}"
+    );
+    let state = browser.state().expect("the workspace");
+    assert_eq!(
+        (state["width"].as_f64(), state["height"].as_f64()),
+        (Some(WIDTH as f64), Some(HEIGHT as f64)),
+        "the app keeps its minimum size"
+    );
+    browser.wait_drawn("the workspace, in a small window", &canvas);
+    let scrolled = browser.run(SCROLL_TO_END, json!([]));
+    assert!(
+        scrolled["x"].as_f64().unwrap() > 0.0 && scrolled["y"].as_f64().unwrap() > 0.0,
+        "the page scrolls to the whole canvas: {scrolled}"
+    );
+    for element in ["html", "body"] {
+        for axis in ["X", "Y"] {
+            let overflow = &scrolled[element][axis];
             assert!(
-                String::from_utf8_lossy(data).contains(NEW_VALUE),
-                "{path} logs the edit"
+                overflow != "hidden" && overflow != "clip",
+                "the user can scroll the page: {element}'s overflow-{axis} is {overflow}"
             );
         }
-        // Nothing else is written: no temporary file, journal or recovery
-        // file.
-        assert_eq!(files.len(), 4, "{:?}", files.keys());
     }
 
     let log = log.lock().unwrap();
@@ -740,6 +863,134 @@ fn smoke_web_build_opens_edits_and_saves_a_file() {
         let Logged { method, path, body } = request;
         assert_eq!(method, "GET", "{method} {path}");
         assert_eq!(*body, 0, "no request carries content: {method} {path}");
+    }
+}
+
+/// Opens the app in a window `width` × `height` in the dark or light theme,
+/// checks that the statement and then the workspace fill the window and
+/// are drawn, opens the test's folder holding `bytes` as `name`, edits a
+/// tag, saves, and checks the files written. In a window larger than the
+/// minimum, it then checks that the workspace follows the window when it is
+/// resized.
+fn edit_and_save(
+    browser: &Browser,
+    address: &str,
+    (width, height): (u64, u64),
+    dark: bool,
+    name: &str,
+    bytes: &[u8],
+) {
+    browser.fit_page((width, height));
+    browser.open(&format!("{address}/index.html"));
+    let at = format!("{width} × {height}, dark {dark}");
+
+    // The "Not for clinical use" statement fills the window and is drawn,
+    // on the page's one canvas.
+    let canvas = browser.wait_canvas(&format!("the statement, {at}"), (width, height));
+    assert_eq!(canvas["statement"], json!(null), "{canvas}");
+    browser.wait_drawn(&format!("the statement, {at}"), &canvas);
+
+    // Then the workspace, which fills the window as well, on a canvas of
+    // its own, with the statement's hidden.
+    browser.accept_statement();
+    let canvas = browser.wait_canvas(&format!("the workspace, {at}"), (width, height));
+    assert_eq!(canvas["shown"], json!("block"), "{canvas}");
+    assert_eq!(
+        canvas["statement"],
+        json!("none"),
+        "the statement's canvas is hidden: {canvas}"
+    );
+    browser.wait_drawn(&format!("the workspace, {at}"), &canvas);
+    let supported = browser.app("fileAccessSupported", json!([]));
+    assert_eq!(supported, json!(true), "Chrome has the file-access feature");
+    let warned = browser.run(
+        "done(!document.getElementById('unsupported').hidden);",
+        json!([]),
+    );
+    assert_eq!(warned, json!(false), "no unsupported-browser page");
+    browser.app("testDarkTheme", json!([dark]));
+    let state = browser.wait("the theme", |state| state["dark"] == json!(dark));
+    let viewport = browser.run("done([window.innerWidth, window.innerHeight]);", json!([]));
+    assert_eq!(viewport, json!([width, height]), "the window");
+    assert_eq!(
+        (state["width"].as_f64(), state["height"].as_f64()),
+        (Some(width as f64), Some(height as f64)),
+        "the app fills the window, {at}"
+    );
+
+    // File › Open Folder…, given the test's folder.
+    browser.run(SET_UP_FOLDER, json!([name, base64(bytes)]));
+    browser.app("testOpenFolder", json!([]));
+    browser.wait("the folder opens", |state| state["files"] == json!(1));
+
+    // One tag edit, then File › Save and its primary button.
+    browser.app("testEdit", json!([INSTITUTION_NAME, NEW_VALUE]));
+    browser.wait("the edit is pending", |state| state["pending"] == json!(1));
+    browser.app("testSave", json!([]));
+    let saved = browser.wait("the save ends", |state| {
+        state["saveError"] != json!("")
+            || (state["pending"] == json!(0) && state["saveOpen"] == json!(false))
+    });
+    assert_eq!(saved["saveError"], json!(""), "the save succeeds");
+
+    // The file on disk holds the new value, and its backup the old.
+    let files = browser.run(READ_BACK, json!([]));
+    let files: BTreeMap<String, Vec<u8>> = files
+        .as_object()
+        .expect("the files")
+        .iter()
+        .map(|(path, data)| (path.clone(), unbase64(data.as_str().unwrap())))
+        .collect();
+    let saved = &files[&format!("{FOLDER}/{name}")];
+    assert_eq!(text(saved, INSTITUTION_NAME), NEW_VALUE, "{at}");
+    // Exactly one backed-up DICOM file, in the save's dated folder
+    // (`.sigiledit-backups/<day>/`, the day as the browser's clock has
+    // it), holding the original's bytes.
+    let root = format!("{FOLDER}/.sigiledit-backups/");
+    let backups: Vec<_> = files
+        .iter()
+        .filter(|(path, _)| path.starts_with(&root) && path.ends_with(".dcm"))
+        .collect();
+    assert_eq!(backups.len(), 1, "one backup: {:?}", files.keys());
+    let (backup, original) = backups[0];
+    assert_eq!(original, bytes, "the backup is the original");
+    let day = backup[root.len()..]
+        .strip_suffix(&format!("/{name}"))
+        .unwrap_or_else(|| panic!("{backup} is the backup of {name}"));
+    assert!(
+        !day.is_empty() && !day.contains('/'),
+        "{backup} is in a dated folder"
+    );
+    // Beside it, the change log exported as CSV and JSON (*Also export
+    // it as CSV and JSON* is ticked by default), naming the new value.
+    for log in ["changelog.csv", "changelog.json"] {
+        let path = format!("{root}{day}/{log}");
+        let data = files
+            .get(&path)
+            .unwrap_or_else(|| panic!("{path} is written: {:?}", files.keys()));
+        assert!(
+            String::from_utf8_lossy(data).contains(NEW_VALUE),
+            "{path} logs the edit"
+        );
+    }
+    // Nothing else is written: no temporary file, journal or recovery
+    // file.
+    assert_eq!(files.len(), 4, "{:?}", files.keys());
+
+    // The workspace follows the window as it is made smaller and larger
+    // again.
+    if (width, height) != (WIDTH, HEIGHT) {
+        for size in [RESIZED, (width, height)] {
+            let (width, height) = size;
+            let at = format!("resized to {width} × {height}, dark {dark}");
+            browser.fit_page(size);
+            let canvas = browser.wait_canvas(&format!("the workspace, {at}"), size);
+            browser.wait(&format!("the app follows the window, {at}"), |state| {
+                (state["width"].as_f64(), state["height"].as_f64())
+                    == (Some(width as f64), Some(height as f64))
+            });
+            browser.wait_drawn(&format!("the workspace, {at}"), &canvas);
+        }
     }
 }
 
@@ -1030,4 +1281,118 @@ fn smoke_browser_without_javascript_shows_the_warning() {
             "the editor is not loaded: {path}"
         );
     }
+}
+
+/// Run in every page before its own scripts: takes WebGPU away, as a
+/// browser without it has no `navigator.gpu`. Whether the pipeline's
+/// Chrome offers WebGPU or not, the page then has none.
+const REMOVE_WEBGPU: &str = "
+    delete Navigator.prototype.gpu;
+    delete navigator.gpu;
+";
+
+// @req-1.18 @e2e @smoke
+// Scenario: The web build without WebGPU still edits tags
+//   Given Chrome or Edge with WebGPU turned off
+//   When the user opens a file and selects a graphics tab
+//   Then the tab shows "Graphics need a GPU with WebGPU support"
+//   And tag editing, saving and search still work
+#[test]
+fn smoke_web_build_without_webgpu_shows_the_message() {
+    let Some(dist) = std::env::var_os("SIGILEDIT_WEB_DIST") else {
+        eprintln!(
+            "SIGILEDIT_WEB_DIST is not set: the web build's smoke test runs in the pipeline's \
+             Web job, which packages the web build and starts ChromeDriver."
+        );
+        return;
+    };
+    let driver = std::env::var("SIGILEDIT_CHROMEDRIVER")
+        .expect("SIGILEDIT_CHROMEDRIVER names the running ChromeDriver");
+    let (address, _log) = serve(PathBuf::from(dist));
+
+    let ct = session(DEFAULT_SEED, &SessionSpec::SMALL)
+        .into_iter()
+        .find(|file| file.name.ends_with(".dcm") && file.name.contains("ct"))
+        .expect("a CT in the session");
+    let name = Path::new(&ct.name)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let browser = Browser::start(&driver);
+    browser.cdp(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": REMOVE_WEBGPU }),
+    );
+    browser.open(&format!("{address}/index.html"));
+    browser.wait_canvas("the statement, without WebGPU", (WIDTH, HEIGHT));
+    browser.accept_statement();
+    let canvas = browser.wait_canvas("the workspace, without WebGPU", (WIDTH, HEIGHT));
+    let has_gpu = browser.run("done('gpu' in navigator);", json!([]));
+    assert_eq!(has_gpu, json!(false), "the page has no WebGPU");
+
+    // The user opens a file, then View › Graphics.
+    browser.run(SET_UP_FOLDER, json!([name, base64(&ct.bytes)]));
+    browser.app("testOpenFolder", json!([]));
+    browser.wait("the folder opens", |state| state["files"] == json!(1));
+    browser.app("testOpenGraphics", json!([]));
+    let state = browser.wait("the Graphics tab shows the panel", |state| {
+        state["mainView"] == json!("Graphics") && state["graphicsMissing"] == json!(true)
+    });
+    assert_eq!(state["files"], json!(1), "{state}");
+
+    // The panel says the page's words, drawn alike in both themes.
+    let mut drawn = Vec::new();
+    for dark in [false, true] {
+        browser.app("testDarkTheme", json!([dark]));
+        browser.wait("the theme", |state| state["dark"] == json!(dark));
+        let text = browser.app("testGraphicsPanelText", json!([]));
+        let panel: Value = serde_json::from_str(text.as_str().expect("the panel's text"))
+            .expect("the panel's text as JSON");
+        assert_eq!(
+            panel["heading"],
+            json!("Graphics need a GPU with WebGPU support"),
+            "dark {dark}"
+        );
+        assert_eq!(
+            panel["body"],
+            json!(
+                "This browser has no WebGPU. Tags, search, saving and de-identification still work."
+            ),
+            "dark {dark}"
+        );
+        browser.wait_drawn(&format!("the Graphics tab, dark {dark}"), &canvas);
+        drawn.push(panel);
+    }
+    assert_eq!(drawn[0], drawn[1], "the panel is the same in both themes");
+    assert_eq!(drawn[0]["panel"], json!("#141416"));
+
+    // Tag editing and saving still work.
+    browser.app("testEdit", json!([INSTITUTION_NAME, NEW_VALUE]));
+    browser.wait("the edit is pending", |state| state["pending"] == json!(1));
+    browser.app("testSave", json!([]));
+    let saved = browser.wait("the save ends", |state| {
+        state["saveError"] != json!("")
+            || (state["pending"] == json!(0) && state["saveOpen"] == json!(false))
+    });
+    assert_eq!(saved["saveError"], json!(""), "the save succeeds");
+    let files = browser.run(READ_BACK, json!([]));
+    let saved = unbase64(
+        files[format!("{FOLDER}/{name}")]
+            .as_str()
+            .expect("the saved file"),
+    );
+    assert_eq!(text(&saved, INSTITUTION_NAME), NEW_VALUE);
+
+    // Search still works (PR 411's review): Find in All Files finds the
+    // value just saved.
+    browser.app("testSearch", json!([NEW_VALUE]));
+    let found = browser.wait("the search finds the saved value", |state| {
+        state["mainView"] == json!("Find")
+            && state["findValues"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value == &json!(NEW_VALUE)))
+    });
+    assert_eq!(found["files"], json!(1), "{found}");
 }

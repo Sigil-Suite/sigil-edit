@@ -154,25 +154,70 @@ case $target in
     ;;
 esac
 
-echo "Submitting $(basename "$target") for notarization and waiting for the result"
+# notarytool with the API key. Only ids and statuses are printed.
+notary() {
+  xcrun notarytool "$@"     --key "$NOTARY_KEY_PATH"     --key-id "$APPLE_NOTARY_KEY_ID"     --issuer "$APPLE_NOTARY_ISSUER_ID"
+}
+
+# A field of notarytool's JSON, or nothing when the file is empty or not
+# JSON: plutil prints its error on stdout, so only its exit code is trusted.
+json_field() {
+  local value
+  if value=$(plutil -extract "$1" raw -o - "$2" 2> /dev/null); then
+    printf '%s' "$value"
+  fi
+}
+uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+# The hosted agent's network can drop for a moment, and notarytool then fails
+# while Apple goes on with the submission. So the upload, the wait and the
+# reading of the status are separate, each tried up to five times, 30 seconds
+# apart, and the wait never uploads again.
+attempts=5
+
+echo "Submitting $(basename "$target") for notarization"
+submitted="$work/submitted.json"
+id=
+for ((try = 1; try <= attempts; try++)); do
+  if notary submit "$submission" --output-format json > "$submitted"; then
+    id=$(json_field id "$submitted")
+    [[ $id =~ $uuid_re ]] && break
+  fi
+  id=
+  echo "The upload failed (attempt $try of $attempts)"
+  [[ $try -lt $attempts ]] && sleep 30
+done
+if [[ -z $id ]]; then
+  echo "##[error]Could not submit $(basename "$target") for notarization" >&2
+  exit 1
+fi
+echo "Notarization submission $id"
+
+echo "Waiting for the result"
+for ((try = 1; try <= attempts; try++)); do
+  if notary wait "$id" --timeout 1h > /dev/null; then
+    break
+  fi
+  echo "Waiting failed (attempt $try of $attempts)"
+  [[ $try -lt $attempts ]] && sleep 30
+done
+
 result="$work/notarization.json"
-# The submission's result goes to a file, and only its id and status are
-# printed.
-xcrun notarytool submit "$submission" \
-  --key "$NOTARY_KEY_PATH" \
-  --key-id "$APPLE_NOTARY_KEY_ID" \
-  --issuer "$APPLE_NOTARY_ISSUER_ID" \
-  --wait --timeout 1h --output-format json > "$result" || true
-id=$(plutil -extract id raw -o - "$result" 2> /dev/null || true)
-status=$(plutil -extract status raw -o - "$result" 2> /dev/null || true)
-echo "Notarization submission ${id:-(none)}: ${status:-(no status)}"
+status=
+for ((try = 1; try <= attempts; try++)); do
+  if notary info "$id" --output-format json > "$result"; then
+    status=$(json_field status "$result")
+    [[ -n $status ]] && break
+  fi
+  echo "Reading the status failed (attempt $try of $attempts)"
+  [[ $try -lt $attempts ]] && sleep 30
+done
+echo "Notarization submission $id: ${status:-(no status)}"
 if [[ $status != "Accepted" ]]; then
-  if [[ -n $id ]]; then
-    # Apple's log of the problems: paths and reasons, nothing secret.
-    xcrun notarytool log "$id" \
-      --key "$NOTARY_KEY_PATH" \
-      --key-id "$APPLE_NOTARY_KEY_ID" \
-      --issuer "$APPLE_NOTARY_ISSUER_ID" || true
+  # Apple's log of the problems: paths and reasons, nothing secret. Only an
+  # answered submission has one.
+  if [[ $status == "Invalid" || $status == "Rejected" ]]; then
+    notary log "$id" || true
   fi
   echo "##[error]Notarization of $(basename "$target") was not accepted" >&2
   exit 1

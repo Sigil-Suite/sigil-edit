@@ -12,19 +12,30 @@
 pub mod about;
 pub mod add_element;
 pub mod add_missing;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent;
+pub mod arc_edit;
 pub mod bulk_edit;
 pub mod change_log;
 pub mod check_references;
 pub mod columns;
 pub mod compare_view;
 pub mod compliance_view;
+pub mod deid_run;
+pub mod deid_values;
+pub mod deidentify;
 pub mod disk;
 pub mod dose_view;
 pub mod drop;
 pub mod edit_uid;
 pub mod find_replace;
 pub mod find_view;
+pub mod graphics;
 pub mod inspector_view;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod job_history;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod jobs;
 pub mod launch;
 pub mod layout;
 pub mod links;
@@ -33,12 +44,16 @@ pub mod patient_commands;
 pub mod patient_tree;
 pub mod pending;
 pub mod plan_view;
+pub mod recolor_structure;
 pub mod recovery;
 pub mod reference_graph;
 pub mod regenerate_uids;
+pub mod rename_structure;
 pub mod save_dialog;
+pub mod scale_mu;
 pub mod session;
 pub mod settings;
+pub mod shift_isocenter;
 pub mod skipped;
 pub mod statement;
 pub mod structure_view;
@@ -670,6 +685,95 @@ mod tests {
             .window()
             .dispatch_event(WindowEvent::KeyReleased { text: f7 });
         assert_eq!(window.get_main_view(), ui::MainView::Compliance);
+    }
+
+    // @req-1.16 @req-1.18: View › Graphics and Ctrl+2 show the Graphics
+    // tab, with the Layers panel and the four viewports, at the minimum
+    // window in both themes; Beam's-Eye View stays disabled; its Tag tree
+    // tab goes back. The renderer is a fake that draws a 3 × 2 image, so
+    // the unit tier opens no real adapter; real rendering is the smoke
+    // tier's.
+    // The desktop's renderer start; the web build starts it otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn graphics_item_and_shortcut_show_the_graphics_tab() {
+        let session = open_session(Rc::new(FakePicker::default()));
+        let starts = Rc::new(Cell::new(0));
+        let counted = starts.clone();
+        session.set_renderer_start(Box::new(move || {
+            counted.set(counted.get() + 1);
+            Ok((
+                None,
+                sigiledit_render::RgbaImage {
+                    width: 3,
+                    height: 2,
+                    pixels: vec![255; 3 * 2 * 4],
+                },
+            ))
+        }));
+        let window = session.window().clone_strong();
+        assert!(matches!(
+            find_row(&window, "View", "Beam's-Eye View").0,
+            Row::Item { enabled: false, .. }
+        ));
+        close_menu(&window, "View");
+
+        for dark in [false, true] {
+            window.global::<Tokens>().set_dark(dark);
+            choose(&window, "View", "Graphics");
+            assert_eq!(window.get_main_view(), ui::MainView::Graphics);
+            for label in [
+                "Layers",
+                "No image series open",
+                "Axial view",
+                "Coronal view",
+                "Sagittal view",
+                "3D view",
+            ] {
+                assert!(exists(&window, label), "{label}, dark {dark}");
+            }
+            assert!(!exists(&window, "No WebGPU"), "no panel on the desktop");
+            let axial = find(&window, "Axial view");
+            assert!(axial.size().height >= 260.0, "{:?}", axial.size());
+            let layers = find(&window, "Layers");
+            assert_eq!(layers.size().width, 260.0);
+            assert!(
+                axial.absolute_position().x + axial.size().width * 2.0 <= 1024.0 + 2.0,
+                "the grid fits beside the Layers panel"
+            );
+
+            find(&window, "Tag tree").mock_single_click(PointerEventButton::Left);
+            assert_eq!(window.get_main_view(), ui::MainView::Tags);
+            press_ctrl(&window, '2');
+            assert_eq!(window.get_main_view(), ui::MainView::Graphics);
+            window.set_main_view(ui::MainView::Tags);
+        }
+
+        // The renderer started once, the first time the tab opened; what it
+        // drew is shown, and the status bar says nothing.
+        assert_eq!(starts.get(), 1);
+        assert_eq!(window.get_graphics_note(), "");
+        let size = window.get_graphics_image().size();
+        assert_eq!((size.width, size.height), (3, 2), "the slice is shown");
+    }
+
+    // @req-1.18: with no adapter at all, not even a software one, the
+    // Graphics tab still opens, its viewports stay black, and the status
+    // bar says graphics are not available.
+    // The desktop's renderer start; the web build starts it otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn graphics_without_an_adapter_shows_the_unavailable_note() {
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.set_renderer_start(Box::new(|| Err(sigiledit_render::RenderError::NoAdapter)));
+        let window = session.window();
+        choose(window, "View", "Graphics");
+        assert_eq!(window.get_main_view(), ui::MainView::Graphics);
+        assert_eq!(window.get_graphics_note(), graphics::UNAVAILABLE_NOTE);
+        let size = window.get_graphics_image().size();
+        assert_eq!((size.width, size.height), (0, 0), "nothing is shown");
+        find(window, "Axial view");
+        assert!(!exists(window, "No WebGPU"), "no panel on the desktop");
     }
 
     #[test]

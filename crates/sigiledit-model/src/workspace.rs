@@ -116,8 +116,10 @@ pub struct OpenFile {
     pub file: DicomFile,
     /// For a zip entry, its bytes, kept in memory: nothing is extracted to
     /// disk, so they are the only source for its pixels and for writing it
-    /// later. `None` for a disk file, which is read again from disk.
-    pub bytes: Option<Vec<u8>>,
+    /// later. Shared, never copied: the pixel load and the save read them
+    /// through the same allocation. `None` for a disk file, which is read
+    /// again from disk.
+    pub bytes: Option<std::sync::Arc<[u8]>>,
     /// A disk file's length and modification time when it was read, or
     /// last saved; `None` for a zip entry.
     pub stamp: Option<FileStamp>,
@@ -580,7 +582,7 @@ mod tests {
         workspace.add(batch(
             vec![
                 Loaded {
-                    bytes: Some(vec![1, 2, 3]),
+                    bytes: Some(vec![1, 2, 3].into()),
                     ..loaded(disk("/data/a"), &ct)
                 },
                 loaded(disk("/data/b"), &ct),

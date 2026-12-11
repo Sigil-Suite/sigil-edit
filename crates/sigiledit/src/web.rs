@@ -718,7 +718,7 @@ pub(crate) fn change_log_now() -> (String, String) {
 #[cfg(feature = "web-test-hook")]
 mod test_hook {
     use sigiledit_model::{CommandKind, Edit, ElementPath, Source};
-    use slint::ComponentHandle;
+    use slint::{ComponentHandle, Model};
     use wasm_bindgen::prelude::*;
 
     use super::APP;
@@ -804,9 +804,55 @@ mod test_hook {
         })
     }
 
+    /// View › Graphics: shows the Graphics tab, which in a browser without
+    /// WebGPU shows the no-WebGPU panel in place of its viewports.
+    #[wasm_bindgen(js_name = testOpenGraphics)]
+    pub fn open_graphics() -> Result<(), JsValue> {
+        with_session(|session| session.window().invoke_open_graphics())
+    }
+
+    /// View › Find in All Files, then a search for `text`, as the user
+    /// types it in the search box.
+    #[wasm_bindgen(js_name = testSearch)]
+    pub fn search(text: &str) -> Result<(), JsValue> {
+        with_session(|session| {
+            let window = session.window();
+            window.invoke_open_find();
+            window.invoke_find_search(text.into());
+        })
+    }
+
+    /// The no-WebGPU panel's texts and colours, as JSON, as it draws them
+    /// in the theme in effect: the canvas cannot be read back as text.
+    #[wasm_bindgen(js_name = testGraphicsPanelText)]
+    pub fn graphics_panel_text() -> Result<String, JsValue> {
+        with_session(|session| {
+            let window = session.window();
+            let style = window.global::<crate::ui::NoWebGpuStyle>();
+            let tokens = window.global::<crate::ui::Tokens>();
+            let hex = |color: slint::Color| {
+                format!(
+                    "#{:02X}{:02X}{:02X}",
+                    color.red(),
+                    color.green(),
+                    color.blue()
+                )
+            };
+            serde_json::json!({
+                "heading": style.get_heading().to_string(),
+                "body": style.get_body().to_string(),
+                "panel": hex(tokens.get_no_webgpu_panel()),
+                "headingColor": hex(tokens.get_viewport_text()),
+                "bodyColor": hex(tokens.get_viewport_muted()),
+            })
+            .to_string()
+        })
+    }
+
     /// What the test checks, as JSON: the files open, the pending changes,
     /// whether the save dialog is open and its error, the status bar, the
-    /// theme, and the window's size.
+    /// theme, the window's size, the view shown, whether the Graphics tab
+    /// shows the no-WebGPU panel, and the values of the Find view's rows.
     #[wasm_bindgen(js_name = testState)]
     pub fn state() -> Result<String, JsValue> {
         with_session(|session| {
@@ -824,6 +870,13 @@ mod test_hook {
                 "dark": window.get_dark_in_effect(),
                 "width": size.width,
                 "height": size.height,
+                "mainView": format!("{:?}", window.get_main_view()),
+                "graphicsMissing": window.get_webgpu_missing(),
+                "findValues": window
+                    .get_find_rows()
+                    .iter()
+                    .map(|row| row.value.to_string())
+                    .collect::<Vec<_>>(),
             })
             .to_string()
         })

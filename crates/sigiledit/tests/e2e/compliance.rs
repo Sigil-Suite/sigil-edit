@@ -4,8 +4,9 @@
 
 //! End-to-end tests of the compliance checks: the `@e2e @smoke` scenario of
 //! requirement 13.2 (#622) and the `@smoke` scenario of 13.0 (#620), smoke
-//! tests that run in the pull-request gate, and the `@e2e` scenario of 13.1
-//! (#621), which does not. All run on the synthetic corpus written to a
+//! tests that run in the pull-request gate, and the `@e2e` scenarios of 13.1
+//! (#621) and of the warnings inside a closed sequence (#830), which do
+//! not. All run on the synthetic corpus written to a
 //! temporary folder. They compare tags and texts, never paths.
 
 use std::cell::Cell;
@@ -19,6 +20,7 @@ use sigiledit::links::NoLinks;
 use sigiledit::session::{Loader, NoPicker, Opener};
 use sigiledit::settings::SharedSettings;
 use sigiledit::ui::{AppWindow, PatientTreeRow, TagRowKind, TagTableRow, TreeRowKind};
+use sigiledit_model::{CommandKind, Edit, ElementPath, PathStep, Source};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 use test_corpus::{DEFAULT_SEED, generate};
@@ -104,18 +106,23 @@ fn scroll(window: &AppWindow, list: &str, dy: f32) {
     slint::platform::update_timers_and_animations();
 }
 
-/// Clicks the element labelled `label` in the list labelled `list`,
-/// scrolling to it as the user would.
-fn click(window: &AppWindow, list: &str, label: &str) {
+/// The element labelled `label` in the list labelled `list`, scrolling to
+/// it as the user would.
+fn reveal(window: &AppWindow, list: &str, label: &str) -> ElementHandle {
     for _ in 0..200 {
         if let Some(element) = ElementHandle::find_by_accessible_label(window, label).next() {
-            element.mock_single_click(PointerEventButton::Left);
-            slint::platform::update_timers_and_animations();
-            return;
+            return element;
         }
         scroll(window, list, -84.0);
     }
     panic!("no {label:?} after scrolling {list}");
+}
+
+/// Clicks the element labelled `label` in the list labelled `list`,
+/// scrolling to it as the user would.
+fn click(window: &AppWindow, list: &str, label: &str) {
+    reveal(window, list, label).mock_single_click(PointerEventButton::Left);
+    slint::platform::update_timers_and_animations();
 }
 
 fn tag_rows(window: &AppWindow) -> Vec<TagTableRow> {
@@ -322,4 +329,120 @@ fn profiles_can_be_selected() {
         );
     }
     assert!(session.workspace().pending().is_empty());
+}
+
+/// `(gggg,eeee)` as a number.
+fn tag_number(text: &str) -> u32 {
+    let hex: String = text.chars().filter(char::is_ascii_hexdigit).collect();
+    u32::from_str_radix(&hex, 16).unwrap()
+}
+
+/// @req-13.2 @e2e: A warning inside a closed sequence shows on its row.
+#[test]
+#[ignore = "e2e"]
+fn a_warning_inside_a_closed_sequence_shows_on_its_row() {
+    // Given a plan whose first reference, inside a sequence, is broken.
+    const PLAN: &str = "broken/unresolved_reference/rtplan.dcm";
+    let corpus = generate(DEFAULT_SEED);
+    let entry = |name: &str| {
+        corpus
+            .manifest
+            .files
+            .iter()
+            .find(|entry| entry.file == name)
+            .unwrap()
+    };
+    let broken = &entry(PLAN).findings[0].path;
+    let good_uid = entry("good/rtplan.dcm").references[0].uid.clone();
+    assert!(broken.len() >= 2, "inside a sequence: {broken:?}");
+    let sequence = broken[0].clone();
+    let dir = TempDir::new("inside", Some(PLAN));
+    let session = open(&dir);
+    let window = session.window();
+    click(window, "Patient tree", "rtplan.dcm, 1 of 1");
+    let row_of = |tag: &str| {
+        tag_rows(window)
+            .into_iter()
+            .find(|row| row.tag == tag)
+            .unwrap_or_else(|| panic!("a {tag} row"))
+    };
+    let marker = |label: &str| ElementHandle::find_by_accessible_label(window, label).count();
+
+    // When the sequence is closed, then its row shows the marker, with its
+    // name, and reads it out.
+    let closed = row_of(&sequence);
+    assert!(!closed.open);
+    assert_eq!(closed.inside_count, 1);
+    assert_eq!(closed.inside_label, "1 warning inside");
+    let label = format!("{} {}", closed.tag, closed.name);
+    let row = reveal(window, "Tag table", &label);
+    assert_eq!(marker("1 warning inside"), 1);
+    assert_eq!(
+        row.accessible_description().unwrap_or_default(),
+        "1 warning inside"
+    );
+    // No other row has one.
+    assert_eq!(
+        tag_rows(window)
+            .iter()
+            .filter(|row| row.inside_count > 0)
+            .count(),
+        1
+    );
+
+    // Open, the sequence has no marker; its closed item has it.
+    find(window, &format!("Expand {label}")).mock_single_click(PointerEventButton::Left);
+    slint::platform::update_timers_and_animations();
+    let rows = tag_rows(window);
+    let at = rows.iter().position(|row| row.tag == sequence).unwrap();
+    assert!(rows[at].open);
+    assert_eq!(rows[at].inside_count, 0);
+    assert_eq!(rows[at + 1].kind, TagRowKind::Item);
+    assert_eq!(rows[at + 1].inside_count, 1);
+    reveal(window, "Tag table", &format!("Item 1 of {sequence}"));
+    reveal(window, "Tag table", &label);
+    assert_eq!(marker("1 warning inside"), 1, "on the item only");
+
+    // Closed again, the marker is back.
+    find(window, &format!("Collapse {label}")).mock_single_click(PointerEventButton::Left);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(row_of(&sequence).inside_count, 1);
+    reveal(window, "Tag table", &label);
+    assert_eq!(marker("1 warning inside"), 1);
+
+    // When the reference is fixed, the marker goes.
+    let file = session.shown_file().expect("the plan is shown");
+    let (last, outer) = broken.split_last().unwrap();
+    let steps = outer
+        .iter()
+        .map(|tag| PathStep {
+            sequence: tag_number(tag),
+            item: 0,
+        })
+        .collect();
+    session
+        .apply(
+            CommandKind::SetValue,
+            vec![Edit::set_value(
+                file,
+                ElementPath::nested(steps, tag_number(last)),
+                good_uid,
+            )],
+            Source::User,
+        )
+        .expect("the edit applies");
+    slint::platform::update_timers_and_animations();
+    assert_eq!(session.compliance().unwrap().findings().count(), 0);
+    let fixed = row_of(&sequence);
+    assert_eq!(fixed.inside_count, 0);
+    assert!(fixed.inside_label.is_empty());
+    reveal(window, "Tag table", &label);
+    assert_eq!(marker("1 warning inside"), 0);
+
+    // And undone, it is back.
+    assert!(session.undo());
+    slint::platform::update_timers_and_animations();
+    assert_eq!(row_of(&sequence).inside_count, 1);
+    reveal(window, "Tag table", &label);
+    assert_eq!(marker("1 warning inside"), 1);
 }

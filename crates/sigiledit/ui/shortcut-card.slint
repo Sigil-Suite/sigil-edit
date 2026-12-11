@@ -1,0 +1,183 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The shortcut card of the 2D views (the Feature's View toolbar, context
+// menu and shortcut card; SE-69b): a small card over the bottom of the
+// viewports that leaves the rest of them free, with the tabs Mouse · Keys ·
+// Touch, a row per action of the input layer's list
+// (`sigiledit_model::graphics::shortcuts::rows`, never written here), and a
+// close button. It sits over the dark viewports, so it is drawn in the fixed
+// viewport colours and reads alike in both themes. Rust opens it (`?` or H
+// in a view, or a toolbar's ? button), cycles its tabs (`?` again, → and ←)
+// and closes it (Esc, or a click outside); its tabs and × are clicked here.
+//
+// Slint has no dialog role: like the app's other dialog cards, it is a
+// labelled group, *Keyboard and mouse shortcuts*.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+// One row of a tab: the action's name and how the tab's input gives it.
+export struct ShortcutRow {
+    name: string,
+    text: string,
+}
+
+// One tab of the card: its name, underlined in the accent when shown.
+component CardTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+
+    callback clicked();
+
+    width: label.preferred-width + 20px;
+    height: 28px;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.active;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.active || touch.has-hover ? Tokens.viewport-text : Tokens.viewport-muted;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    if root.active: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Tokens.viewport-accent;
+    }
+}
+
+export component ShortcutCard inherits Rectangle {
+    // The tab shown: 0 Mouse, 1 Keys, 2 Touch; and its rows.
+    in property <int> tab;
+    in property <[ShortcutRow]> rows;
+
+    // A tab was clicked; × was clicked.
+    callback select(int);
+    callback close();
+
+    background: Tokens.viewport-card;
+    border-color: Tokens.viewport-line;
+    border-width: 1px;
+    border-radius: 8px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.viewport-card-shadow;
+    accessible-role: groupbox;
+    accessible-label: "Keyboard and mouse shortcuts";
+
+    // Clicks on the card stay on it, never reaching the view under it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 8px;
+        padding-top: 4px;
+        padding-bottom: 8px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 4px;
+
+            HorizontalLayout {
+                spacing: 2px;
+                accessible-role: tab-list;
+                accessible-label: "Shortcut input";
+
+                for name[index] in ["Mouse", "Keys", "Touch"]: CardTab {
+                    text: name;
+                    active: index == root.tab;
+                    clicked => {
+                        root.select(index);
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            close := Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: 4px;
+                background: close-touch.has-hover ? Tokens.viewport-button-hover : transparent;
+                accessible-role: button;
+                accessible-label: "Close shortcuts";
+                accessible-action-default => {
+                    root.close();
+                }
+
+                close-touch := TouchArea {
+                    clicked => {
+                        root.close();
+                    }
+                }
+
+                Text {
+                    text: "×";
+                    color: Tokens.viewport-text;
+                    font-size: 16px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.viewport-line;
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            accessible-role: tab-panel;
+            accessible-label: ["Mouse", "Keys", "Touch"][root.tab];
+
+            VerticalLayout {
+                padding-right: 8px;
+                spacing: 2px;
+
+                for row in root.rows: HorizontalLayout {
+                    spacing: 12px;
+                    accessible-role: text;
+                    accessible-label: row.name + ": " + row.text;
+
+                    Text {
+                        width: 110px;
+                        text: row.name;
+                        color: Tokens.viewport-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        accessible-role: none;
+                    }
+
+                    Text {
+                        text: row.text;
+                        color: Tokens.viewport-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+    }
+}

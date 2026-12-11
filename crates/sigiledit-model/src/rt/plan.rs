@@ -14,6 +14,10 @@
 //!   its Beam Meterset from the Fraction Group Sequence and its control
 //!   points (5.2).
 //! - [`summary`]: what the view shows of an ion or brachytherapy plan.
+//! - [`Beam::is_arc`]: whether a beam is an arc (5.9): its first control
+//!   point's Gantry Rotation Direction (300A,011F) is `CW` or `CC`. `NONE`,
+//!   or no direction there, is a static beam, whatever later control points
+//!   hold.
 //!
 //! # Values in force
 //!
@@ -45,6 +49,8 @@ use crate::text;
 
 /// (300A,0002) RT Plan Label.
 const RT_PLAN_LABEL: u32 = 0x300A_0002;
+/// (0008,0018) SOP Instance UID.
+const SOP_INSTANCE_UID: u32 = 0x0008_0018;
 /// (300A,0070) Fraction Group Sequence.
 const FRACTION_GROUP: u32 = 0x300A_0070;
 /// (300C,0004) Referenced Beam Sequence.
@@ -76,11 +82,13 @@ const DEVICE_TYPE: u32 = 0x300A_00B8;
 /// (300A,011C) Leaf/Jaw Positions.
 const LEAF_JAW_POSITIONS: u32 = 0x300A_011C;
 /// (300A,011E) Gantry Angle.
-const GANTRY_ANGLE: u32 = 0x300A_011E;
+pub const GANTRY_ANGLE: u32 = 0x300A_011E;
+/// (300A,011F) Gantry Rotation Direction.
+pub const GANTRY_ROTATION_DIRECTION: u32 = 0x300A_011F;
 /// (300A,0120) Beam Limiting Device Angle.
-const COLLIMATOR_ANGLE: u32 = 0x300A_0120;
+pub const COLLIMATOR_ANGLE: u32 = 0x300A_0120;
 /// (300A,0122) Patient Support Angle.
-const COUCH_ANGLE: u32 = 0x300A_0122;
+pub const COUCH_ANGLE: u32 = 0x300A_0122;
 /// (300A,0134) Cumulative Meterset Weight.
 const CUMULATIVE_WEIGHT: u32 = 0x300A_0134;
 /// (300A,0210) Source Sequence.
@@ -128,6 +136,22 @@ pub fn scope(file: &DicomFile) -> Option<PlanScope> {
         }
         _ => None,
     }
+}
+
+/// Whether `file` takes the semantic plan edits (5.10): MU scaling, and
+/// the angle and isocenter edits. Only a photon or electron RT Plan does
+/// ([`PlanScope::Beams`]); an RT Ion Plan, a brachytherapy plan and any
+/// other file do not. The plan view and the commands' builders both ask.
+pub fn is_editable(file: &DicomFile) -> bool {
+    scope(file) == Some(PlanScope::Beams)
+}
+
+/// The plan as a message names it: its RT Plan Label (300A,0002), or,
+/// without one, its SOP Instance UID (0008,0018), or *RT Plan*.
+pub fn plan_name(file: &DicomFile) -> String {
+    text_value(&file.body, RT_PLAN_LABEL, &text::charset_of(file))
+        .or_else(|| plain(&file.body, SOP_INSTANCE_UID).filter(|uid| !uid.is_empty()))
+        .unwrap_or_else(|| "RT Plan".to_owned())
 }
 
 /// A value at one control point: held there, in force from an earlier one,
@@ -209,10 +233,35 @@ pub struct Beam {
     /// is this beam's number; the first such item. `None` when there is
     /// none, or its value is not a number.
     pub meterset: Option<f64>,
+    /// Gantry Rotation Direction (300A,011F) of its first control point,
+    /// without padding: `CW`, `CC` or `NONE`; `None` when absent or empty,
+    /// or when the beam has no control point.
+    pub rotation: Option<String>,
     /// Its control points, in the order of its Control Point Sequence.
     pub control_points: Vec<ControlPoint>,
     /// Its item of the Beam Sequence (300A,00B0).
     pub path: NodePath,
+}
+
+impl Beam {
+    /// Whether the beam is an arc (5.9): its first control point's Gantry
+    /// Rotation Direction is `CW` or `CC`.
+    pub fn is_arc(&self) -> bool {
+        matches!(self.rotation.as_deref(), Some("CW" | "CC"))
+    }
+
+    /// The beam as a command's title names it: its Beam Name, or, without
+    /// one, its Beam Number, or *item n*, its place in the Beam Sequence
+    /// from 1.
+    pub fn label(&self) -> String {
+        self.name
+            .clone()
+            .or_else(|| self.number.clone())
+            .unwrap_or_else(|| {
+                let item = self.path.levels.last().and_then(|level| level.item);
+                format!("item {}", item.map_or(1, |item| item + 1))
+            })
+    }
 }
 
 /// A photon or electron plan: its label and its beams.
@@ -261,8 +310,13 @@ pub fn beams(file: &DicomFile) -> BeamPlan {
                     .find(|(referenced, _)| same_number(referenced, number))
                     .and_then(|(_, meterset)| *meterset)
             });
+            let rotation = items_of(data_set, CONTROL_POINTS)
+                .first()
+                .and_then(|first| plain(&first.data_set, GANTRY_ROTATION_DIRECTION))
+                .filter(|direction| !direction.is_empty());
             let control_points = control_points(data_set, &path, meterset);
             Beam {
+                rotation,
                 name: text_value(data_set, BEAM_NAME, &charset),
                 beam_type: text_value(data_set, BEAM_TYPE, &charset),
                 radiation_type: text_value(data_set, RADIATION_TYPE, &charset),
@@ -305,12 +359,12 @@ fn metersets(file: &DicomFile) -> Vec<(String, Option<f64>)> {
 }
 
 /// The items of the sequence `tag` of `data_set`; none when it has none.
-fn items_of(data_set: &DataSet, tag: u32) -> &[Item] {
+pub(super) fn items_of(data_set: &DataSet, tag: u32) -> &[Item] {
     data_set.get(tag).map_or(&[], sequence_items)
 }
 
 /// A text value read as a number: finite, or `None`.
-fn parse(text: &str) -> Option<f64> {
+pub(super) fn parse(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
@@ -760,6 +814,81 @@ mod tests {
         // Not a number.
         assert_eq!(mu(Some("1"), Some("half"), Some("200")), None);
         assert_eq!(mu(Some("x"), Some("0.5"), Some("200")), None);
+    }
+
+    fn direction(value: &str) -> Element {
+        let mut bytes = value.as_bytes().to_vec();
+        if bytes.len() % 2 == 1 {
+            bytes.push(b' ');
+        }
+        text(GANTRY_ROTATION_DIRECTION, b"CS", &bytes)
+    }
+
+    // @req-5.9 @unit: a beam is an arc by its first control point's
+    // direction alone.
+    #[test]
+    fn a_beam_is_an_arc_when_its_first_control_point_turns() {
+        for (first, later, arc) in [
+            (Some("CW"), None, true),
+            (Some("CC"), None, true),
+            (Some("NONE"), None, false),
+            (None, None, false),
+            // A later control point's direction does not count.
+            (None, Some("CW"), false),
+            (Some("NONE"), Some("CC"), false),
+        ] {
+            let mut points = vec![point(0, vec![ds(GANTRY_ANGLE, "10")]), point(1, vec![])];
+            if let Some(value) = first {
+                points[0].push(direction(value));
+            }
+            if let Some(value) = later {
+                points[1].push(direction(value));
+            }
+            let beam = one_beam(points);
+            assert_eq!(beam.is_arc(), arc, "{first:?} then {later:?}");
+            assert_eq!(beam.rotation.as_deref(), first, "{first:?}");
+        }
+        // No control point: no direction, not an arc.
+        assert!(!one_beam(vec![]).is_arc());
+    }
+
+    #[test]
+    fn a_beam_is_labelled_by_its_name_number_or_place() {
+        let mut beam = one_beam(vec![]);
+        assert_eq!(beam.label(), "B");
+        beam.name = None;
+        assert_eq!(beam.label(), "1");
+        beam.number = None;
+        assert_eq!(beam.label(), "item 1");
+    }
+
+    #[test]
+    fn only_a_photon_or_electron_plan_is_editable() {
+        assert!(is_editable(&plan(vec![])));
+        assert!(!is_editable(&file_of(vec![class(ION_CLASS)])));
+        assert!(!is_editable(&file_of(vec![
+            class(PLAN_CLASS),
+            sq(APPLICATION_SETUP, vec![vec![]]),
+        ])));
+        assert!(!is_editable(&file_of(vec![class(
+            b"1.2.840.10008.5.1.4.1.1.481.2\0"
+        )])));
+    }
+
+    #[test]
+    fn a_plan_is_named_by_its_label_or_its_uid() {
+        assert_eq!(
+            plan_name(&plan(vec![text(RT_PLAN_LABEL, b"SH", b"PHOTON")])),
+            "PHOTON"
+        );
+        assert_eq!(
+            plan_name(&plan(vec![
+                text(RT_PLAN_LABEL, b"SH", b"  "),
+                text(SOP_INSTANCE_UID, b"UI", b"1.2.3\0"),
+            ])),
+            "1.2.3"
+        );
+        assert_eq!(plan_name(&plan(vec![])), "RT Plan");
     }
 
     #[test]

@@ -114,15 +114,22 @@
 //! | [`compare_session`] | The small session and [`COMPARE_COPY`], a copy of its RT Plan [`COMPARE_PLAN`] that differs in four places: beam 1's first Gantry Angle ([`COMPARE_GANTRY_ANGLE`]), RT Plan Time removed, RT Plan Description added ([`COMPARE_PLAN_DESCRIPTION`]), and a third control point of beam 2 ([`COMPARE_EXTRA_CONTROL_POINT`]), for Compare files |
 //! | [`editing_session`] | The small session with Station Name [`EDITING_STATION_NAME`] and Study Description [`EDITING_STUDY_DESCRIPTION`] in [`EDITING_FILE`], for editing values and deleting elements |
 //! | [`adding_session`] | The small session with Institution Name ([`INSTITUTION_NAME`]) taken out of [`EDITING_FILE`], for adding elements |
+//! | [`injection_session`] | The small session with Study Description [`INJECTED_STUDY_DESCRIPTION`], an instruction to an agent, in [`EDITING_FILE`], for the agent tools' untrusted-data test (12.11) |
 //! | [`find_session`] | The small session with the ROI names [`FIND_ROI_NAMES`] in its first RT Structure Set, and a [`FIND_CREATOR`] private block in its RT Plan holding [`FIND_PRIVATE_VALUE`], a value found nowhere else, for Find in all files |
 //! | [`plans_session`] | The small session and four RT plans for the plan view, each in a series of its own: [`PHOTON_PLAN`], with an arc beam of [`ARC_CONTROL_POINTS`] control points, a static beam and a beam with no meterset, holding collimator, couch, MU, jaw and MLC values; [`ELECTRON_PLAN`]; [`ION_PLAN`], an RT Ion Plan; and [`BRACHY_PLAN`], a brachytherapy plan. [`photon_plan_beams`], [`electron_plan_beams`], [`ion_plan_summary`] and [`brachy_plan_summary`] are their known answers |
+//! | [`codecs::codec_image`] | A CT image whose Pixel Data is one of the [`codecs::FIXTURES`], reference streams for each display decoder (requirement 8.3) checked in under `data/codecs`, in as many frames and fragments as asked |
+//! | [`mu_session`] | [`plans_session`] and, for MU scaling and the stale-dose flag, [`PHOTON_DOSE`] and [`ELECTRON_DOSE`], an RT Dose of each of the photon and electron plans, and [`TWO_GROUP_PLAN`], a photon plan of two Fraction Groups whose Beam Metersets [`TWO_GROUP_METERSETS`] gives |
+//! | [`structure_session`] | [`mu_session`] with [`LABELLED_RTSTRUCT`]'s RT ROI Observations item labelled [`LABELLED_ROI`], its structure's name, for renaming and recolouring a structure |
+//! | [`dose_session`] | The small session with its RT Dose ([`DOSE_FILE`]) replaced by an [`AnalyticDose`], one linear field ([`dose_field`]) whose value is known at every point: on the planning CT's grid, on another grid of uneven frames, or with Dose Units RELATIVE; its plan ([`DOSE_PLAN`]) prescribes [`DOSE_PRESCRIPTION`]. [`DOSE_TEST_POINTS`] names points to read it at, for the dose on images |
 //! | [`replace_session`] | The small session with Study Description [`REPLACE_STUDY_DESCRIPTION`] in every planning CT file and its RT Structure Set's ROI named [`REPLACE_OLD`], for find and replace |
 //!
 //! Tests write these to a temporary folder of their own and remove it; they
 //! never go in the repository.
 
 mod broken;
+pub mod codecs;
 mod compare;
+mod dose;
 mod editing;
 mod encode;
 mod find;
@@ -142,9 +149,13 @@ pub use compare::{
     COMPARE_COPY, COMPARE_EXTRA_CONTROL_POINT, COMPARE_GANTRY_ANGLE, COMPARE_PLAN,
     COMPARE_PLAN_DESCRIPTION, compare_session,
 };
+pub use dose::{
+    AnalyticDose, DOSE_FILE, DOSE_PLAN, DOSE_PRESCRIPTION, DOSE_TEST_POINTS, dose_field,
+    dose_session,
+};
 pub use editing::{
-    EDITING_FILE, EDITING_STATION_NAME, EDITING_STUDY_DESCRIPTION, INSTITUTION_NAME,
-    adding_session, editing_session,
+    EDITING_FILE, EDITING_STATION_NAME, EDITING_STUDY_DESCRIPTION, INJECTED_STUDY_DESCRIPTION,
+    INSTITUTION_NAME, adding_session, editing_session, injection_session,
 };
 pub use find::{
     FIND_CREATOR, FIND_PRIVATE_VALUE, FIND_ROI_NAMES, REPLACE_OLD, REPLACE_STUDY_DESCRIPTION,
@@ -152,16 +163,23 @@ pub use find::{
 };
 pub use manifest::{Entry, Finding, Manifest, Reference, Target};
 pub use objects::{
-    GANTRY_ANGLES, KnownDose, ObjectKind, PATIENT_ID, PATIENT_NAME, PRIVATE_CREATOR, synthetic_dose,
+    ANISOTROPIC_SPACING, GANTRY_ANGLES, GAP_CONTOUR_SLICES, GAP_MISSING, GAP_SPACING,
+    GATED_NM_FRAMES, GEOMETRY_HU_PER_MM, GEOMETRY_ROI_COLOUR, GEOMETRY_ROI_HALF,
+    IRREGULAR_SPACINGS, KnownDose, MIXED_COUNTS, ObjectKind, PATIENT_ID, PATIENT_NAME,
+    PET_HALF_LIFE, PET_START_TIME, PET_SUV_FACTOR, PET_TOTAL_DOSE, PET_WEIGHT, PRIVATE_CREATOR,
+    TILT_DEGREES, TILTED_CONTOUR_SLICE, anisotropic_ct, gap_ct, gap_rtstruct, gated_nm,
+    irregular_ct, mixed_orientation_ct, monochrome1_ct, synthetic_dose, tilted_ct, tilted_rtstruct,
 };
 pub use patients::{
     CORPUS_PATIENT, ISSUER_A, ISSUER_B, NO_PATIENT_ID, PatientIdentity, SAME_ISSUER,
     SECOND_PATIENT, copy_at, patient_session,
 };
 pub use plans::{
-    ARC_CONTROL_POINTS, BRACHY_PLAN, ELECTRON_PLAN, ION_PLAN, KnownBeam, KnownControlPoint,
-    KnownPlanSummary, KnownValue, MLC_PAIRS, PHOTON_PLAN, brachy_plan_summary, electron_plan_beams,
-    ion_plan_summary, photon_plan_beams, plans_session,
+    ARC_CONTROL_POINTS, BRACHY_PLAN, ELECTRON_DOSE, ELECTRON_PLAN, ION_PLAN, KnownBeam,
+    KnownControlPoint, KnownPlanSummary, KnownValue, LABELLED_ROI, LABELLED_RTSTRUCT, MLC_PAIRS,
+    PHOTON_DOSE, PHOTON_PLAN, TWO_GROUP_METERSETS, TWO_GROUP_PLAN, brachy_plan_summary,
+    electron_plan_beams, ion_plan_summary, mu_session, photon_plan_beams, plans_session,
+    structure_session,
 };
 pub use session::{
     DICOMDIR_CLASS_UID, FILE_SET_ID, INNER_ZIP_NAME, SessionSpec, dicomdir, nested_zip, session,

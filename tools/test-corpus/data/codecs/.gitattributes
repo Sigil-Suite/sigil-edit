@@ -1,0 +1,7 @@
+# The fixtures are compressed streams and raw samples: never convert their
+# line endings.
+*.jpg binary
+*.jls binary
+*.j2k binary
+*.rle binary
+*.ref binary

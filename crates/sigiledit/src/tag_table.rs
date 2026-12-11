@@ -16,7 +16,14 @@
 //! card (3.8) open: the card is listed as an entry of its own right after
 //! the row, so the virtualized list draws it directly under the row. A
 //! filter that hides the selected row hides its card, which shows again
-//! when the row does.
+//! when the row does. A click on a row below an open card leaves that card
+//! on screen for the double-click interval, so the rows do not move under
+//! the second click of a double-click.
+//!
+//! The model is changed in place, entry by entry, except for another file
+//! or filter: a row on screen keeps its instance while a card or an editor
+//! opens or closes, as the window counts the clicks of a double-click only
+//! on one instance.
 //!
 //! A row whose element has a pending edit (4.3) carries the value as on
 //! disk, so it reads *old → new* on the warning background; a value written
@@ -45,7 +52,10 @@
 //! The compliance checks' results (13.0, 13.2), when they are of the
 //! workspace as it is now, give each row whose element breaks a rule its
 //! warning, and list each required attribute the file lacks where it would
-//! be, reading *(missing)*. Such a row can be selected and has an info card,
+//! be, reading *(missing)*. A closed sequence or item, the filter's
+//! included, carries the number of warnings below it, at any depth, for its
+//! marker, *3 warnings inside*; it has none while open, as they are then
+//! listed. A row reading *(missing)* can be selected and has an info card,
 //! but no editor. Results of an older revision are not drawn, as their
 //! paths may no longer match the file. The card lists, beside the rules its
 //! element breaks, the Fix of each warning whose fix is clear, and "Fix all
@@ -124,6 +134,11 @@ pub struct TagTableState {
     selected: Option<NodePath>,
     /// Whether the selected row's info card is open.
     card_open: bool,
+    /// A row whose card stays on screen though another row was clicked
+    /// below it: until the double-click interval has passed, so a second
+    /// click lands on the row the first one did (see [`Self::click`]).
+    /// While set, its card is listed in place of the selected row's.
+    closing: Option<NodePath>,
     /// The card on screen: the selected row's, while it is open and the row
     /// is listed.
     card: Option<TagCard>,
@@ -140,6 +155,9 @@ pub struct TagTableState {
     /// The latest compliance results; drawn only while they are of the
     /// workspace's revision.
     results: Option<Rc<Results>>,
+    /// Whether the next refresh lists the rows afresh, as for another file
+    /// or another filter, rather than changing only what differs.
+    relist: bool,
     model: Rc<VecModel<TagTableRow>>,
 }
 
@@ -151,6 +169,7 @@ impl Default for TagTableState {
             entries: Vec::new(),
             selected: None,
             card_open: false,
+            closing: None,
             card: None,
             card_fixes: Vec::new(),
             filter: None,
@@ -158,6 +177,7 @@ impl Default for TagTableState {
             editing: None,
             deepest: 0,
             results: None,
+            relist: false,
             model: Rc::new(VecModel::default()),
         }
     }
@@ -189,7 +209,9 @@ impl TagTableState {
         if changed {
             self.selected = None;
             self.card_open = false;
+            self.closing = None;
             self.editing = None;
+            self.relist = true;
         }
         self.refresh(workspace);
         changed
@@ -206,6 +228,8 @@ impl TagTableState {
         }
         self.filter = filter;
         self.editing = None;
+        self.closing = None;
+        self.relist = true;
         self.refresh(workspace);
         true
     }
@@ -248,6 +272,14 @@ impl TagTableState {
     /// opens if `auto_open` (*Auto-open info*); a click on the selected row
     /// closes its card, or opens it again. An item has no card: a click
     /// selects it and closes any card.
+    ///
+    /// A click on another row below an open card selects it at once, but
+    /// leaves that card on screen, and opens none, until
+    /// [`Self::settle_card`] or the next thing done in the table: closing
+    /// it now would move the clicked row up by the card's height, and the
+    /// second click of a double-click would land on another row (Bug 709).
+    /// The caller settles the card once the double-click interval has
+    /// passed, while [`Self::card_closing`] says one stays.
     pub fn click(&mut self, workspace: &Workspace, index: usize, auto_open: bool) {
         let Some(path) = self.path_at(index) else {
             return;
@@ -258,13 +290,41 @@ impl TagTableState {
             }
             self.editing = None;
         }
+        let card_above = self
+            .entries
+            .iter()
+            .position(|entry| *entry == Entry::Card)
+            .is_some_and(|card| card < index);
+        // The row whose card is on screen: one left there by an earlier
+        // click, or the selected row's.
+        let on_screen = self.closing.take().or_else(|| self.selected.clone());
         if self.selected.as_ref() == Some(&path) {
             self.card_open = !self.card_open && !path.is_item();
         } else {
             self.card_open = auto_open && !path.is_item();
+            if card_above {
+                self.closing = on_screen;
+            }
             self.selected = Some(path);
         }
         self.refresh(workspace);
+    }
+
+    /// Whether a card stays on screen after a click on a row below it,
+    /// until [`Self::settle_card`].
+    pub fn card_closing(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    /// The double-click interval has passed since a click on a row below
+    /// an open card: closes that card, and opens the selected row's if
+    /// the click opened it. Returns whether anything changed.
+    pub fn settle_card(&mut self, workspace: &Workspace) -> bool {
+        if self.closing.take().is_none() {
+            return false;
+        }
+        self.refresh(workspace);
+        true
     }
 
     /// A double-click on row `index`: selects it and opens its info card,
@@ -277,6 +337,7 @@ impl TagTableState {
             return;
         }
         self.editing = None;
+        self.closing = None;
         self.card_open = !path.is_item();
         self.selected = Some(path);
         self.refresh(workspace);
@@ -289,10 +350,13 @@ impl TagTableState {
         let Some(path) = self.path_at(index) else {
             return false;
         };
+        let settled = self.closing.take().is_some();
         if self.selected.as_ref() != Some(&path) {
             self.editing = None;
             self.card_open = false;
             self.selected = Some(path);
+            self.refresh(workspace);
+        } else if settled {
             self.refresh(workspace);
         }
         true
@@ -303,6 +367,7 @@ impl TagTableState {
     pub fn clear_selection(&mut self, workspace: &Workspace) {
         self.selected = None;
         self.card_open = false;
+        self.closing = None;
         self.editing = None;
         self.refresh(workspace);
     }
@@ -323,8 +388,30 @@ impl TagTableState {
         };
         self.editing = Some(ValueEditor::start(target, node));
         self.card_open = false;
+        self.closing = None;
         self.refresh(workspace);
         true
+    }
+
+    /// Why the value of row `index` cannot be edited in place, as the status
+    /// bar says after a double-click on its Value cell: `None` when it can
+    /// be, or when the entry is no row to act on (the card, the editor, a
+    /// deleted element's row).
+    pub fn why_not_editable(&self, workspace: &Workspace, index: usize) -> Option<String> {
+        let id = self.shown?;
+        let entry = self.entries.get(index)?;
+        let row = self.model.row_data(index)?;
+        let what = if row.kind == UiRowKind::Item {
+            row.item_label.to_string()
+        } else {
+            format!("{} {}", row.tag, row.name)
+        };
+        let reason = match entry {
+            Entry::Missing(_) => "The file lacks it: add it first".to_owned(),
+            Entry::Row(path) => workspace.edit_target(id, path).err()?.to_string(),
+            Entry::Deleted | Entry::Card | Entry::Editor => return None,
+        };
+        Some(format!("{what} cannot be edited in place. {reason}."))
     }
 
     /// The value being edited, if any.
@@ -444,6 +531,7 @@ impl TagTableState {
         if self.shown != Some(file) {
             return;
         }
+        self.closing = None;
         if let Some(selected) = self.selected.take() {
             self.selected = Some(shifted(selected, part, levels, index));
         }
@@ -465,6 +553,7 @@ impl TagTableState {
         if self.shown != Some(file) {
             return;
         }
+        self.closing = None;
         if let Some(selected) = self.selected.take() {
             self.selected =
                 Some(item_shifted(selected, sequence, shift).unwrap_or(sequence.clone()));
@@ -543,6 +632,7 @@ impl TagTableState {
         }
         self.selected = Some(path.clone());
         self.card_open = false;
+        self.closing = None;
         self.refresh(workspace);
         self.entries.iter().position(|entry| match entry {
             Entry::Row(row) | Entry::Missing(row) => row == path,
@@ -585,6 +675,7 @@ impl TagTableState {
             return;
         };
         self.expansions.entry(id).or_default().toggle(&path);
+        self.closing = None;
         self.refresh(workspace);
     }
 
@@ -599,6 +690,7 @@ impl TagTableState {
             .entry(open.id)
             .or_default()
             .expand_all(&open.file);
+        self.closing = None;
         self.refresh(workspace);
     }
 
@@ -609,6 +701,7 @@ impl TagTableState {
             return;
         };
         self.expansions.entry(id).or_default().collapse_all();
+        self.closing = None;
         self.refresh(workspace);
     }
 
@@ -621,6 +714,7 @@ impl TagTableState {
         self.deepest = 0;
         let Some(open) = self.shown.and_then(|id| workspace.get(id)) else {
             self.entries.clear();
+            self.relist = false;
             self.model.set_vec(Vec::new());
             return;
         };
@@ -641,10 +735,11 @@ impl TagTableState {
             }
         } else if let Some(results) = &results {
             // The filter lists no missing rows, but its rows keep their
-            // warnings.
+            // warnings, and a closed sequence the count of those below it.
             for row in rows.iter_mut().filter(|row| row.kind != TagRowKind::Item) {
                 row.issue = RowIssue::of(&results.findings_at(open.id, &row.path));
             }
+            tags::mark_inside(&mut rows, open.id, results);
         }
         // An edit whose row is no longer listed ends.
         if let Some(editor) = &self.editing
@@ -660,7 +755,7 @@ impl TagTableState {
             .map(|row| row.depth)
             .max()
             .unwrap_or(0);
-        self.entries.clear();
+        let listed = std::mem::take(&mut self.entries);
         let mut items: Vec<TagTableRow> = Vec::with_capacity(rows.len() + 1);
         for row in rows {
             if row.deleted {
@@ -674,7 +769,13 @@ impl TagTableState {
                 .editing
                 .as_ref()
                 .filter(|editor| *editor.node() == row.path);
-            let card = if selected && self.card_open && editor.is_none() {
+            // The card left on screen by a click below it, or else the
+            // selected row's, while open.
+            let card_here = match &self.closing {
+                Some(closing) => *closing == row.path,
+                None => selected && self.card_open,
+            };
+            let card = if card_here && editor.is_none() {
                 let findings: Vec<&Finding> = match results.as_deref() {
                     Some(results) if row.missing => missing_findings(results, open.id, &row.path),
                     Some(results) => results.findings_at(open.id, &row.path),
@@ -735,8 +836,125 @@ impl TagTableState {
                 self.card = Some(card);
             }
         }
-        self.model.set_vec(items);
+        if std::mem::take(&mut self.relist) {
+            self.model.set_vec(items);
+        } else {
+            update_in_place(&self.model, &listed, &self.entries, items);
+        }
     }
+}
+
+/// The most cells [`update_in_place`] compares the changed part of the
+/// list in, past which it lists every row afresh.
+const MOST_COMPARED: usize = 1 << 18;
+
+/// Makes `model`, listing `listed`, hold `items`, listing `entries`. Only
+/// what changed is changed, so the rows that stay keep their instances on
+/// screen: the window counts the clicks of a double-click only on one
+/// instance, and a row built again between the two clicks takes the second
+/// for a first (Bug 752). Entries are matched by what they show: a card or
+/// an editor opening or closing is that one entry inserted or removed, and
+/// a row whose data changed, its index included, is updated in place.
+fn update_in_place(
+    model: &VecModel<TagTableRow>,
+    listed: &[Entry],
+    entries: &[Entry],
+    items: Vec<TagTableRow>,
+) {
+    if model.row_count() != listed.len() || items.len() != entries.len() {
+        model.set_vec(items);
+        return;
+    }
+    // What starts and ends the two lists the same is kept; the part
+    // between is matched by its longest common run of entries.
+    let prefix = listed
+        .iter()
+        .zip(entries)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = listed[prefix..]
+        .iter()
+        .rev()
+        .zip(entries[prefix..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let old = &listed[prefix..listed.len() - suffix];
+    let new = &entries[prefix..entries.len() - suffix];
+    if old.len().saturating_mul(new.len()) > MOST_COMPARED {
+        model.set_vec(items);
+        return;
+    }
+    let mut steps = Vec::with_capacity(listed.len().max(entries.len()));
+    steps.extend(std::iter::repeat_n(Step::Keep, prefix));
+    steps.extend(matched(old, new));
+    steps.extend(std::iter::repeat_n(Step::Keep, suffix));
+
+    let mut at = 0;
+    let mut items = items.into_iter();
+    for step in steps {
+        match step {
+            Step::Keep => {
+                let item = items.next().unwrap_or_default();
+                if model.row_data(at).as_ref() != Some(&item) {
+                    model.set_row_data(at, item);
+                }
+                at += 1;
+            }
+            Step::Remove => {
+                model.remove(at);
+            }
+            Step::Insert => {
+                model.insert(at, items.next().unwrap_or_default());
+                at += 1;
+            }
+        }
+    }
+}
+
+/// One step from the entries listed to the new ones, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The next entry stays, its data updated.
+    Keep,
+    /// The next entry listed goes.
+    Remove,
+    /// The next new entry comes.
+    Insert,
+}
+
+/// The steps from `old` to `new` that keep their longest common run.
+fn matched(old: &[Entry], new: &[Entry]) -> Vec<Step> {
+    let (n, m) = (old.len(), new.len());
+    // `longest[i * (m + 1) + j]`: the longest common run of `old[i..]` and
+    // `new[j..]`.
+    let mut longest = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            longest[i * (m + 1) + j] = if old[i] == new[j] {
+                longest[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                longest[(i + 1) * (m + 1) + j].max(longest[i * (m + 1) + j + 1])
+            };
+        }
+    }
+    let mut steps = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && old[i] == new[j] {
+            steps.push(Step::Keep);
+            i += 1;
+            j += 1;
+        } else if j == m
+            || (i < n && longest[(i + 1) * (m + 1) + j] >= longest[i * (m + 1) + j + 1])
+        {
+            steps.push(Step::Remove);
+            i += 1;
+        } else {
+            steps.push(Step::Insert);
+            j += 1;
+        }
+    }
+    steps
 }
 
 /// The fixes of `findings`, warnings of `file` on one card, in their order:
@@ -881,6 +1099,18 @@ fn ui_row(
             .unwrap_or_default()
             .into(),
         missing: row.missing,
+        inside_count: row.inside as i32,
+        inside_label: inside_label(row.inside).into(),
+    }
+}
+
+/// What the marker of a closed sequence or item with `count` warnings
+/// below it says: *1 warning inside*, *3 warnings inside*; empty for none.
+fn inside_label(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "1 warning inside".to_owned(),
+        n => format!("{n} warnings inside"),
     }
 }
 
@@ -1422,8 +1652,10 @@ mod tests {
         }
     }
 
-    /// Clicks the row labelled `label`, scrolling to it.
+    /// Clicks the row labelled `label`, scrolling to it, after the
+    /// double-click interval, so two clicks in a row are not a double-click.
     fn click_row(window: &AppWindow, label: &str) {
+        settle();
         reveal(window, label).mock_single_click(PointerEventButton::Left);
         slint::platform::update_timers_and_animations();
     }
@@ -1533,8 +1765,12 @@ mod tests {
             .position(|r| r.item_label == "Item 1 of (300A,0111)")
             .unwrap();
         window.invoke_tag_row_clicked(item as i32);
+        // The card above it stays for the double-click interval, then
+        // closes: the item is one row up.
+        assert!(rows(window)[item].selected);
+        assert_eq!(cards(window).len(), 1);
+        settle();
         assert!(cards(window).is_empty());
-        // The card above it closed: the item is one row up.
         let item = item - 1;
         assert!(rows(window)[item].selected);
         window.invoke_tag_row_clicked(item as i32);
@@ -2274,6 +2510,49 @@ mod tests {
         slint::platform::update_timers_and_animations();
     }
 
+    /// Double-clicks at `position` in the window, as the mouse does: two
+    /// presses 40 ms apart, well inside the double-click interval.
+    fn double_click_at(window: &AppWindow, position: LogicalPosition) {
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        for _ in 0..2 {
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            // The first click's effects are drawn before the second press,
+            // as they are on screen.
+            slint::platform::update_timers_and_animations();
+        }
+    }
+
+    /// A point inside the Value cell of the row labelled `label`, scrolled
+    /// into view: a third of the way across the header's Value, and no more
+    /// than 24 px in, clear of the scroll bar; halfway down the row.
+    fn value_cell(window: &AppWindow, label: &str) -> LogicalPosition {
+        let row = reveal(window, label);
+        let (at, size) = (row.absolute_position(), row.size());
+        let value = find_in(&find(window, "Tag table"), "Value");
+        let x = value.absolute_position().x + (value.size().width / 3.0).min(24.0);
+        LogicalPosition::new(x, at.y + size.height / 2.0)
+    }
+
+    /// A point on the *Tag · Name* cell of the row labelled `label`,
+    /// scrolled into view: on its tag, halfway down the row.
+    fn name_cell(window: &AppWindow, label: &str) -> LogicalPosition {
+        let row = reveal(window, label);
+        let tag = label.split(' ').next().unwrap();
+        let tag = find_in(&row, tag);
+        let (at, size) = (tag.absolute_position(), tag.size());
+        LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+    }
+
     /// Counts the window's `layout-changed`, which saves the settings.
     fn count_layout_changes(window: &AppWindow) -> Rc<std::cell::Cell<usize>> {
         let changes = Rc::new(std::cell::Cell::new(0));
@@ -2851,6 +3130,7 @@ mod tests {
             .position(|row| row.tag == "(0010,0010)")
             .unwrap();
         state.click(&workspace, name, true);
+        assert!(state.settle_card(&workspace), "the card above closes");
         assert_eq!(
             state.card().unwrap().compliance_lines(),
             ["No issues under DICOM 2026c"]
@@ -2879,6 +3159,121 @@ mod tests {
             state.card().unwrap().compliance_lines(),
             ["Not checked yet"]
         );
+    }
+
+    // @req-13.2 @unit: a closed sequence and a closed item carry the
+    // number of warnings below them and what their marker says; open, they
+    // carry none, and closed again, the count is back.
+    #[test]
+    fn a_closed_sequence_carries_the_warnings_inside() {
+        // The plan alone: its references to the structure set are broken.
+        let workspace = corpus_workspace("broken/unresolved_reference/rtplan.dcm");
+        let id = FileId(0);
+        let mut state = TagTableState::new();
+        state.show(&workspace, Some(id));
+        let listed = |state: &TagTableState| -> Vec<TagTableRow> { state.model.iter().collect() };
+        let at = |state: &TagTableState, tag: &str| {
+            listed(state).iter().position(|row| row.tag == tag).unwrap()
+        };
+        // Not checked yet: no marker.
+        assert!(listed(&state).iter().all(|row| row.inside_count == 0));
+
+        let results = Rc::new(sigiledit_model::check(
+            &workspace,
+            &sigiledit_model::CheckOptions::default(),
+        ));
+        state.set_results(&workspace, Some(results.clone()));
+        let structure_set = at(&state, "(300C,0060)");
+        let row = &listed(&state)[structure_set];
+        let path = sigiledit_model::NodePath::top(
+            sigiledit_model::Part::Body,
+            workspace
+                .get(id)
+                .unwrap()
+                .file
+                .body
+                .elements
+                .iter()
+                .position(|e| e.tag == 0x300C_0060)
+                .unwrap(),
+            0x300C_0060,
+        );
+        let expected = results.findings_inside(id, &path);
+        assert!(expected >= 1, "a broken reference inside");
+        assert!(!row.open && row.has_caret);
+        assert_eq!(row.inside_count as usize, expected);
+        assert_eq!(row.inside_label, inside_label(expected));
+        assert!(row.issue_label.is_empty(), "its own warnings are its own");
+        // Elements never carry one.
+        assert!(
+            listed(&state)
+                .iter()
+                .filter(|row| row.kind == UiRowKind::Element)
+                .all(|row| row.inside_count == 0 && row.inside_label.is_empty())
+        );
+
+        // Open, the sequence has none; its closed item has them.
+        state.toggle(&workspace, structure_set);
+        let rows = listed(&state);
+        assert_eq!(rows[structure_set].inside_count, 0);
+        assert!(rows[structure_set].inside_label.is_empty());
+        let item = &rows[structure_set + 1];
+        assert_eq!(item.kind, UiRowKind::Item);
+        assert!(!item.open);
+        assert_eq!(item.inside_count as usize, expected);
+
+        // The item open too: the broken reference shows on its own row.
+        state.toggle(&workspace, structure_set + 1);
+        let rows = listed(&state);
+        assert!(rows.iter().all(|row| row.inside_count == 0));
+        assert!(
+            rows.iter()
+                .any(|row| row.tag == "(0008,1155)" && row.issue_label == "Broken reference")
+        );
+
+        // Closed again, the marker is back.
+        state.toggle(&workspace, structure_set);
+        assert_eq!(
+            listed(&state)[structure_set].inside_count as usize,
+            expected
+        );
+    }
+
+    // @req-13.2 @req-3.3 @unit: the *Search tags* filter lists a matching
+    // sequence closed and without its items; it still carries the warnings
+    // inside.
+    #[test]
+    fn a_filtered_closed_sequence_carries_the_warnings_inside() {
+        let workspace = corpus_workspace("broken/unresolved_reference/rtplan.dcm");
+        let id = FileId(0);
+        let mut state = TagTableState::new();
+        state.show(&workspace, Some(id));
+        let results = Rc::new(sigiledit_model::check(
+            &workspace,
+            &sigiledit_model::CheckOptions::default(),
+        ));
+        state.set_results(&workspace, Some(results));
+        let unfiltered: Vec<TagTableRow> = state.model.iter().collect();
+        let count = unfiltered
+            .iter()
+            .find(|row| row.tag == "(300C,0060)")
+            .unwrap()
+            .inside_count;
+        assert!(count >= 1);
+
+        assert!(state.set_filter(&workspace, "300C,0060"));
+        let rows: Vec<TagTableRow> = state.model.iter().collect();
+        assert_eq!(rows.len(), 1, "the sequence alone, closed");
+        assert!(!rows[0].open);
+        assert_eq!(rows[0].inside_count, count);
+        assert_eq!(rows[0].inside_label, inside_label(count as usize));
+    }
+
+    #[test]
+    fn the_marker_says_how_many_warnings_are_inside() {
+        assert_eq!(inside_label(0), "");
+        assert_eq!(inside_label(1), "1 warning inside");
+        assert_eq!(inside_label(3), "3 warnings inside");
     }
 
     // @req-13.2 @unit: the card of a missing Type 2 attribute draws its
@@ -2968,5 +3363,342 @@ mod tests {
         // Another file's change changes nothing shown.
         table.item_changed(FileId(999), &beams, ItemShift::Inserted(0));
         assert_eq!(table.selected(), Some(&beams));
+    }
+
+    /// Lets the double-click interval pass, so a card left on screen by a
+    /// click on a row below it closes.
+    fn settle() {
+        i_slint_backend_testing::mock_elapsed_time(
+            crate::session::CARD_CLOSE_DELAY + std::time::Duration::from_millis(100),
+        );
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The label of the first row with `tag`: its tag and name.
+    fn label_of(window: &AppWindow, tag: &str) -> String {
+        let row = row_of(window, tag);
+        format!("{} {}", row.tag, row.name)
+    }
+
+    /// Double-clicks the Value cell of the row with `tag`, as the mouse
+    /// does, and checks that it edits that row's value: its field shows
+    /// over it, and nothing else changed.
+    fn assert_value_double_click_edits(session: &crate::Session, tag: &str, context: &str) {
+        let window = session.window();
+        let label = label_of(window, tag);
+        let at = value_cell(window, &label);
+        double_click_at(window, at);
+        assert!(
+            session.editing().is_some(),
+            "{context}: no edit started, double-clicked at {at:?}, the table at {:?} {:?}",
+            find(window, "Tag table").absolute_position(),
+            find(window, "Tag table").size()
+        );
+        let index = usize::try_from(window.get_tag_editing_index())
+            .unwrap_or_else(|_| panic!("{context}: no field"));
+        assert_eq!(rows(window)[index].tag, tag, "{context}");
+        assert!(rows(window)[index].editing, "{context}");
+        assert!(exists(window, &format!("Value of {label}")), "{context}");
+        assert!(cards(window).is_empty(), "{context}: the card closed");
+        assert!(session.workspace().pending().is_empty(), "{context}");
+        assert_eq!(window.get_tag_note(), "", "{context}");
+        window.invoke_value_cancel();
+        settle();
+    }
+
+    // Bug 752: a double-click on a Value cell, as the mouse does it, edits
+    // the value, with *Auto-open info* on and off, the row's card open or
+    // closed, another row's card open above it, at depth, and with the
+    // columns resized.
+    #[test]
+    fn a_double_click_on_a_value_cell_edits_it() {
+        let dir = tag_tree_dir("edit-double-click");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        select(window, "ct-001.dcm, 1 of 3");
+        const SOP_INSTANCE: &str = "(0002,0003)";
+        const TRANSFER: &str = "(0002,0010)";
+
+        for auto_open in [true, false] {
+            window.set_auto_open_info(auto_open);
+            let context = |case: &str| format!("auto-open {auto_open}: {case}");
+
+            // Nothing selected, no card.
+            assert_value_double_click_edits(&session, SOP_INSTANCE, &context("no card"));
+
+            // The row's own card open.
+            let label = label_of(window, SOP_INSTANCE);
+            let index = index_of(window, SOP_INSTANCE);
+            window.invoke_tag_row_double_clicked(index as i32);
+            assert_eq!(cards(window), [index + 1]);
+            assert_value_double_click_edits(&session, SOP_INSTANCE, &context("its card open"));
+
+            // Selected, its card closed.
+            click_row(window, &label);
+            if !cards(window).is_empty() {
+                click_row(window, &label);
+            }
+            assert!(cards(window).is_empty() && rows(window)[index].selected);
+            assert_value_double_click_edits(&session, SOP_INSTANCE, &context("its card closed"));
+
+            // Another row's card open above it.
+            let above = index_of(window, "(0002,0002)");
+            window.invoke_tag_row_double_clicked(above as i32);
+            assert_eq!(cards(window), [above + 1]);
+            assert_value_double_click_edits(&session, TRANSFER, &context("a card above"));
+
+            // Patient's Name, further down.
+            assert_value_double_click_edits(&session, "(0010,0010)", &context("Patient's Name"));
+            scroll(window, 10_000.0);
+        }
+
+        // With the Tag · Name column wider and Length narrower.
+        window.set_auto_open_info(true);
+        scroll(window, 10_000.0);
+        drag_border(window, "Resize the Tag · Name column", 60.0);
+        drag_border(window, "Resize the Length column", -20.0);
+        assert_value_double_click_edits(&session, SOP_INSTANCE, "columns resized");
+        drag_border(window, "Resize the Tag · Name column", -100.0);
+        assert_value_double_click_edits(&session, TRANSFER, "Tag · Name narrower");
+    }
+
+    // Bug 752: at depth 4, with the card of a row above it open.
+    #[test]
+    fn a_double_click_on_a_value_cell_edits_it_at_depth() {
+        let dir = tag_tree_dir("edit-double-click-depth");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        plan_with_gantry(&session);
+        let gantry = index_of(window, "(300A,011E)");
+        assert_eq!(rows(window)[gantry].depth, 4);
+        assert_value_double_click_edits(&session, "(300A,011E)", "depth 4");
+
+        drag_border(window, "Resize the Tag · Name column", 40.0);
+        click_row(window, "(300A,0110) Number of Control Points");
+        assert_eq!(cards(window).len(), 1);
+        assert_value_double_click_edits(&session, "(300A,011E)", "depth 4, a card above");
+    }
+
+    // Bug 752: a double-click on the Value cell of a row that cannot be
+    // edited in place says why in the status bar, and edits nothing.
+    #[test]
+    fn a_double_click_on_a_value_that_cannot_be_edited_says_why() {
+        let dir = tag_tree_dir("edit-double-click-refused");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        select(window, "ct-001.dcm, 1 of 3");
+        window.invoke_expand_all_sequences();
+        slint::platform::update_timers_and_animations();
+
+        // A sequence, and an OB value.
+        for (tag, reason) in [
+            ("(0029,1010)", "A sequence has no value of its own."),
+            ("(0028,2000)", "The value has no text form."),
+        ] {
+            let label = label_of(window, tag);
+            let listed = |window: &AppWindow| {
+                rows(window)
+                    .iter()
+                    .filter(|r| r.kind != UiRowKind::Card)
+                    .count()
+            };
+            let before = listed(window);
+            double_click_at(window, value_cell(window, &label));
+            assert!(session.editing().is_none(), "{tag}: no edit");
+            assert_eq!(window.get_tag_editing_index(), -1, "{tag}");
+            let note = window.get_tag_note();
+            assert_eq!(note, format!("{label} cannot be edited in place. {reason}"));
+            // The two clicks select the row, and open and close its card,
+            // as they do anywhere on it: nothing else changes.
+            let at = index_of(window, tag);
+            assert!(rows(window)[at].selected, "{tag}");
+            assert!(cards(window).is_empty(), "{tag}: no card");
+            assert_eq!(listed(window), before, "{tag}");
+            assert!(session.workspace().pending().is_empty());
+            // Only in the Tags view, and until the table changes.
+            window.set_main_view(crate::ui::MainView::Find);
+            assert!(!exists(window, &note));
+            window.set_main_view(crate::ui::MainView::Tags);
+            assert!(exists(window, &note));
+            click_row(window, &label);
+            assert_eq!(window.get_tag_note(), "");
+        }
+        // An editable row says nothing.
+        scroll(window, 10_000.0);
+        assert_value_double_click_edits(&session, "(0010,0010)", "an editable row");
+    }
+
+    // A double-click elsewhere on a row, as the mouse does it, opens its
+    // card, with *Auto-open info* on and off.
+    #[test]
+    fn a_double_click_elsewhere_on_a_row_opens_its_card() {
+        let dir = tag_tree_dir("card-double-click");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        select(window, "ct-001.dcm, 1 of 3");
+        for auto_open in [true, false] {
+            window.set_auto_open_info(auto_open);
+            for tag in ["(0002,0003)", "(0002,0010)"] {
+                let label = label_of(window, tag);
+                double_click_at(window, name_cell(window, &label));
+                let at = index_of(window, tag);
+                assert_eq!(cards(window), [at + 1], "auto-open {auto_open}: {tag}");
+                assert!(rows(window)[at].selected);
+                assert!(session.editing().is_none());
+                settle();
+                assert_eq!(cards(window), [at + 1], "auto-open {auto_open}: {tag}");
+            }
+            window.invoke_tag_row_clicked(index_of(window, "(0002,0010)") as i32);
+        }
+    }
+
+    // Bug 709: with *Auto-open info* off and a row's card open, a
+    // double-click on a row below it opens the card on that row.
+    #[test]
+    fn a_double_click_below_an_open_card_opens_the_card_on_that_row() {
+        let dir = tag_tree_dir("card-double-click-below");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        select(window, "ct-001.dcm, 1 of 3");
+        window.set_auto_open_info(false);
+        let a = index_of(window, "(0002,0002)");
+        window.invoke_tag_row_double_clicked(a as i32);
+        assert_eq!(cards(window), [a + 1]);
+        assert_eq!(window.get_tag_card().name, "Media Storage SOP Class UID");
+
+        let b = label_of(window, "(0002,0010)");
+        double_click_at(window, name_cell(window, &b));
+        let at = index_of(window, "(0002,0010)");
+        assert_eq!(cards(window), [at + 1], "one card, right after the row");
+        let all = rows(window);
+        assert!(all[at].selected);
+        assert_eq!(all.iter().filter(|r| r.selected).count(), 1);
+        assert_eq!(window.get_tag_card().name, "Transfer Syntax UID");
+        settle();
+        assert_eq!(cards(window), [at + 1]);
+    }
+
+    // Bug 709: a single click on a row below an open card selects it at
+    // once, and the card closes once the double-click interval has passed.
+    #[test]
+    fn a_click_below_an_open_card_closes_it_after_the_double_click_interval() {
+        let dir = tag_tree_dir("card-click-below");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        select(window, "ct-001.dcm, 1 of 3");
+        for auto_open in [false, true] {
+            window.set_auto_open_info(auto_open);
+            let a = index_of(window, "(0002,0002)");
+            window.invoke_tag_row_double_clicked(a as i32);
+            assert_eq!(cards(window), [a + 1]);
+
+            let b = label_of(window, "(0002,0010)");
+            reveal(window, &b).mock_single_click(PointerEventButton::Left);
+            // Selected at once, the card above still on screen, so the row
+            // has not moved.
+            let at = index_of(window, "(0002,0010)");
+            let all = rows(window);
+            assert!(
+                all[at].selected && !all[a].selected,
+                "auto-open {auto_open}"
+            );
+            assert_eq!(cards(window), [a + 1], "auto-open {auto_open}");
+            assert_eq!(window.get_tag_card().name, "Media Storage SOP Class UID");
+
+            settle();
+            let at = index_of(window, "(0002,0010)");
+            assert!(rows(window)[at].selected);
+            if auto_open {
+                assert_eq!(cards(window), [at + 1], "auto-open opens its own");
+                assert_eq!(window.get_tag_card().name, "Transfer Syntax UID");
+            } else {
+                assert!(cards(window).is_empty());
+                assert_eq!(window.get_tag_card().name, "");
+            }
+            window.invoke_tag_row_clicked(at as i32);
+            settle();
+        }
+    }
+
+    /// A model listing `entries`, each row's value naming its entry.
+    fn listed_model(entries: &[Entry]) -> (VecModel<TagTableRow>, Vec<TagTableRow>) {
+        let items: Vec<TagTableRow> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| TagTableRow {
+                index: index as i32,
+                value: format!("{entry:?}").into(),
+                ..TagTableRow::default()
+            })
+            .collect();
+        (VecModel::from(items.clone()), items)
+    }
+
+    // Bug 752: the model changes in place, so the rows that stay keep
+    // their instances: a card moving up is removed and inserted, and the
+    // rows between are only told their new index.
+    #[test]
+    fn the_model_changes_only_what_differs() {
+        let row = |element: usize| Entry::Row(NodePath::top(Part::Body, element, element as u32));
+        let before = [row(0), row(1), row(2), row(3), Entry::Card, row(4)];
+        let after = [row(0), Entry::Card, row(1), row(2), row(3), row(4)];
+        assert_eq!(
+            matched(&before[1..5], &after[1..5]),
+            [
+                Step::Insert,
+                Step::Keep,
+                Step::Keep,
+                Step::Keep,
+                Step::Remove
+            ]
+        );
+
+        let (model, _) = listed_model(&before);
+        let (_, items) = listed_model(&after);
+        let changes = Rc::new(std::cell::RefCell::new(Vec::new()));
+        struct Changes(Rc<std::cell::RefCell<Vec<String>>>);
+        impl i_slint_core::model::ModelChangeListener for Changes {
+            fn row_changed(self: std::pin::Pin<&Self>, row: usize) {
+                self.0.borrow_mut().push(format!("changed {row}"));
+            }
+            fn row_added(self: std::pin::Pin<&Self>, index: usize, count: usize) {
+                self.0.borrow_mut().push(format!("added {index} {count}"));
+            }
+            fn row_removed(self: std::pin::Pin<&Self>, index: usize, count: usize) {
+                self.0.borrow_mut().push(format!("removed {index} {count}"));
+            }
+            fn reset(self: std::pin::Pin<&Self>) {
+                self.0.borrow_mut().push("reset".to_owned());
+            }
+        }
+        let tracker = Box::pin(i_slint_core::model::ModelChangeListenerContainer::new(
+            Changes(changes.clone()),
+        ));
+        model
+            .model_tracker()
+            .attach_peer(tracker.as_ref().model_peer());
+        update_in_place(&model, &before, &after, items.clone());
+        assert_eq!(model.iter().collect::<Vec<_>>(), items);
+        assert_eq!(
+            *changes.borrow(),
+            [
+                "added 1 1",
+                "changed 2",
+                "changed 3",
+                "changed 4",
+                "removed 5 1",
+            ]
+        );
+
+        // Nothing changed: nothing is told.
+        changes.borrow_mut().clear();
+        update_in_place(&model, &after, &after, items.clone());
+        assert!(changes.borrow().is_empty());
     }
 }

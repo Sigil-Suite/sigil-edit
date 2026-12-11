@@ -1,0 +1,1631 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The Graphics tab (Graphics page; requirements 1.16, 1.18), opened by View ›
+// Graphics (Ctrl+2). It fills the space between the menu bar and the status
+// bar, as the Compliance view does. From top to bottom: the header bar, 48
+// px on `panel` with a `line` bottom border, holding the view tabs; then
+// the body, in columns that never wrap: the Layers panel, 260 px on `panel`
+// with a `line` right border, which scrolls; and the viewports, a 2 × 2
+// grid with 2 px gaps in `line`, each viewport at least 260 px high: Axial,
+// Coronal, Sagittal and 3D. In the web build without WebGPU, the no-WebGPU
+// panel takes the grid's place.
+//
+// The viewports show the renderer's test slice until a series is chosen in
+// the image series select; its pixels then load, with *Loading pixels…
+// N/M* and a progress bar in each 2D viewport. Once loaded, the Axial
+// viewport shows the series' native plane (SE-69): titled by its plane or
+// unit, with its slice position and index, window/level, value readout,
+// note chip, slice slider and, for PET in SUV, the colour bar; and the
+// header gains the *W/L: …* menu button that picks a preset. A series
+// whose slices are a stack (SE-70) shows its reformats in Coronal and
+// Sagittal, each titled by its plane, with its position along its normal,
+// sharing the window, and the linked crosshair in all three; each 2D view
+// lists the stack's geometry warnings above its note chip, and a series of
+// more than one orientation has a *Stack* select in the Axial viewport.
+// Every 2D viewport passes its raw input to Rust, which turns it into the
+// view's actions. When the pixels cannot be shown, the viewports stay
+// black and the message goes under the select, muted like the panel's
+// other notes. Later stories add the Layers panel's other sections, the
+// toolbar's controls and the Linked tags panel.
+//
+// Each 2D viewport has its own toolbar and context menu (SE-69b; see
+// `viewport.slint`), and keys pressed in it go to Rust. The shortcut card
+// (`shortcut-card.slint`) sits over the bottom of the viewports, leaving
+// the rest of them free; a click outside it closes it: in a 2D viewport,
+// Rust closes it and the click goes on to the view; anywhere else in the
+// grid, the catcher under the viewports takes it.
+//
+// Under the select, while the chosen series has an RT Structure Set
+// (SE-71; 11.6), the Structures section lists its structures: a checkbox
+// that shows or hides the structure in every view, a 12 px swatch in its
+// colour (only a border when it has none), its name, cut with an ellipsis,
+// and its draw style at the right in muted text, *line* or *fill*, which a
+// click switches. On a series of another Frame of Reference the
+// checkboxes and styles are disabled.
+//
+// Under it, while the patient has an RT Dose (SE-72; 11.8, 11.23), the
+// Dose section: the *%* / *Gy* toggle at the right of its heading (*Gy*
+// dimmed and taking no clicks for a RELATIVE dose), the *Isodose lines*
+// and *Color wash* checkboxes, either or both on, a row per isodose level
+// (checkbox, colour swatch, label in IBM Plex Mono), *Edit levels…*, which
+// opens a small editor under it (the levels as text in the toggle's unit,
+// Apply and Cancel, and what is wrong with the text), and the note line, 11
+// px, muted. On a series of another Frame of Reference the section is
+// dimmed and takes no clicks. Each 2D view shows the dose's scale bar at
+// its top left while dose is shown.
+//
+// Under the select, while an RT Structure Set, RT Dose or RT Plan is shown
+// on the chosen series (SE-73; 11.15), the frame-of-reference result: 11
+// px in `accent` when all share the series' Frame of Reference, else a box
+// in `warnbg` with a `warnline` border and `warn` text. On a mismatch the
+// object that does not share the frame is not drawn and its section, the
+// Structures or Dose section, is dimmed and takes no clicks; one that
+// matches is still drawn. With nothing that matches left to draw, the 2D
+// views are dimmed (opacity 0.45).
+//
+// At the right, the Linked tags panel (SE-73; 11.14), 300 px on `panel`
+// with a `line` left border, which scrolls: the header *Linked tags* with
+// the *Open in Tags* link, the selection line and the path line, 11 px,
+// muted; the tags of what is selected in the views in a bordered box, each
+// row its tag number in IBM Plex Mono and `muted2`, its name, and its
+// value on a second line in IBM Plex Mono, cut with an ellipsis, rows
+// divided by `line3`, the linked tag's row on `accentbg`; and the note
+// that edits go to pending changes. A click on a row's value edits it in
+// place: Enter applies it as a pending change, Esc cancels. With nothing
+// selected, the panel says what a click selects, or, on a series where
+// nothing can be linked, its image-only text.
+
+import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { ViewTab } from "reference-graph.slint";
+import { Viewport, ViewChip } from "viewport.slint";
+import { NoWebGpuPanel, NoWebGpuStyle } from "no-webgpu-panel.slint";
+import { MenuButton, MenuCard, MenuRow } from "compliance-view.slint";
+import { ShortcutCard, ShortcutRow } from "shortcut-card.slint";
+import { CheckBox } from "find-view.slint";
+
+export { NoWebGpuStyle, ShortcutRow, ViewChip }
+
+// One structure's row in the Layers panel's Structures section.
+export struct StructureLayerRow {
+    name: string,
+    // Whether it has a display colour; without one the swatch is only a
+    // border.
+    has-color: bool,
+    color: color,
+    // Whether it shows in the views.
+    visible: bool,
+    // Its draw style: *line* or *fill*.
+    style: string,
+}
+
+// A structure's row (Graphics page, Structures): the checkbox, the 12 px
+// swatch, the name, and the draw style at the right. The checkbox shows or
+// hides it; a click on the style switches it. Neither takes clicks while
+// `enabled` is false, and the checkbox is then dimmed.
+component StructureLayer inherits Rectangle {
+    in property <StructureLayerRow> data;
+    in property <bool> enabled;
+
+    callback toggled();
+    callback style-clicked();
+
+    min-height: 24px;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Rectangle {
+            width: 14px;
+            accessible-role: checkbox;
+            accessible-label: root.data.name + " show";
+            accessible-checkable: true;
+            accessible-checked: root.data.visible;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.toggled();
+                }
+            }
+
+            CheckBox {
+                checked: root.data.visible;
+                opacity: root.enabled ? 1 : 0.45;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                border-radius: 3px;
+                background: root.data.has-color ? root.data.color : transparent;
+                border-width: root.data.has-color ? 0px : 1px;
+                border-color: Tokens.line2;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.data.name;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: root.data.name;
+        }
+
+        Rectangle {
+            width: style.preferred-width;
+            accessible-role: button;
+            accessible-label: root.data.name + " draw style, " + root.data.style;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.style-clicked();
+                }
+            }
+
+            style := Text {
+                text: root.data.style;
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    root.style-clicked();
+                }
+            }
+        }
+    }
+}
+
+// One row of the Linked tags panel.
+export struct LinkedTagRow {
+    // The tag, *(3006,002A)*.
+    tag: string,
+    name: string,
+    // Its value as the tag table shows it, pending edits included.
+    value: string,
+    // Whether it is the selection's own tag: highlighted.
+    linked: bool,
+    // Whether its value is a pending edit.
+    pending: bool,
+    // Whether its value can be edited in place.
+    editable: bool,
+}
+
+// The Linked tags panel as Rust shows it.
+export struct LinkedTags {
+    // Whether something is selected: the lines and rows show.
+    shown: bool,
+    // The selection line and the path line.
+    selection: string,
+    path: string,
+    // What shows with nothing selected.
+    empty-text: string,
+    // Why the last edit made here was not made; empty once one is.
+    error: string,
+}
+
+// A row of the Linked tags panel: the tag number and name on one line, the
+// value under them; on `accentbg` for the linked tag. A click on an
+// editable value edits it in place.
+component LinkedRow inherits Rectangle {
+    in property <LinkedTagRow> data;
+    in property <bool> last;
+
+    callback edit(string);
+
+    property <bool> editing;
+
+    background: root.data.linked ? Tokens.accentbg : transparent;
+    accessible-role: list-item;
+    accessible-label: root.data.tag + " " + root.data.name;
+    accessible-value: root.data.value;
+
+    VerticalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 2px;
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            Text {
+                text: root.data.tag;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.heading-size;
+                color: Tokens.muted2;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0;
+                text: root.data.name;
+                font-size: Tokens.small-size;
+                color: Tokens.fg;
+                overflow: elide;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+
+        if !root.editing: Rectangle {
+            min-height: value.preferred-height;
+
+            value := Text {
+                width: 100%;
+                text: root.data.value;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.heading-size;
+                color: root.data.pending ? Tokens.accent : Tokens.fg;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            TouchArea {
+                enabled: root.data.editable;
+                mouse-cursor: root.data.editable ? text : default;
+                clicked => {
+                    root.editing = true;
+                }
+            }
+        }
+
+        if root.editing: field := LineEdit {
+            text: root.data.value;
+            font-size: Tokens.heading-size;
+            accessible-label: "Value of " + root.data.tag + " " + root.data.name;
+            init => {
+                self.focus();
+                self.select-all();
+            }
+            accepted(text) => {
+                root.editing = false;
+                root.edit(text);
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.editing = false;
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.line3;
+    }
+}
+
+// The Linked tags panel (Graphics page; 11.14): see the file's
+// description.
+component LinkedTagsPanel inherits Rectangle {
+    in property <LinkedTags> data;
+    in property <[LinkedTagRow]> rows;
+
+    callback edit(int, string);
+    callback open-in-tags();
+
+    background: Tokens.panel;
+    accessible-role: groupbox;
+    accessible-label: "Linked tags";
+
+    Rectangle {
+        x: 0;
+        width: 1px;
+        background: Tokens.line;
+    }
+
+    ScrollView {
+        x: 1px;
+        width: parent.width - 1px;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Linked tags";
+                    color: Tokens.fg;
+                    font-size: Tokens.small-size;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                if root.data.shown: Rectangle {
+                    width: link.preferred-width;
+                    accessible-role: button;
+                    accessible-label: "Open in Tags";
+                    accessible-action-default => {
+                        root.open-in-tags();
+                    }
+
+                    link := Text {
+                        text: "Open in Tags";
+                        color: Tokens.accent;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.open-in-tags();
+                        }
+                    }
+                }
+            }
+
+            if !root.data.shown: Text {
+                text: root.data.empty-text;
+                color: Tokens.muted;
+                font-size: Tokens.heading-size;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            if root.data.shown: Text {
+                text: root.data.selection;
+                color: Tokens.muted;
+                font-size: Tokens.heading-size;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            if root.data.shown: Text {
+                text: root.data.path;
+                color: Tokens.muted;
+                font-size: Tokens.heading-size;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            if root.data.shown: Rectangle {
+                border-width: 1px;
+                border-color: Tokens.line;
+                border-radius: 6px;
+                clip: true;
+                accessible-role: list;
+                accessible-label: "Linked tag list";
+
+                VerticalLayout {
+                    padding: 1px;
+
+                    for row[index] in root.rows: LinkedRow {
+                        data: row;
+                        last: index == root.rows.length - 1;
+                        edit(text) => {
+                            root.edit(index, text);
+                        }
+                    }
+                }
+            }
+
+            if root.data.shown && root.data.error != "": Text {
+                text: root.data.error;
+                color: Tokens.warn;
+                font-size: Tokens.heading-size;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            if root.data.shown: Text {
+                text: "Edits here go to pending changes, like in the Tags tab.";
+                color: Tokens.muted;
+                font-size: Tokens.heading-size;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+        }
+    }
+}
+
+// A section heading of the Layers panel: 11 px, weight 600, muted, in
+// capitals.
+component LayersHeading inherits Text {
+    color: Tokens.muted;
+    font-size: Tokens.heading-size;
+    font-weight: 600;
+    accessible-role: none;
+}
+
+// One isodose level's row in the Layers panel's Dose section.
+export struct DoseLevelRow {
+    // Its label in the toggle's unit: *105%* or *73.50 Gy*.
+    label: string,
+    color: color,
+    // Whether its line shows.
+    visible: bool,
+}
+
+// The Dose section as Rust shows it.
+export struct DoseSection {
+    // Whether the patient has a dose to show: the section shows.
+    present: bool,
+    // Whether it takes clicks: the dose is loaded and shares the series'
+    // Frame of Reference.
+    enabled: bool,
+    // The toggle: % (else Gy), and whether each side takes clicks.
+    percent: bool,
+    percent-allowed: bool,
+    gy-allowed: bool,
+    // The two checkboxes.
+    isodose: bool,
+    wash: bool,
+    // The note line.
+    note: string,
+    // Whether dose is drawn on the views: the scale bar shows.
+    shown: bool,
+    // The scale bar's top label, in the toggle's unit.
+    scale-top: string,
+    // *Edit levels…*: whether it is open, its text, and its error.
+    editing: bool,
+    edit-text: string,
+    edit-error: string,
+}
+
+// A checkbox with its label at its right, the whole row clickable: the
+// Dose section's *Isodose lines* and *Color wash*.
+component LabelledCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled;
+
+    callback toggled();
+
+    min-width: row.preferred-width;
+    min-height: 24px;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled();
+        }
+    }
+
+    row := HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+
+            CheckBox {
+                checked: root.checked;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// One side of the *%* / *Gy* toggle: chosen, it has the accent background
+// and text; disabled, it is dimmed and takes no clicks.
+component UnitSide inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> chosen;
+    in property <bool> enabled;
+
+    callback clicked();
+
+    width: max(28px, label-text.preferred-width + 14px);
+    background: root.chosen ? Tokens.accentbg : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label-text := Text {
+        text: root.text;
+        color: root.chosen ? Tokens.accent : Tokens.muted;
+        font-size: Tokens.heading-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// An isodose level's row: the checkbox, a colour swatch (a short bar in
+// its colour, as the line is drawn) and its label in IBM Plex Mono.
+component DoseLevel inherits Rectangle {
+    in property <DoseLevelRow> data;
+    in property <bool> enabled;
+
+    callback toggled();
+
+    min-height: 22px;
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Rectangle {
+            width: 14px;
+            accessible-role: checkbox;
+            accessible-label: root.data.label + " isodose line";
+            accessible-checkable: true;
+            accessible-checked: root.data.visible;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.toggled();
+                }
+            }
+
+            CheckBox {
+                checked: root.data.visible;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 14px;
+                height: 4px;
+                border-radius: 2px;
+                background: root.data.color;
+                border-width: 1px;
+                border-color: Tokens.line2.with-alpha(0.6);
+                accessible-role: none;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.data.label;
+            color: Tokens.fg;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: root.data.label;
+        }
+    }
+}
+
+// A small bordered button of the Layers panel, such as *Edit levels…*.
+component PanelButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+
+    callback clicked();
+
+    height: 26px;
+    min-width: label.preferred-width + 20px;
+    border-radius: 6px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Tokens.line2;
+    background: root.primary ? (root.enabled ? Tokens.accent : Tokens.line2) : (touch.has-hover && root.enabled ? Tokens.bg : transparent);
+    opacity: root.enabled || root.primary ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? (root.enabled ? Tokens.onaccent : Tokens.muted) : Tokens.fg;
+        font-size: Tokens.small-size;
+        font-weight: root.primary ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The Dose section (Graphics page, Dose; 11.8, 11.23): see the file's
+// description. Dimmed, and taking no clicks, while not `enabled`.
+component DoseLayers inherits VerticalLayout {
+    in property <DoseSection> data;
+    in property <[DoseLevelRow]> levels;
+
+    callback unit(percent: bool);
+    callback isodose-toggled();
+    callback wash-toggled();
+    callback level-toggled(int);
+    callback edit-levels();
+    callback apply-levels(string);
+    callback cancel-levels();
+
+    spacing: 6px;
+
+    HorizontalLayout {
+        alignment: space-between;
+
+        LayersHeading {
+            text: "DOSE";
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            height: 22px;
+            width: toggle.preferred-width + 2px;
+            border-width: 1px;
+            border-color: Tokens.line2;
+            border-radius: 5px;
+            clip: true;
+            opacity: root.data.enabled ? 1 : 0.45;
+            accessible-role: groupbox;
+            accessible-label: "Dose units";
+
+            toggle := HorizontalLayout {
+                x: 1px;
+                y: 1px;
+                height: parent.height - 2px;
+
+                UnitSide {
+                    text: "%";
+                    label: "Dose in %";
+                    chosen: root.data.percent;
+                    enabled: root.data.enabled && root.data.percent-allowed;
+                    clicked => {
+                        root.unit(true);
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    background: Tokens.line2;
+                }
+
+                UnitSide {
+                    text: "Gy";
+                    label: "Dose in Gy";
+                    chosen: !root.data.percent;
+                    enabled: root.data.enabled && root.data.gy-allowed;
+                    clicked => {
+                        root.unit(false);
+                    }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        opacity: root.data.enabled ? 1 : 0.45;
+
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+
+            LabelledCheck {
+                text: "Isodose lines";
+                checked: root.data.isodose;
+                enabled: root.data.enabled;
+                toggled => {
+                    root.isodose-toggled();
+                }
+            }
+
+            LabelledCheck {
+                text: "Color wash";
+                checked: root.data.wash;
+                enabled: root.data.enabled;
+                toggled => {
+                    root.wash-toggled();
+                }
+            }
+        }
+
+        for level[index] in root.levels: DoseLevel {
+            data: level;
+            enabled: root.data.enabled;
+            toggled => {
+                root.level-toggled(index);
+            }
+        }
+
+        HorizontalLayout {
+            alignment: start;
+
+            PanelButton {
+                text: "Edit levels\u{2026}";
+                enabled: root.data.enabled;
+                clicked => {
+                    root.edit-levels();
+                }
+            }
+        }
+
+        if root.data.editing: Rectangle {
+            border-width: 1px;
+            border-color: Tokens.line2;
+            border-radius: 6px;
+            background: Tokens.bg;
+            accessible-role: groupbox;
+            accessible-label: "Edit levels";
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+
+                Text {
+                    text: root.data.percent ? "Levels in % of the reference, apart by commas" : "Levels in Gy, apart by commas";
+                    color: Tokens.muted;
+                    font-size: Tokens.heading-size;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+
+                levels-edit := LineEdit {
+                    text: root.data.edit-text;
+                    font-size: Tokens.small-size;
+                    accessible-label: "Levels";
+                    accepted(text) => {
+                        root.apply-levels(text);
+                    }
+                }
+
+                if root.data.edit-error != "": Text {
+                    text: root.data.edit-error;
+                    color: Tokens.warn;
+                    font-size: Tokens.heading-size;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 6px;
+
+                    PanelButton {
+                        text: "Cancel";
+                        clicked => {
+                            root.cancel-levels();
+                        }
+                    }
+
+                    PanelButton {
+                        text: "Apply";
+                        primary: true;
+                        clicked => {
+                            root.apply-levels(levels-edit.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.data.note != "": Text {
+        text: root.data.note;
+        color: Tokens.muted;
+        font-size: Tokens.heading-size;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-label: self.text;
+    }
+}
+
+
+// The toolbar's *W/L: Soft tissue* menu button (11.1): it shows where the
+// series' window came from (a preset, *From file*, *Auto* or *Custom*) and
+// opens the preset list, the chosen one ticked. The last row is *From
+// file*, which takes no clicks when the series has no window of its own.
+component WindowMenu inherits Rectangle {
+    in property <string> text;
+    in property <[string]> choices;
+    in property <int> index;
+    in property <bool> from-file;
+
+    callback chosen(int);
+
+    min-width: button.min-width;
+    preferred-width: button.preferred-width;
+    height: 32px;
+
+    button := MenuButton {
+        width: root.width;
+        text: "W/L: " + root.text;
+        label: "Window/level";
+        clicked => {
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: max(200px, items.preferred-width);
+
+        MenuCard { }
+
+        items := VerticalLayout {
+            padding: 4px;
+
+            for choice[index] in root.choices: MenuRow {
+                text: choice;
+                checked: index == root.index;
+                clickable: index < root.choices.length - 1 || root.from-file;
+                activated => {
+                    root.chosen(index);
+                    popup.close();
+                }
+            }
+        }
+    }
+}
+
+export component GraphicsView inherits Rectangle {
+    // The image series of the workspace, each with its instance count
+    // (*CT-Sim · 180 instances*), and the one chosen.
+    in property <[string]> series;
+    in-out property <int> series-index;
+    // What the renderer drew, shown in every viewport until later stories
+    // give each its own view; empty draws only the black background.
+    in property <image> slice-image;
+    // The chosen series' pixels loading: whether they are, how far (0 to
+    // 1), and the text the viewports show.
+    in property <bool> loading;
+    in property <float> progress;
+    in property <string> progress-text;
+    // The native view (SE-69), once a series is loaded: whether it shows,
+    // what the renderer drew of it at the Axial viewport's size, its title,
+    // readouts, chip, slices, colour bar and NM selectors (see
+    // `viewport.slint`).
+    in property <bool> native-shown;
+    in property <image> native-image;
+    in property <string> native-title;
+    in property <string> position-text;
+    in property <string> window-text;
+    in property <string> value-text;
+    in property <string> chip-text;
+    in property <bool> chip-warning;
+    in property <int> slice-count;
+    in property <int> slice-index;
+    in property <bool> colour-bar;
+    in property <string> bar-top;
+    in property <string> bar-bottom;
+    in property <[string]> nm-detectors;
+    in property <[string]> nm-energy-windows;
+    in property <[string]> nm-gates;
+    in property <int> nm-detector-index;
+    in property <int> nm-energy-window-index;
+    in property <int> nm-gate-index;
+    // The reformats (SE-70), once a stack is loaded: what the renderer drew
+    // of each at its viewport's size, its title (the plane its normal is
+    // nearest) and its position along that normal; each 2D view's warning
+    // chips; the view the value readout is for (0 Axial, 1 Coronal, 2
+    // Sagittal); the stacks of a series of more than one orientation and
+    // the one shown; and whether there is a crosshair.
+    in property <image> coronal-image;
+    in property <image> sagittal-image;
+    in property <string> coronal-title;
+    in property <string> sagittal-title;
+    in property <string> coronal-position;
+    in property <string> sagittal-position;
+    in property <[ViewChip]> native-chips;
+    in property <[ViewChip]> coronal-chips;
+    in property <[ViewChip]> sagittal-chips;
+    in property <int> value-view;
+    in property <[string]> stacks;
+    in property <int> stack-index;
+    in property <bool> crosshair;
+    // The toolbar's window/level menu (see `WindowMenu`): the name of where
+    // the window came from, the presets then *From file*, the index of the
+    // one shown (−1 for Auto or Custom), and whether the series has a
+    // window of its own.
+    in property <string> window-choice;
+    in property <[string]> window-choices;
+    in property <int> window-choice-index;
+    in property <bool> window-from-file;
+    // The 2D views' controls (SE-69b): the active view (0 Axial, 1 Coronal,
+    // 2 Sagittal), whether the W/L tool is on, each view's pointer shape
+    // (see `Viewport`), a count that rises each time a key changes the
+    // active view (which then takes focus), and the context menu Rust asks
+    // for: the view, the point and a count that rises each time. `copy-text` is what Copy
+    // values copies: the status bar's cursor readout.
+    in property <int> active-view;
+    in property <bool> wl-tool;
+    in property <[int]> view-cursors: [0, 0, 0];
+    in property <int> focus-serial;
+    in property <int> menu-view: -1;
+    in property <int> menu-serial;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    in property <string> copy-text;
+    // The shortcut card: whether it is open, its tab (0 Mouse, 1 Keys, 2
+    // Touch) and that tab's rows.
+    in property <bool> shortcuts-open;
+    in property <int> shortcuts-tab;
+    in property <[ShortcutRow]> shortcuts-rows;
+    // The Axial viewport's size, which the native view is drawn at: a
+    // quarter of the grid, which has two equal columns and rows 2 px apart.
+    out property <length> native-width: (views.width - 2px) / 2;
+    out property <length> native-height: (views.height - 2px) / 2;
+    // Why the chosen series' pixels cannot be shown, under the select;
+    // empty when they can.
+    in property <string> message;
+    // The Structures section (SE-71): a row per structure of the RT
+    // Structure Set shown on the chosen series, none without one; and
+    // whether they take clicks, false on another Frame of Reference.
+    in property <[StructureLayerRow]> structures;
+    in property <bool> overlays-enabled;
+    // The Dose section (SE-72), its level rows, and the views' scale bar
+    // (8 × 96 px, the top level at the top).
+    in property <DoseSection> dose;
+    in property <[DoseLevelRow]> dose-levels;
+    in property <image> scale-bar;
+    // The frame-of-reference check (SE-73; 11.15): the text under the
+    // select (empty with no RT object shown), whether it is a mismatch,
+    // shown as the warning box, and whether the 2D views are dimmed: a
+    // mismatch with nothing that matches left to draw.
+    in property <string> frame-text;
+    in property <bool> frame-mismatch;
+    in property <bool> dimmed;
+    // The Linked tags panel (SE-73; 11.14) and its rows.
+    in property <LinkedTags> linked;
+    in property <[LinkedTagRow]> linked-rows;
+    // The web build's browser has no WebGPU: the panel replaces the
+    // viewports.
+    in property <bool> webgpu-missing;
+    // Whether the reference graph's tab is open.
+    in property <bool> graph-open;
+
+    callback tags-tab();
+    callback graph-tab();
+    callback compliance-tab();
+    callback choose-series(int);
+    // Raw input to 2D view `view` (0 Axial, 1 Coronal, 2 Sagittal): see
+    // `Viewport`.
+    callback view-pointer(view: int, kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback view-scrolled(view: int, x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback view-double-clicked(view: int, x: length, y: length);
+    callback view-pinched(view: int, x: length, y: length, factor: float);
+    callback view-left(view: int);
+    callback view-key(view: int, text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    callback view-focused(view: int);
+    // View `view`'s toolbar: the W/L tool, + or − (`steps`), Fit, and ?.
+    callback view-tool(view: int);
+    callback view-zoom(view: int, steps: int);
+    callback view-fit(view: int);
+    callback view-help(view: int, touch: bool);
+    // The shortcut card: a tab clicked, or closed.
+    callback shortcuts-select(int);
+    callback shortcuts-close();
+    callback slice-moved(int);
+    callback nm-choose(int, int);
+    // The Stack select chose stack `index`.
+    callback choose-stack(int);
+    // A view's context menu's *Move crosshair here*, at `x`, `y` in it.
+    callback view-crosshair(view: int, x: length, y: length);
+    // The window/level menu chose its `index`th row.
+    callback choose-window(int);
+    // The Axial viewport changed size.
+    callback native-resized();
+    // Structure `index`'s checkbox, or its draw style, was clicked.
+    callback structure-toggled(int);
+    callback structure-style(int);
+    // The Dose section: the units toggle (% when `percent`), the two
+    // checkboxes, level `index`'s checkbox, and *Edit levels…*: opened,
+    // applied with its text, or cancelled.
+    callback dose-unit(percent: bool);
+    callback dose-isodose-toggled();
+    callback dose-wash-toggled();
+    callback dose-level-toggled(int);
+    callback dose-edit-levels();
+    callback dose-apply-levels(string);
+    callback dose-cancel-levels();
+    // The Linked tags panel: row `index`'s value edited to `text`, or
+    // *Open in Tags*.
+    callback linked-edit(int, string);
+    callback open-in-tags();
+
+    changed native-width => {
+        root.native-resized();
+    }
+    changed native-height => {
+        root.native-resized();
+    }
+
+    background: Tokens.bg;
+    accessible-role: groupbox;
+    accessible-label: "Graphics";
+
+    VerticalLayout {
+        // The header bar.
+        Rectangle {
+            height: 48px;
+            background: Tokens.panel;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 12px;
+                alignment: start;
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    accessible-role: tab-list;
+                    accessible-label: "Views";
+
+                    ViewTab {
+                        text: "Tag tree";
+                        active: false;
+                        clicked => {
+                            root.tags-tab();
+                        }
+                    }
+
+                    if root.graph-open: ViewTab {
+                        text: "Reference graph";
+                        active: false;
+                        clicked => {
+                            root.graph-tab();
+                        }
+                    }
+
+                    ViewTab {
+                        text: "Graphics";
+                        active: true;
+                    }
+
+                    ViewTab {
+                        text: "Compliance";
+                        active: false;
+                        clicked => {
+                            root.compliance-tab();
+                        }
+                    }
+                }
+
+                if root.native-shown: HorizontalLayout {
+                    padding-left: 16px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        WindowMenu {
+                            text: root.window-choice;
+                            choices: root.window-choices;
+                            index: root.window-choice-index;
+                            from-file: root.window-from-file;
+                            chosen(index) => {
+                                root.choose-window(index);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // The Layers panel.
+            Rectangle {
+                width: 260px;
+                background: Tokens.panel;
+                accessible-role: groupbox;
+                accessible-label: "Layers";
+
+                ScrollView {
+                    width: parent.width - 1px;
+                    x: 0;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        LayersHeading {
+                            text: "IMAGE SERIES";
+                        }
+
+                        if root.series.length > 0: ComboBox {
+                            model: root.series;
+                            current-index <=> root.series-index;
+                            accessible-label: "Image series";
+                            selected => {
+                                root.choose-series(self.current-index);
+                            }
+                        }
+
+                        if root.message != "": Text {
+                            text: root.message;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: root.message;
+                        }
+
+                        if root.series.length == 0: Text {
+                            text: "No image series open";
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                        }
+
+                        if root.frame-text != "" && !root.frame-mismatch: Text {
+                            text: root.frame-text;
+                            color: Tokens.accent;
+                            font-size: Tokens.heading-size;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+
+                        if root.frame-text != "" && root.frame-mismatch: Rectangle {
+                            background: Tokens.warnbg;
+                            border-width: 1px;
+                            border-color: Tokens.warnline;
+                            border-radius: 6px;
+                            accessible-role: text;
+                            accessible-label: root.frame-text;
+
+                            VerticalLayout {
+                                padding: 8px;
+
+                                Text {
+                                    text: root.frame-text;
+                                    color: Tokens.warn;
+                                    font-size: Tokens.heading-size;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+
+                        if root.structures.length > 0: Rectangle {
+                            height: 8px;
+                        }
+
+                        if root.structures.length > 0: LayersHeading {
+                            text: "STRUCTURES";
+                        }
+
+                        for structure[index] in root.structures: StructureLayer {
+                            data: structure;
+                            enabled: root.overlays-enabled;
+                            opacity: root.overlays-enabled ? 1 : 0.45;
+                            toggled => {
+                                root.structure-toggled(index);
+                            }
+                            style-clicked => {
+                                root.structure-style(index);
+                            }
+                        }
+
+                        if root.dose.present: Rectangle {
+                            height: 8px;
+                        }
+
+                        if root.dose.present: DoseLayers {
+                            data: root.dose;
+                            levels: root.dose-levels;
+                            unit(percent) => {
+                                root.dose-unit(percent);
+                            }
+                            isodose-toggled => {
+                                root.dose-isodose-toggled();
+                            }
+                            wash-toggled => {
+                                root.dose-wash-toggled();
+                            }
+                            level-toggled(index) => {
+                                root.dose-level-toggled(index);
+                            }
+                            edit-levels => {
+                                root.dose-edit-levels();
+                            }
+                            apply-levels(text) => {
+                                root.dose-apply-levels(text);
+                            }
+                            cancel-levels => {
+                                root.dose-cancel-levels();
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Tokens.line;
+                }
+            }
+
+            // The viewports, or the no-WebGPU panel in their place.
+            views := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 360px;
+                background: Tokens.line;
+
+                // Under the viewports: a click that none of them takes (the
+                // gaps, the 3D view) closes the shortcut card.
+                TouchArea {
+                    enabled: root.shortcuts-open;
+                    clicked => {
+                        root.shortcuts-close();
+                    }
+                }
+
+                if !root.webgpu-missing: GridLayout {
+                    spacing: 2px;
+
+                    Row {
+                        Viewport {
+                            title: "Axial";
+                            dose-bar: root.native-shown && root.dose.shown;
+                            scale-bar: root.scale-bar;
+                            scale-top: root.dose.scale-top;
+                            caption: root.native-shown ? root.native-title : "";
+                            source: root.native-shown ? root.native-image : root.slice-image;
+                            fill: root.native-shown;
+                            dimmed: root.dimmed;
+                            loading: root.loading;
+                            progress: root.progress;
+                            progress-text: root.progress-text;
+                            interactive: root.native-shown;
+                            active: root.active-view == 0;
+                            focus-serial: root.focus-serial;
+                            wl-tool: root.wl-tool;
+                            cursor: root.view-cursors[0];
+                            menu-serial: root.menu-view == 0 ? root.menu-serial : 0;
+                            menu-x: root.menu-x;
+                            menu-y: root.menu-y;
+                            copy-text: root.copy-text;
+                            window-choices: root.window-choices;
+                            window-choice-index: root.window-choice-index;
+                            window-from-file: root.window-from-file;
+                            position-text: root.native-shown ? root.position-text : "";
+                            window-text: root.native-shown ? root.window-text : "";
+                            value-text: root.native-shown && root.value-view == 0 ? root.value-text : "";
+                            chip-text: root.native-shown ? root.chip-text : "";
+                            chip-warning: root.chip-warning;
+                            chips: root.native-shown ? root.native-chips : [];
+                            stacks: root.native-shown ? root.stacks : [];
+                            stack-index: root.stack-index;
+                            crosshair: root.crosshair;
+                            slice-count: root.native-shown ? root.slice-count : 0;
+                            slice-index: root.slice-index;
+                            colour-bar: root.native-shown && root.colour-bar;
+                            bar-top: root.bar-top;
+                            bar-bottom: root.bar-bottom;
+                            detectors: root.native-shown ? root.nm-detectors : [];
+                            energy-windows: root.nm-energy-windows;
+                            gates: root.nm-gates;
+                            detector-index: root.nm-detector-index;
+                            energy-window-index: root.nm-energy-window-index;
+                            gate-index: root.nm-gate-index;
+                            min-height: 260px;
+                            pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
+                                root.view-pointer(0, kind, button, x, y, shift, control, alt, meta, touch);
+                            }
+                            scrolled(x, y, dx, dy, shift, control, meta) => {
+                                root.view-scrolled(0, x, y, dx, dy, shift, control, meta);
+                            }
+                            double-clicked(x, y) => {
+                                root.view-double-clicked(0, x, y);
+                            }
+                            pinched(x, y, factor) => {
+                                root.view-pinched(0, x, y, factor);
+                            }
+                            left => {
+                                root.view-left(0);
+                            }
+                            key(text, shift, control, alt, meta) => {
+                                return root.view-key(0, text, shift, control, alt, meta);
+                            }
+                            focused => {
+                                root.view-focused(0);
+                            }
+                            tool-clicked => {
+                                root.view-tool(0);
+                            }
+                            zoom-step(steps) => {
+                                root.view-zoom(0, steps);
+                            }
+                            fit => {
+                                root.view-fit(0);
+                            }
+                            help-clicked(touch) => {
+                                root.view-help(0, touch);
+                            }
+                            choose-window(index) => {
+                                root.choose-window(index);
+                            }
+                            slice-moved(index) => {
+                                root.slice-moved(index);
+                            }
+                            nm-choose(selector, index) => {
+                                root.nm-choose(selector, index);
+                            }
+                            stack-chosen(index) => {
+                                root.choose-stack(index);
+                            }
+                            move-crosshair(x, y) => {
+                                root.view-crosshair(0, x, y);
+                            }
+                        }
+
+                        Viewport {
+                            title: "Coronal";
+                            dose-bar: root.native-shown && root.dose.shown;
+                            scale-bar: root.scale-bar;
+                            scale-top: root.dose.scale-top;
+                            caption: root.native-shown ? root.coronal-title : "";
+                            source: root.native-shown ? root.coronal-image : root.slice-image;
+                            fill: root.native-shown;
+                            dimmed: root.dimmed;
+                            position-text: root.native-shown ? root.coronal-position : "";
+                            value-text: root.native-shown && root.value-view == 1 ? root.value-text : "";
+                            chips: root.native-shown ? root.coronal-chips : [];
+                            crosshair: root.crosshair;
+                            loading: root.loading;
+                            progress: root.progress;
+                            progress-text: root.progress-text;
+                            interactive: root.native-shown;
+                            active: root.active-view == 1;
+                            focus-serial: root.focus-serial;
+                            wl-tool: root.wl-tool;
+                            cursor: root.view-cursors[1];
+                            menu-serial: root.menu-view == 1 ? root.menu-serial : 0;
+                            menu-x: root.menu-x;
+                            menu-y: root.menu-y;
+                            copy-text: root.copy-text;
+                            window-choices: root.window-choices;
+                            window-choice-index: root.window-choice-index;
+                            window-from-file: root.window-from-file;
+                            window-text: root.native-shown ? root.window-text : "";
+                            min-height: 260px;
+                            pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
+                                root.view-pointer(1, kind, button, x, y, shift, control, alt, meta, touch);
+                            }
+                            scrolled(x, y, dx, dy, shift, control, meta) => {
+                                root.view-scrolled(1, x, y, dx, dy, shift, control, meta);
+                            }
+                            double-clicked(x, y) => {
+                                root.view-double-clicked(1, x, y);
+                            }
+                            pinched(x, y, factor) => {
+                                root.view-pinched(1, x, y, factor);
+                            }
+                            left => {
+                                root.view-left(1);
+                            }
+                            key(text, shift, control, alt, meta) => {
+                                return root.view-key(1, text, shift, control, alt, meta);
+                            }
+                            focused => {
+                                root.view-focused(1);
+                            }
+                            tool-clicked => {
+                                root.view-tool(1);
+                            }
+                            zoom-step(steps) => {
+                                root.view-zoom(1, steps);
+                            }
+                            fit => {
+                                root.view-fit(1);
+                            }
+                            help-clicked(touch) => {
+                                root.view-help(1, touch);
+                            }
+                            choose-window(index) => {
+                                root.choose-window(index);
+                            }
+                            move-crosshair(x, y) => {
+                                root.view-crosshair(1, x, y);
+                            }
+                        }
+                    }
+
+                    Row {
+                        Viewport {
+                            title: "Sagittal";
+                            dose-bar: root.native-shown && root.dose.shown;
+                            scale-bar: root.scale-bar;
+                            scale-top: root.dose.scale-top;
+                            caption: root.native-shown ? root.sagittal-title : "";
+                            source: root.native-shown ? root.sagittal-image : root.slice-image;
+                            fill: root.native-shown;
+                            dimmed: root.dimmed;
+                            position-text: root.native-shown ? root.sagittal-position : "";
+                            value-text: root.native-shown && root.value-view == 2 ? root.value-text : "";
+                            chips: root.native-shown ? root.sagittal-chips : [];
+                            crosshair: root.crosshair;
+                            loading: root.loading;
+                            progress: root.progress;
+                            progress-text: root.progress-text;
+                            interactive: root.native-shown;
+                            active: root.active-view == 2;
+                            focus-serial: root.focus-serial;
+                            wl-tool: root.wl-tool;
+                            cursor: root.view-cursors[2];
+                            menu-serial: root.menu-view == 2 ? root.menu-serial : 0;
+                            menu-x: root.menu-x;
+                            menu-y: root.menu-y;
+                            copy-text: root.copy-text;
+                            window-choices: root.window-choices;
+                            window-choice-index: root.window-choice-index;
+                            window-from-file: root.window-from-file;
+                            window-text: root.native-shown ? root.window-text : "";
+                            min-height: 260px;
+                            pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
+                                root.view-pointer(2, kind, button, x, y, shift, control, alt, meta, touch);
+                            }
+                            scrolled(x, y, dx, dy, shift, control, meta) => {
+                                root.view-scrolled(2, x, y, dx, dy, shift, control, meta);
+                            }
+                            double-clicked(x, y) => {
+                                root.view-double-clicked(2, x, y);
+                            }
+                            pinched(x, y, factor) => {
+                                root.view-pinched(2, x, y, factor);
+                            }
+                            left => {
+                                root.view-left(2);
+                            }
+                            key(text, shift, control, alt, meta) => {
+                                return root.view-key(2, text, shift, control, alt, meta);
+                            }
+                            focused => {
+                                root.view-focused(2);
+                            }
+                            tool-clicked => {
+                                root.view-tool(2);
+                            }
+                            zoom-step(steps) => {
+                                root.view-zoom(2, steps);
+                            }
+                            fit => {
+                                root.view-fit(2);
+                            }
+                            help-clicked(touch) => {
+                                root.view-help(2, touch);
+                            }
+                            choose-window(index) => {
+                                root.choose-window(index);
+                            }
+                            move-crosshair(x, y) => {
+                                root.view-crosshair(2, x, y);
+                            }
+                        }
+
+                        // The 3D view comes with a later story; its
+                        // background is the 3D viewport's.
+                        Viewport {
+                            title: "3D";
+                            background: Tokens.viewport-3d;
+                            min-height: 260px;
+                        }
+                    }
+                }
+
+                if root.webgpu-missing: NoWebGpuPanel {
+                    width: parent.width;
+                    height: parent.height;
+                }
+
+                // The shortcut card, over the bottom of the viewports.
+                if root.shortcuts-open && !root.webgpu-missing: ShortcutCard {
+                    width: min(parent.width - 24px, 520px);
+                    height: min(parent.height / 2 - 12px, 200px);
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 12px;
+                    tab: root.shortcuts-tab;
+                    rows: root.shortcuts-rows;
+                    select(index) => {
+                        root.shortcuts-select(index);
+                    }
+                    close => {
+                        root.shortcuts-close();
+                    }
+                }
+            }
+
+            // The Linked tags panel.
+            LinkedTagsPanel {
+                width: 300px;
+                data: root.linked;
+                rows: root.linked-rows;
+                edit(index, text) => {
+                    root.linked-edit(index, text);
+                }
+                open-in-tags => {
+                    root.open-in-tags();
+                }
+            }
+        }
+    }
+}

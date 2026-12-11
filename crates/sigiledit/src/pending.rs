@@ -12,9 +12,15 @@
 //!   then one entry per patient touched, by Patient ID, the *(no Patient ID)*
 //!   group last. Choosing one lists only the commands that touch it.
 //! - **Cards:** one per command, the latest first: the source badge, *YOU*
-//!   or *AGENT*; where the edit is; what changed; one line per changed
+//!   or *AGENT*, and beside it the agent tool that made it (12.8); where
+//!   the edit is; what changed; one line per changed
 //!   element, in red when written against a warning; and the patients it
 //!   touches, named as the patient tree names them.
+//! - **Stale doses** (5.7): above the cards, one line per loaded RTDOSE a
+//!   pending plan edit flags as no longer matching its plan, worded as the
+//!   save dialog's note ([`sigiledit_save::stale_note`]), in the warn
+//!   colours. Worked out from the pending commands at every refresh, so
+//!   undo, redo, discard and save update it.
 //! - *Review & save…* opens the *Save changes* dialog
 //!   ([`crate::save_dialog`]) while edits are pending, in both builds.
 //! - With no pending commands it reads *No pending changes*, and *Discard*
@@ -25,10 +31,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 
 use sigiledit_model::tree::labels::{NO_PATIENT_ID_LABEL, count_text, patient_right};
 use sigiledit_model::{Command, PatientKey, PatientTree, Source, Workspace};
+use sigiledit_save::stale_note;
 
 use crate::ui::{AppWindow, PendingCard, PendingLine};
 
@@ -108,6 +115,7 @@ pub struct PendingState {
     filter: Option<PatientKey>,
     patients: Rc<VecModel<SharedString>>,
     cards: Rc<VecModel<PendingCard>>,
+    stale: Rc<VecModel<SharedString>>,
     totals: String,
     count: usize,
 }
@@ -119,6 +127,7 @@ impl Default for PendingState {
             filter: None,
             patients: Rc::new(VecModel::from(vec![SharedString::from("All patients (0)")])),
             cards: Rc::new(VecModel::default()),
+            stale: Rc::new(VecModel::default()),
             totals: totals(&[]),
             count: 0,
         }
@@ -141,6 +150,12 @@ impl PendingState {
     /// the state.
     pub fn cards_model(&self) -> ModelRc<PendingCard> {
         ModelRc::from(self.cards.clone())
+    }
+
+    /// The stale-dose lines, for the window. The same model for the life
+    /// of the state.
+    pub fn stale_model(&self) -> ModelRc<SharedString> {
+        ModelRc::from(self.stale.clone())
     }
 
     /// The *Patient* entry chosen: 0 for *All patients*.
@@ -189,6 +204,18 @@ impl PendingState {
             .map(|command| card(command, &names))
             .collect();
         self.cards.set_vec(cards);
+        let stale: Vec<SharedString> = crate::save_dialog::stale_doses(workspace)
+            .iter()
+            .map(|dose| SharedString::from(stale_note(&dose.name)))
+            .collect();
+        if stale.len() != self.stale.row_count()
+            || stale
+                .iter()
+                .enumerate()
+                .any(|(index, line)| self.stale.row_data(index).as_ref() != Some(line))
+        {
+            self.stale.set_vec(stale);
+        }
         self.totals = totals(commands);
         self.count = commands.len();
     }
@@ -233,6 +260,7 @@ fn card(command: &Command, names: &HashMap<PatientKey, String>) -> PendingCard {
     PendingCard {
         badge: command.source.label().to_uppercase().into(),
         agent: command.source == Source::Agent,
+        tool: command.tool.as_deref().unwrap_or_default().into(),
         place: command.description.place.as_str().into(),
         title: command.description.title.as_str().into(),
         lines: ModelRc::new(VecModel::from(lines)),
@@ -379,13 +407,13 @@ mod tests {
         let plan = file(&session, "rtplan-01.dcm");
         let ct = file(&session, "ct-002.dcm");
         session
-            .apply(
+            .apply_by_tool(
                 CommandKind::SetValue,
                 vec![
                     Edit::set_value(plan, ElementPath::top(0x300A_0002), "PLAN02"),
                     Edit::set_value(ct, ElementPath::top(PATIENTS_NAME), "B^C"),
                 ],
-                Source::Agent,
+                "bulk_edit",
             )
             .unwrap();
 
@@ -397,6 +425,7 @@ mod tests {
         let agent = &shown[0];
         assert_eq!(agent.badge, "AGENT");
         assert!(agent.agent);
+        assert_eq!(agent.tool, "bulk_edit", "@req-12.8: the tool is named");
         assert_eq!(agent.place, "2 files");
         assert_eq!(agent.title, "Set 2 values");
         assert_eq!(
@@ -410,6 +439,7 @@ mod tests {
         let user = &shown[1];
         assert_eq!(user.badge, "YOU");
         assert!(!user.agent);
+        assert_eq!(user.tool, "", "the user's edit names no tool");
         assert_eq!(user.place, "CT-Sim");
         assert_eq!(user.title, "Set Patient's Name");
         assert_eq!(
@@ -419,6 +449,10 @@ mod tests {
         // Drawn in the inspector.
         assert!(exists(window, "Set 2 values"));
         assert!(exists(window, "AGENT"));
+        assert_eq!(
+            find(window, "Agent tool").accessible_value().as_deref(),
+            Some("bulk_edit")
+        );
         assert!(exists(window, "YOU"));
         assert!(!exists(window, "No pending changes"));
         assert_eq!(find(window, "Discard").accessible_enabled(), Some(true));
@@ -670,6 +704,116 @@ mod tests {
         assert!(exists(window, "2 edits pending"));
     }
 
+    /// The MU session open, its photon plan's MU scaled by 1.1 through the
+    /// dialog.
+    fn scaled(test: &str) -> (SessionDir, Session) {
+        let dir = SessionDir::with_files(test, test_corpus::mu_session(test_corpus::DEFAULT_SEED));
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        click(&session, "photon.dcm");
+        let window = session.window();
+        window.invoke_scale_mu_requested();
+        window.invoke_scale_mu_value_edited("1.1".into());
+        window.invoke_scale_mu_confirmed();
+        assert_eq!(session.workspace().pending().len(), 1);
+        (dir, session)
+    }
+
+    /// Clicks the patient tree's row of the file `name`.
+    fn click(session: &Session, name: &str) {
+        let index = session
+            .window()
+            .get_tree_rows()
+            .iter()
+            .find(|row| row.accessible.starts_with(name))
+            .unwrap_or_else(|| panic!("a tree row {name:?}"))
+            .index;
+        session.window().invoke_tree_row_clicked(index);
+    }
+
+    fn stale(window: &AppWindow) -> Vec<String> {
+        window
+            .get_pending_stale()
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    fn banner(window: &AppWindow) -> Vec<String> {
+        window
+            .get_dose_banner()
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    const NOTE: &str =
+        "RTDOSE “Plan dose” no longer matches the edited plan. It is not recalculated.";
+    const BANNER: &str = "This dose no longer matches plan \"PHOTON\": its MU has pending \
+                          edits. It is not recalculated.";
+
+    // @req-5.7 @unit: pending changes flags the plan's dose, and undo,
+    // redo, discard and save change the flag with the pending commands.
+    #[test]
+    fn an_mu_edit_flags_its_dose_until_undone_discarded_or_saved() {
+        let (_dir, session) = scaled("pending-stale");
+        let window = session.window();
+        assert_eq!(stale(window), [NOTE]);
+        assert!(exists(window, NOTE));
+        assert!(exists(window, "Stale doses"));
+        assert!(session.undo());
+        assert!(stale(window).is_empty());
+        assert!(!exists(window, "Stale doses"));
+        assert!(session.redo());
+        assert_eq!(stale(window), [NOTE]);
+        session.discard();
+        assert!(stale(window).is_empty());
+        // Scaled again, then saved: what Save calls once the files are
+        // written.
+        window.invoke_scale_mu_requested();
+        window.invoke_scale_mu_value_edited("2".into());
+        window.invoke_scale_mu_confirmed();
+        assert_eq!(stale(window), [NOTE]);
+        session.clear_history();
+        assert!(stale(window).is_empty());
+    }
+
+    // @req-5.7 @unit: a tag edit of the plan does not flag its dose.
+    #[test]
+    fn a_tag_edit_of_the_plan_does_not_flag() {
+        let dir = SessionDir::with_files(
+            "pending-stale-tag",
+            test_corpus::mu_session(test_corpus::DEFAULT_SEED),
+        );
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        set(&session, "photon.dcm", 0x300A_0002, "RENAMED", Source::User);
+        assert!(stale(session.window()).is_empty());
+    }
+
+    // @req-5.7 @unit: the dose view's banner shows on the flagged dose only,
+    // and goes with the edit; the dose itself is never changed.
+    #[test]
+    fn the_dose_view_banner_shows_on_the_flagged_dose_only() {
+        let (_dir, session) = scaled("pending-stale-banner");
+        let window = session.window();
+        let dose = file(&session, "photon-dose.dcm");
+        let before = session.workspace().get(dose).unwrap().file.clone();
+        click(&session, "photon-dose.dcm");
+        assert_eq!(banner(window), [BANNER]);
+        assert!(exists(window, BANNER));
+        click(&session, "electron-dose.dcm");
+        assert!(banner(window).is_empty());
+        assert!(!exists(window, "Stale dose"));
+        click(&session, "photon-dose.dcm");
+        assert!(session.undo());
+        assert!(banner(window).is_empty());
+        assert!(session.redo());
+        assert_eq!(banner(window), [BANNER]);
+        assert_eq!(session.workspace().get(dose).unwrap().file, before);
+        assert!(!session.workspace().pending_files().contains(&dose));
+    }
+
     #[test]
     fn the_section_fits_the_minimum_window_in_both_themes() {
         let (_dir, session) = opened("pending-fit");
@@ -697,5 +841,74 @@ mod tests {
                 assert!(at.x + size.width <= 1024.0, "{theme:?}: {label}");
             }
         }
+    }
+
+    // @req-5.7 @req-1.12 @req-1.13: the pending strip and the dose view's
+    // banner fit the 1024 × 700 window in both themes.
+    #[test]
+    fn the_stale_strip_and_banner_fit_the_minimum_window_in_both_themes() {
+        let (_dir, session) = scaled("pending-stale-fit");
+        let window = session.window();
+        click(&session, "photon-dose.dcm");
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            window.invoke_choose_theme(theme);
+            slint::platform::update_timers_and_animations();
+            for label in ["Stale doses", "Stale dose", NOTE, BANNER] {
+                let element = find(window, label);
+                let (at, size) = (element.absolute_position(), element.size());
+                assert!(size.width > 0.0 && size.height > 0.0, "{theme:?}: {label}");
+                assert!(at.x + size.width <= 1024.0, "{theme:?}: {label}");
+                assert!(at.y + size.height <= 700.0, "{theme:?}: {label}");
+            }
+        }
+    }
+
+    // @req-5.7 @req-1.12 @req-1.13: with the stale-dose strip and more cards
+    // than the column holds, the cards scroll and *Review & save…* and
+    // *Discard* stay below them, inside the 1024 × 700 window, in both
+    // themes.
+    #[test]
+    fn review_and_save_stays_in_view_below_many_cards() {
+        let (_dir, session) = scaled("pending-review-in-view");
+        let window = session.window();
+        for (index, name) in ["ct-001.dcm", "ct-002.dcm", "ct-003.dcm"]
+            .iter()
+            .enumerate()
+        {
+            for (tag, value) in [(PATIENTS_NAME, "NAME"), (PATIENT_ID_TAG, "ID")] {
+                set(
+                    &session,
+                    name,
+                    tag,
+                    &format!("{value} {index}"),
+                    Source::User,
+                );
+            }
+        }
+        assert_eq!(session.workspace().pending().len(), 7);
+        click(&session, "photon-dose.dcm");
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            window.invoke_choose_theme(theme);
+            slint::platform::update_timers_and_animations();
+            let strip = find(window, "Stale doses");
+            let strip_bottom = strip.absolute_position().y + strip.size().height;
+            for label in ["Review & save…", "Discard"] {
+                let element = find(window, label);
+                let (at, size) = (element.absolute_position(), element.size());
+                assert!(size.width > 0.0 && size.height > 0.0, "{theme:?}: {label}");
+                assert!(at.x + size.width <= 1024.0, "{theme:?}: {label}");
+                assert!(
+                    at.y + size.height <= 700.0,
+                    "{theme:?}: {label} at {at:?}, {size:?}"
+                );
+                assert!(
+                    at.y >= strip_bottom,
+                    "{theme:?}: {label} is below the strip"
+                );
+            }
+        }
+        // The button still opens the save dialog.
+        find(window, "Review & save…").mock_single_click(PointerEventButton::Left);
+        assert!(window.get_save_open());
     }
 }

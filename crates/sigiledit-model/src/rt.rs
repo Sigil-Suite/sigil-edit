@@ -14,8 +14,18 @@
 //! - [`dose`]: an RT Dose's units, type, summation type, grid geometry and
 //!   Dose Grid Scaling (5.3), and the plans it references, each found
 //!   among the open files or missing.
+//! - [`mu`]: an RT Plan's Fraction Groups and their Beam Metersets, and
+//!   the rule MU scaling (5.5) scales them by.
+//! - [`angle`]: the rules the gantry, collimator and couch angle edits
+//!   (5.5, 5.9) change a beam's angles by.
+//! - [`isocenter`]: a plan's Isocenter Positions, and the rule the
+//!   isocenter shift (5.5, 5.8) moves them by, in the DICOM patient
+//!   coordinate system.
 
+pub mod angle;
 pub mod dose;
+pub mod isocenter;
+pub mod mu;
 pub mod plan;
 pub mod structures;
 

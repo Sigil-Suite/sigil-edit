@@ -10,6 +10,7 @@ mod all_or_nothing;
 mod change_log;
 mod compliance_save;
 mod dry_run;
+mod encoding_preserved;
 mod fix;
 mod rebuild_dicomdir;
 mod save_in_place;

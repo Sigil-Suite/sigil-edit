@@ -17,8 +17,19 @@
 import { fileAccessSupported } from "./support.js";
 import { showUnsupported } from "./unsupported.js";
 
+// Ctrl+wheel, and a trackpad's pinch, which the browser sends as one,
+// zoom the graphics viewports (SE-69), never the page: the listener is not
+// passive, so it may stop the browser's own zoom. The event still reaches
+// the canvas, and the app.
+function keepPageZoom(event) {
+  if (event.ctrlKey) {
+    event.preventDefault();
+  }
+}
+
 if (fileAccessSupported()) {
   document.documentElement.classList.add("editor");
+  window.addEventListener("wheel", keepPageZoom, { passive: false });
   import("./sigiledit.js").then(({ default: init }) => init());
 } else {
   showUnsupported(document.getElementById("unsupported"));

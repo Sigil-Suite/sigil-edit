@@ -1,0 +1,260 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox, ListView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { EditDialogButtons, RadioChoice } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// One beam of the group scaled: its name, its Beam Meterset now and after.
+export struct MuBeamRow {
+    beam: string,
+    before: string,
+    after: string,
+}
+
+// The *Scale MU* dialog (5.5; RT views page, *Plan view*), opened by *Scale
+// MU…* in the plan view's footer. No board draws it, so it is drawn as the
+// app's other dialog cards: `panel` background, 1 px `line2` border, 10 px
+// radius. Top to bottom: the title naming the plan; the *Fraction group*
+// list, only when the plan has more than one; the two choices, *By a
+// factor* (chosen first) and *To a total MU*; the field, marked in `err`
+// when what it holds cannot be used; the message saying why; the group's
+// current total and each beam's MU before and after; the muted line
+// naming the beams the group holds no Beam Meterset for, only when it has
+// such beams; the muted note on what is not changed; and *Cancel* and *Add to pending changes* (primary,
+// last).
+//
+// Rust works out everything shown (`src/scale_mu.rs`). Nothing is staged
+// until *Add to pending changes*; nothing is written to disk.
+export component ScaleMuPanel inherits Rectangle {
+    // *Scale MU · “PHOTON”*.
+    in property <string> title;
+    // One entry per Fraction Group: shown only for more than one.
+    in property <[string]> groups;
+    in property <int> group-index;
+    in property <bool> by-total;
+    in property <string> value;
+    // Whether the field holds what cannot be used: marked in `err`.
+    in property <bool> value-bad;
+    // Why it cannot be used, or why the group cannot be scaled.
+    in property <string> message;
+    // *Current total: 350 MU*.
+    in property <string> current-total;
+    // *New total: 385 MU*; empty while nothing can be worked out.
+    in property <string> result-total;
+    in property <[MuBeamRow]> beams;
+    // *1 beam has no Beam Meterset and is not scaled: SETUP.*; empty when
+    // every beam of the group has one.
+    in property <string> unscaled;
+    in property <bool> can-confirm;
+
+    callback group-chosen(int);
+    // `true` for *To a total MU*.
+    callback mode-chosen(bool);
+    callback value-edited(string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Scale MU";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        if root.groups.length > 1: HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: "Fraction group";
+                color: Tokens.fg;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            ComboBox {
+                horizontal-stretch: 1;
+                model: root.groups;
+                current-index: root.group-index;
+                accessible-label: "Fraction group";
+                selected => {
+                    root.group-chosen(self.current-index);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 24px;
+            alignment: start;
+
+            RadioChoice {
+                text: "By a factor";
+                checked: !root.by-total;
+                chosen => {
+                    root.mode-chosen(false);
+                }
+            }
+
+            RadioChoice {
+                text: "To a total MU";
+                checked: root.by-total;
+                chosen => {
+                    root.mode-chosen(true);
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: root.by-total ? "Total MU" : "Factor";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            PanelField {
+                label: root.by-total ? "Total MU" : "Factor";
+                placeholder: root.by-total ? "Total MU of the group" : "Factor, such as 1.1";
+                field-height: 32px;
+                bad: root.value-bad;
+                text: root.value;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.value-edited(text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Scale MU message";
+            accessible-value: self.text;
+        }
+
+        if root.current-total != "": HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: root.current-total;
+                color: Tokens.fg;
+                font-size: Tokens.small-size;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.result-total;
+                color: Tokens.fg;
+                font-size: Tokens.small-size;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+
+        if root.beams.length > 0: Rectangle {
+            border-color: Tokens.line;
+            border-width: 1px;
+            border-radius: 6px;
+            height: min(root.beams.length, 6) * 22px + 2px;
+            clip: true;
+
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Beam MU";
+
+                for row in root.beams: HorizontalLayout {
+                    height: 22px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: row.beam + ": " + row.before + " → " + row.after;
+
+                    Text {
+                        text: row.beam;
+                        color: Tokens.fg;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+
+                    Text {
+                        text: row.after == "" ? row.before : row.before + " → " + row.after;
+                        color: Tokens.fg;
+                        font-family: Tokens.mono-font;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+
+        if root.unscaled != "": Text {
+            text: root.unscaled;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Beams not scaled";
+            accessible-value: self.text;
+        }
+
+        Text {
+            text: "Only Beam Meterset changes: Beam Dose, Cumulative Meterset Weights and prescriptions are not changed.";
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        EditDialogButtons {
+            can-confirm: root.can-confirm;
+            confirmed => {
+                root.confirmed();
+            }
+            cancelled => {
+                root.cancelled();
+            }
+        }
+    }
+}

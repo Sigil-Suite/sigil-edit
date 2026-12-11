@@ -59,11 +59,12 @@ use std::path::PathBuf;
 
 use slint::{ModelRc, SharedString, VecModel};
 
+use sigiledit_model::references::summation_words;
 use sigiledit_model::reload::ReloadReport;
 use sigiledit_model::tree::labels::count_text;
 use sigiledit_model::uids::random_u128;
 use sigiledit_model::workspace::display_path;
-use sigiledit_model::{FileId, PatientKey, Workspace};
+use sigiledit_model::{FileId, OpenFile, PatientKey, Workspace, dose_grid};
 use sigiledit_save::{
     Availability, BACKUPS_FORCED_NOTE, ClashPolicy, DryRun, Layout, SaveFs, SaveMode, SaveOptions,
     SavePlan, SaveWarning, StaleDose, UidChoice, plan, uids_changed,
@@ -690,10 +691,36 @@ impl SaveState {
 }
 
 /// The RTDOSEs a pending plan edit has flagged as no longer matching their
-/// plan (5.7), which the dry run counts and warns about. None yet: the
-/// flag is worked out by a later story, which fills this in.
-pub fn stale_doses(_workspace: &Workspace) -> Vec<StaleDose> {
-    Vec::new()
+/// plan (5.7; [`sigiledit_model::stale_doses`]), which the dry run counts
+/// and warns about, and the pending-changes view lists: one per dose, in
+/// load order, however many of its plans were edited, each named by
+/// [`dose_name`]. Worked out from the pending commands, so undo, redo,
+/// discard and save change it. It never blocks a save.
+pub fn stale_doses(workspace: &Workspace) -> Vec<StaleDose> {
+    let mut doses: Vec<StaleDose> = Vec::new();
+    for info in sigiledit_model::stale_doses(workspace) {
+        if doses.iter().any(|dose| dose.dose == info.dose) {
+            continue;
+        }
+        let Some(open) = workspace.get(info.dose) else {
+            continue;
+        };
+        doses.push(StaleDose {
+            dose: info.dose,
+            name: dose_name(open),
+        });
+    }
+    doses
+}
+
+/// An RTDOSE as the stale-dose note names it: its Dose Summation Type in
+/// words, as the dose view and the reference graph name it (*Plan dose*),
+/// or its file name without one.
+pub fn dose_name(open: &OpenFile) -> String {
+    dose_grid(&open.file)
+        .summation
+        .as_deref()
+        .map_or_else(|| open.location.file_name(), summation_words)
 }
 
 /// The *Folder layout* at `index` in the dialog's list; the default for an
@@ -1275,9 +1302,14 @@ mod tests {
     // the save; an agent's edits are noted.
     #[test]
     fn a_stale_dose_and_agent_edits_are_noted() {
-        let dir = SessionDir::new("save-state-stale");
+        let dir = SessionDir::with_files(
+            "save-state-stale",
+            test_corpus::mu_session(test_corpus::DEFAULT_SEED),
+        );
         let mut workspace = opened(&dir);
-        let plan = id(&workspace, "rtplan-01.dcm");
+        let plan = id(&workspace, "photon.dcm");
+        let dose = id(&workspace, "photon-dose.dcm");
+        // A tag edit of the plan flags nothing.
         workspace
             .apply(
                 CommandKind::SetValue,
@@ -1289,8 +1321,24 @@ mod tests {
                 Source::Agent,
             )
             .unwrap();
-        let dose = id(&workspace, "rtdose-01.dcm");
-        assert!(stale_doses(&workspace).is_empty(), "none until SE-61");
+        assert!(stale_doses(&workspace).is_empty());
+        // Scaling its MU flags its dose, and only its dose.
+        workspace
+            .scale_mu(
+                plan,
+                0,
+                sigiledit_model::ScaleMode::Factor(2.0),
+                Source::User,
+            )
+            .unwrap();
+        let stale = stale_doses(&workspace);
+        assert_eq!(
+            stale,
+            [StaleDose {
+                dose,
+                name: "Plan dose".to_owned(),
+            }]
+        );
         let mut state = SaveState::new();
         state.open(
             &workspace,
@@ -1298,11 +1346,9 @@ mod tests {
             "2026-12-07",
             SaveMode::InPlace,
             None,
-            vec![StaleDose {
-                dose,
-                name: "Plan dose".to_owned(),
-            }],
+            stale,
         );
+        // It warns and never blocks the save.
         assert!(state.can_save());
         let window = window();
         state.sync(&window);
@@ -1324,6 +1370,49 @@ mod tests {
         state.replan(&workspace, &StdSaveFs);
         state.sync(&window);
         assert_eq!(window.get_save_stale_count(), 1);
+        // Undone, the flag is gone.
+        workspace.undo().unwrap();
+        assert!(stale_doses(&workspace).is_empty());
+    }
+
+    // @req-5.7 @unit: a dose flagged by two edits is one note; a dose with
+    // no Dose Summation Type is named by its file.
+    #[test]
+    fn a_dose_is_noted_once_and_named_by_its_summation_type_or_file() {
+        let dir = SessionDir::with_files(
+            "save-state-stale-names",
+            test_corpus::mu_session(test_corpus::DEFAULT_SEED),
+        );
+        let mut workspace = opened(&dir);
+        let dose = id(&workspace, "photon-dose.dcm");
+        let open = workspace.get(dose).unwrap();
+        assert_eq!(dose_name(open), "Plan dose");
+        workspace
+            .apply(
+                CommandKind::DeleteElement,
+                vec![Edit::delete_element(dose, ElementPath::top(0x3004_000A))],
+                Source::User,
+            )
+            .unwrap();
+        assert_eq!(dose_name(workspace.get(dose).unwrap()), "photon-dose.dcm");
+        let plan = id(&workspace, "photon.dcm");
+        for _ in 0..2 {
+            workspace
+                .scale_mu(
+                    plan,
+                    0,
+                    sigiledit_model::ScaleMode::Factor(1.5),
+                    Source::User,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            stale_doses(&workspace),
+            [StaleDose {
+                dose,
+                name: "photon-dose.dcm".to_owned(),
+            }]
+        );
     }
 
     // @req-9.4 @unit: the dialog, its dry run beside the options, fits

@@ -13,9 +13,10 @@
 //! Shortcuts are written as the design writes them, for Windows. Slint maps
 //! Ctrl to Cmd on macOS (1.6), so one shortcut serves both platforms.
 //!
-//! The web build leaves out *Agent Access (MCP)…*, as it has no agent
-//! access, and disables File › Private Dictionaries…, which it cannot open
-//! ([`OnWeb`]). [`menu_bar`] gives the bar as each build shows it.
+//! The web build leaves out *Agent Access (MCP)…* and Window › Job
+//! History, as it has no agent access and no headless runs, and disables File › Private Dictionaries…, which it cannot open,
+//! and File › De-identify…, as it keeps no app data folder for the saved
+//! replacement values and writes no de-identified copies ([`OnWeb`]). [`menu_bar`] gives the bar as each build shows it.
 
 use slint::Keys;
 
@@ -134,6 +135,7 @@ pub const MENU_BAR: &[Menu] = &[
                 when_available("Write Copies…", "Ctrl+Shift+S"),
                 when_available("Dry Run…", ""),
                 when_available("Export Change Log…", ""),
+                on_web(OnWeb::Disabled, when_available("De-identify…", "")),
             ],
             &[later("Close Patient", "Ctrl+W")],
         ],
@@ -171,7 +173,7 @@ pub const MENU_BAR: &[Menu] = &[
         groups: &[
             &[
                 later("Tag Tree", "Ctrl+1"),
-                later("Graphics", "Ctrl+2"),
+                built("Graphics", "Ctrl+2"),
                 later("Beam's-Eye View", "Ctrl+3"),
                 built("Compliance", "Ctrl+4"),
             ],
@@ -215,7 +217,6 @@ pub const MENU_BAR: &[Menu] = &[
                 when_available("Check References…", ""),
             ],
             &[
-                later("De-identify…", ""),
                 when_available("Regenerate UIDs…", ""),
                 when_available("Rebuild DICOMDIR…", ""),
             ],
@@ -225,7 +226,7 @@ pub const MENU_BAR: &[Menu] = &[
                 when_available("Move Files to Patient…", ""),
             ],
             &[
-                on_web(OnWeb::Absent, later("Agent Access (MCP)…", "")),
+                on_web(OnWeb::Absent, built("Agent Access (MCP)…", "")),
                 later("Settings…", "Ctrl+,"),
             ],
         ],
@@ -233,7 +234,7 @@ pub const MENU_BAR: &[Menu] = &[
     Menu {
         title: "Window",
         groups: &[&[
-            later("Job History", ""),
+            on_web(OnWeb::Absent, built("Job History", "")),
             built("Reset Panel Layout", ""),
             built("Minimize", ""),
         ]],
@@ -358,23 +359,37 @@ mod tests {
             .collect()
     }
 
-    // The web build has no agent access: Agent Access (MCP)… is absent
-    // from its menus. Private Dictionaries… is disabled there. The
-    // desktop's menus are the whole table.
+    // The web build has no agent access: Agent Access (MCP)… and Job
+    // History are absent from its menus. Private Dictionaries… and
+    // De-identify… are disabled there. The desktop's menus are the whole
+    // table.
     #[test]
     fn the_web_build_leaves_out_agent_access() {
         let desktop = shown(false);
         let web = shown(true);
-        let agent = ("Tools › Agent Access (MCP)…".to_owned(), false);
+        let agent = ("Tools › Agent Access (MCP)…".to_owned(), true);
+        let jobs = ("Window › Job History".to_owned(), true);
         assert!(desktop.contains(&agent));
+        assert!(desktop.contains(&jobs));
         assert!(!web.iter().any(|(title, _)| title == &agent.0));
+        assert!(!web.iter().any(|(title, _)| title == &jobs.0));
         let changed: Vec<_> = desktop.iter().filter(|item| !web.contains(item)).collect();
         assert_eq!(
             changed,
-            [&("File › Private Dictionaries…".to_owned(), true), &agent]
+            [
+                &("File › Private Dictionaries…".to_owned(), true),
+                &agent,
+                &jobs
+            ]
         );
         assert!(web.contains(&("File › Private Dictionaries…".to_owned(), false)));
-        assert_eq!(desktop.len(), web.len() + 1);
+        assert!(web.contains(&("File › De-identify…".to_owned(), false)));
+        let deidentify = MENU_BAR[0]
+            .items()
+            .find(|item| item.title == "De-identify…")
+            .expect("De-identify… is in the File menu");
+        assert_eq!(deidentify.on_web, OnWeb::Disabled);
+        assert_eq!(desktop.len(), web.len() + 2);
         for (menu, shown) in MENU_BAR.iter().zip(menu_bar(false)) {
             let groups: Vec<Vec<Item>> = menu.groups.iter().map(|g| g.to_vec()).collect();
             assert_eq!(shown.groups, groups, "the desktop's {} menu", menu.title);
@@ -456,6 +471,7 @@ mod tests {
                 "Edit › Search Tags",
                 "Edit › Find in All Files…",
                 "Edit › Find and Replace…",
+                "View › Graphics",
                 "View › Compliance",
                 "View › Patient Panel",
                 "View › Inspector Panel",
@@ -468,6 +484,8 @@ mod tests {
                 "View › Match System Theme",
                 "Tools › Check Compliance…",
                 "Tools › Compliance Profiles",
+                "Tools › Agent Access (MCP)…",
+                "Window › Job History",
                 "Window › Reset Panel Layout",
                 "Window › Minimize",
                 "Help › Not for Clinical Use Statement",
@@ -477,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn save_write_copies_dry_run_change_log_export_undo_redo_the_edit_commands_bulk_edit_the_utf8_switch_the_reference_graph_the_reference_check_and_the_patient_commands_are_the_items_enabled_by_state()
+    fn save_write_copies_dry_run_change_log_export_de_identify_undo_redo_the_edit_commands_bulk_edit_the_utf8_switch_the_reference_graph_the_reference_check_and_the_patient_commands_are_the_items_enabled_by_state()
      {
         let stateful: Vec<_> = MENU_BAR
             .iter()
@@ -492,6 +510,7 @@ mod tests {
                 "File › Write Copies…",
                 "File › Dry Run…",
                 "File › Export Change Log…",
+                "File › De-identify…",
                 "Edit › Undo",
                 "Edit › Redo",
                 "Edit › Edit Value",

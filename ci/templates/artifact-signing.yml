@@ -52,8 +52,13 @@ steps:
 
   # The input names are those of the task's Marketplace listing
   # (VisualStudioClient.TrustedSigning, 0.5.13).
+  # Signing and timestamping are calls to Azure and to the timestamp server,
+  # which fail with the network for a moment. Signing again replaces the
+  # signature, so a failed step is simply run again, twice at most, well
+  # within the token's lifetime.
   - task: TrustedSigning@0
     displayName: ${{ parameters.displayName }}
+    retryCountOnTaskFailure: 2
     inputs:
       Endpoint: $(ARTIFACT_SIGNING_ENDPOINT)
       TrustedSigningAccountName: $(ARTIFACT_SIGNING_ACCOUNT)

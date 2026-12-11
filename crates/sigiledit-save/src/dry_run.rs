@@ -41,6 +41,13 @@ pub const DICOMDIR_REBUILT: &str = "rebuilt";
 /// The change log's row when it is not exported: it is still written.
 pub const CHANGE_LOG_ROW: &str = "change log";
 
+/// The note on one stale dose (5.7), named `name`: *RTDOSE “Plan dose” no
+/// longer matches the edited plan. It is not recalculated.* The dry run and
+/// the pending-changes view both say it.
+pub fn stale_note(name: &str) -> String {
+    format!("RTDOSE “{name}” no longer matches the edited plan. It is not recalculated.")
+}
+
 /// How many files in a row, alike, collapse into one.
 const COLLAPSE_AT: usize = 3;
 
@@ -161,12 +168,7 @@ impl SavePlan {
                 .options
                 .stale_doses
                 .iter()
-                .map(|dose| {
-                    format!(
-                        "RTDOSE “{}” no longer matches the edited plan. It is not recalculated.",
-                        dose.name
-                    )
-                })
+                .map(|dose| stale_note(&dose.name))
                 .collect(),
             agent_note: (self.agent_edits > 0).then(|| {
                 format!(

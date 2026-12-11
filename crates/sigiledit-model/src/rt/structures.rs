@@ -18,10 +18,16 @@
 //!   Data (3006,0050) point, to 0.01 mm.
 //!
 //! Only the file given is read, so a file with pending edits shows them.
+//!
+//! [`edit_targets`] finds the elements a rename or recolour of one
+//! structure changes (requirement 5.5): its ROI Name, the ROI Observation
+//! Label that repeats that name, and its ROI Display Color. Nothing else
+//! holds a structure's name or colour: RTPLAN, RTDOSE and the other
+//! sequences refer to a structure by its ROI Number.
 
 use std::collections::HashSet;
 
-use sigiledit_dicom::{DataSet, DicomFile, Item};
+use sigiledit_dicom::{DataSet, DicomFile, ElementPath, Item};
 
 use super::{plain, same_number, sequence_items, text_value, top_items, values};
 use crate::tags::NodePath;
@@ -40,11 +46,11 @@ const STRUCTURE_SET_ROI: u32 = 0x3006_0020;
 /// (3006,0022) ROI Number.
 const ROI_NUMBER: u32 = 0x3006_0022;
 /// (3006,0026) ROI Name.
-const ROI_NAME: u32 = 0x3006_0026;
+pub const ROI_NAME: u32 = 0x3006_0026;
 /// (3006,0039) ROI Contour Sequence.
-const ROI_CONTOUR: u32 = 0x3006_0039;
+pub(crate) const ROI_CONTOUR: u32 = 0x3006_0039;
 /// (3006,002A) ROI Display Color.
-const ROI_DISPLAY_COLOR: u32 = 0x3006_002A;
+pub const ROI_DISPLAY_COLOR: u32 = 0x3006_002A;
 /// (3006,0040) Contour Sequence.
 const CONTOUR_SEQUENCE: u32 = 0x3006_0040;
 /// (3006,0016) Contour Image Sequence.
@@ -52,7 +58,9 @@ const CONTOUR_IMAGE: u32 = 0x3006_0016;
 /// (0008,1155) Referenced SOP Instance UID.
 const REFERENCED_SOP_INSTANCE_UID: u32 = 0x0008_1155;
 /// (3006,0050) Contour Data.
-const CONTOUR_DATA: u32 = 0x3006_0050;
+pub(crate) const CONTOUR_DATA: u32 = 0x3006_0050;
+/// (3006,0085) ROI Observation Label.
+pub const ROI_OBSERVATION_LABEL: u32 = 0x3006_0085;
 /// (3006,0080) RT ROI Observations Sequence.
 const RT_ROI_OBSERVATIONS: u32 = 0x3006_0080;
 /// (3006,0084) Referenced ROI Number.
@@ -136,8 +144,71 @@ pub fn structures(file: &DicomFile) -> StructureSet {
     }
 }
 
+/// The elements a rename or recolour of one structure changes, found by
+/// [`edit_targets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditTargets {
+    /// The structure, as [`structures`] lists it.
+    pub structure: Structure,
+    /// Its ROI Name (3006,0026), in its Structure Set ROI item; `None` when
+    /// the item has no ROI Name element.
+    pub name: Option<ElementPath>,
+    /// The ROI Observation Label (3006,0085) of its RT ROI Observations
+    /// item, only where that label is exactly its name, each without its
+    /// padding: a rename sets it too.
+    pub label: Option<ElementPath>,
+    /// Its ROI Display Color (3006,002A), in its ROI Contour item; `None`
+    /// when it has no ROI Contour item.
+    pub color: Option<ElementPath>,
+    /// Whether its ROI Contour item holds a ROI Display Color element.
+    pub color_held: bool,
+}
+
+/// The elements a rename or recolour of the structure `roi_number` of
+/// `file` changes: see [`EditTargets`]. The structure is the first
+/// Structure Set ROI item with that ROI Number, compared as [`structures`]
+/// compares it, and its other items are matched as there. `None` when no
+/// item has that number. Nothing outside the structure's own items is ever
+/// given.
+pub fn edit_targets(file: &DicomFile, roi_number: &str) -> Option<EditTargets> {
+    let charset = text::charset_of(file);
+    let set = structures(file);
+    let rois = top_items(file, STRUCTURE_SET_ROI);
+    let index = rois.iter().position(|(_, item)| {
+        plain(&item.data_set, ROI_NUMBER).is_some_and(|number| same_number(&number, roi_number))
+    })?;
+    let structure = set.structures.get(index)?.clone();
+    let (roi_path, roi_item) = &rois[index];
+    let at = |path: &NodePath, tag: u32| {
+        path.item_steps(file)
+            .map(|steps| ElementPath::nested(steps, tag))
+    };
+    let name = roi_item
+        .data_set
+        .get(ROI_NAME)
+        .and_then(|_| at(roi_path, ROI_NAME));
+    let observations = top_items(file, RT_ROI_OBSERVATIONS);
+    let label = structure.name.as_deref().and_then(|old| {
+        let (path, item) = matching(&observations, &structure.roi_number)?;
+        let label = text_value(&item.data_set, ROI_OBSERVATION_LABEL, &charset)?;
+        (label == old).then(|| at(path, ROI_OBSERVATION_LABEL))?
+    });
+    let contours = top_items(file, ROI_CONTOUR);
+    let contour = matching(&contours, &structure.roi_number);
+    let color = contour.and_then(|(path, _)| at(path, ROI_DISPLAY_COLOR));
+    let color_held =
+        contour.is_some_and(|(_, item)| item.data_set.get(ROI_DISPLAY_COLOR).is_some());
+    Some(EditTargets {
+        structure,
+        name,
+        label,
+        color,
+        color_held,
+    })
+}
+
 /// The first of `items` whose Referenced ROI Number is `roi_number`.
-fn matching<'a, 'f>(
+pub(crate) fn matching<'a, 'f>(
     items: &'a [(NodePath, &'f Item)],
     roi_number: &str,
 ) -> Option<&'a (NodePath, &'f Item)> {
@@ -158,7 +229,7 @@ fn color(data_set: &DataSet) -> Option<[u8; 3]> {
 }
 
 /// The items of a ROI Contour item's Contour Sequence; none without one.
-fn contour_items(data_set: &DataSet) -> &[Item] {
+pub(crate) fn contour_items(data_set: &DataSet) -> &[Item] {
     data_set.get(CONTOUR_SEQUENCE).map_or(&[], sequence_items)
 }
 
@@ -467,6 +538,110 @@ mod tests {
         assert_eq!(set.structures[0].interpreted_type, None);
         assert_eq!(set.structures[1].name, None);
         assert_eq!(set.structures[2].name, None);
+    }
+
+    fn labelled(number: &[u8], label: &[u8]) -> Vec<Element> {
+        let mut item = observation(number, b"ORGAN ");
+        item.push(text(ROI_OBSERVATION_LABEL, b"SH", label));
+        item
+    }
+
+    fn item_path(sequence: u32, item: usize, tag: u32) -> ElementPath {
+        ElementPath::nested(vec![sigiledit_dicom::PathStep { sequence, item }], tag)
+    }
+
+    // @req-5.5 @unit: a rename sets the ROI Name and, where it is exactly
+    // the old name, the ROI Observation Label; a recolour sets the ROI
+    // Display Color of the ROI Contour item.
+    #[test]
+    fn the_targets_are_the_name_the_matching_label_and_the_colour() {
+        let file = structure_set(
+            vec![roi(b"1 ", b"PTV "), roi(b"2 ", b"BLADDER ")],
+            vec![
+                roi_contour(b"2 ", b"0\\0\\255 ", vec![]),
+                roi_contour(b"1 ", b"255\\0\\0 ", vec![]),
+            ],
+            // The label is padded with NUL; it is still the name.
+            vec![labelled(b"2 ", b"Bladder "), labelled(b"1 ", b"PTV\0")],
+        );
+        let ptv = edit_targets(&file, "1").unwrap();
+        assert_eq!(ptv.structure.name.as_deref(), Some("PTV"));
+        assert_eq!(ptv.name, Some(item_path(STRUCTURE_SET_ROI, 0, ROI_NAME)));
+        assert_eq!(
+            ptv.label,
+            Some(item_path(RT_ROI_OBSERVATIONS, 1, ROI_OBSERVATION_LABEL))
+        );
+        assert_eq!(
+            ptv.color,
+            Some(item_path(ROI_CONTOUR, 1, ROI_DISPLAY_COLOR))
+        );
+        assert!(ptv.color_held);
+        // A label that differs, here only by case, is left alone.
+        let bladder = edit_targets(&file, " 02").unwrap();
+        assert_eq!(
+            bladder.name,
+            Some(item_path(STRUCTURE_SET_ROI, 1, ROI_NAME))
+        );
+        assert_eq!(bladder.label, None);
+        assert_eq!(
+            bladder.color,
+            Some(item_path(ROI_CONTOUR, 0, ROI_DISPLAY_COLOR))
+        );
+        // No such ROI Number.
+        assert_eq!(edit_targets(&file, "3"), None);
+        assert_eq!(edit_targets(&file, ""), None);
+    }
+
+    #[test]
+    fn a_structure_without_its_other_items_has_only_its_name() {
+        let file = structure_set(
+            vec![
+                roi(b"1 ", b"PTV "),
+                vec![text(ROI_NUMBER, b"IS", b"2 ")],
+                roi(b"3 ", b"CTV "),
+            ],
+            vec![vec![text(REFERENCED_ROI_NUMBER, b"IS", b"3 ")]],
+            vec![observation(b"1 ", b"PTV ")],
+        );
+        // No ROI Contour item, and an observation item without a label.
+        let ptv = edit_targets(&file, "1").unwrap();
+        assert!(ptv.name.is_some());
+        assert_eq!((ptv.label, ptv.color, ptv.color_held), (None, None, false));
+        // No ROI Name element: nothing to set it in.
+        let unnamed = edit_targets(&file, "2").unwrap();
+        assert_eq!(unnamed.name, None);
+        // A ROI Contour item without a colour.
+        let ctv = edit_targets(&file, "3").unwrap();
+        assert_eq!(
+            ctv.color,
+            Some(item_path(ROI_CONTOUR, 0, ROI_DISPLAY_COLOR))
+        );
+        assert!(!ctv.color_held);
+        // An empty name has no label to follow it.
+        let file = structure_set(vec![roi(b"1 ", b"")], vec![], vec![labelled(b"1 ", b"")]);
+        assert_eq!(edit_targets(&file, "1").unwrap().label, None);
+    }
+
+    // @req-5.5 @unit: two structures that share a name each give only their
+    // own label.
+    #[test]
+    fn structures_that_share_a_name_give_only_their_own_label() {
+        let file = structure_set(
+            vec![roi(b"1 ", b"RING "), roi(b"2 ", b"RING ")],
+            vec![],
+            vec![labelled(b"1 ", b"RING "), labelled(b"2 ", b"RING ")],
+        );
+        let first = edit_targets(&file, "1").unwrap();
+        let second = edit_targets(&file, "2").unwrap();
+        assert_eq!(
+            first.label,
+            Some(item_path(RT_ROI_OBSERVATIONS, 0, ROI_OBSERVATION_LABEL))
+        );
+        assert_eq!(
+            second.label,
+            Some(item_path(RT_ROI_OBSERVATIONS, 1, ROI_OBSERVATION_LABEL))
+        );
+        assert_eq!(second.name, Some(item_path(STRUCTURE_SET_ROI, 1, ROI_NAME)));
     }
 
     #[test]

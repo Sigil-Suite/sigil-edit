@@ -21,7 +21,9 @@
 //! warning; [`mark_deleted`] lists the elements pending commands deleted,
 //! where they were; [`mark_issues`] gives each row the compliance warning
 //! of its element (13.2), and lists the required attributes the file lacks,
-//! where they would be.
+//! where they would be; [`mark_inside`], which it calls, gives each closed
+//! sequence and item the number of warnings below it, at any depth, so a
+//! warning can be followed down to its element.
 
 use sigiledit_dicom::{DataSet, DicomFile, Element, HeaderForm, Value, Vr};
 
@@ -128,6 +130,10 @@ pub struct TagRow {
     /// [`mark_issues`] where it would be. Like a deleted row's, its `path`
     /// resolves to nothing in the file.
     pub missing: bool,
+    /// For a closed sequence or item, the number of compliance warnings
+    /// below it, at any depth, set by [`mark_inside`]; 0 otherwise, and
+    /// once it is open, as they are then listed.
+    pub inside: usize,
 }
 
 /// The rows of `file` with the sequences and items `expansion` opens, named
@@ -208,6 +214,7 @@ impl Walk<'_> {
                     deleted: false,
                     issue: None,
                     missing: false,
+                    inside: 0,
                 });
                 if open {
                     self.data_set(&item.data_set, part, Some(&item_path));
@@ -357,6 +364,7 @@ fn element_row(
         deleted: false,
         issue: None,
         missing: false,
+        inside: 0,
     }
 }
 
@@ -559,9 +567,13 @@ fn data_set_rows(
 /// marked [`TagRow::missing`] with the warning *Missing*, and its path ends
 /// with [`MISSING_INDEX`], so it never addresses an element.
 ///
+/// Each closed sequence and item gets the number of warnings below it
+/// ([`mark_inside`]).
+///
 /// The rows are the unfiltered tree's: the *Search tags* filter lists no
 /// missing rows.
 pub fn mark_issues(rows: &mut Vec<TagRow>, file: FileId, results: &Results) {
+    mark_inside(rows, file, results);
     for row in rows.iter_mut() {
         if row.kind == TagRowKind::Item || row.deleted || row.missing {
             continue;
@@ -637,8 +649,26 @@ pub fn mark_issues(rows: &mut Vec<TagRow>, file: FileId, results: &Results) {
                     tooltip: finding.message.clone(),
                 }),
                 missing: true,
+                inside: 0,
             },
         );
+    }
+}
+
+/// Gives each closed sequence and item of `rows` of the open file `file`
+/// the number of findings in `results` below it, at any depth
+/// ([`Results::findings_inside`]), and every other row 0: an open one's
+/// warnings are listed beneath it. A deleted row has none. The filter's
+/// rows take it too, from `results` rather than the rows it lists, as it
+/// lists a matching sequence closed and without its items.
+pub fn mark_inside(rows: &mut [TagRow], file: FileId, results: &Results) {
+    for row in rows.iter_mut() {
+        let closed = matches!(row.kind, TagRowKind::Sequence | TagRowKind::Item) && !row.open;
+        row.inside = if closed && !row.deleted && !row.missing {
+            results.findings_inside(file, &row.path)
+        } else {
+            0
+        };
     }
 }
 
@@ -1264,5 +1294,220 @@ mod tests {
         let last = listed.last().unwrap();
         assert!(last.deleted);
         assert_eq!((last.depth, last.tag.as_str()), (0, "(7FE1,0010)"));
+    }
+
+    const BEAMS: u32 = 0x300A_00B0;
+    const CONTROL_POINTS: u32 = 0x300A_0111;
+    const GANTRY_ANGLE: u32 = 0x300A_011E;
+
+    /// The steps to the first control point of the first beam.
+    fn first_point_steps() -> Vec<sigiledit_dicom::PathStep> {
+        use sigiledit_dicom::PathStep;
+        vec![
+            PathStep {
+                sequence: BEAMS,
+                item: 0,
+            },
+            PathStep {
+                sequence: CONTROL_POINTS,
+                item: 0,
+            },
+        ]
+    }
+
+    /// The corpus plan, with the structure set it refers to, its first
+    /// beam's first Gantry Angle not a DS: one warning, two sequences deep.
+    fn plan_with_a_deep_warning() -> Workspace {
+        let corpus = test_corpus::generate(test_corpus::DEFAULT_SEED);
+        let parse = |name: &str| {
+            let bytes = &corpus.files.iter().find(|f| f.name == name).unwrap().bytes;
+            sigiledit_dicom::parse_bytes(bytes, sigiledit_dicom::LoadMode::HeaderFirst).unwrap()
+        };
+        let mut plan = parse("good/rtplan.dcm");
+        let mut data_set = &mut plan.body;
+        for step in first_point_steps() {
+            let element = data_set
+                .elements
+                .iter_mut()
+                .find(|e| e.tag == step.sequence)
+                .unwrap();
+            let Value::Sequence(sequence) = &mut element.value else {
+                panic!("a sequence")
+            };
+            data_set = &mut sequence.items[step.item].data_set;
+        }
+        let angle = data_set
+            .elements
+            .iter_mut()
+            .find(|e| e.tag == GANTRY_ANGLE)
+            .unwrap();
+        angle.value = Value::Bytes(b"ab".to_vec());
+        angle.length = sigiledit_dicom::Length::Defined(2);
+        let mut workspace = one_file(plan);
+        workspace.add(crate::open::LoadBatch {
+            loaded: vec![crate::open::Loaded {
+                location: crate::Location::Disk("/p/b.dcm".into()),
+                file: parse("good/rtstruct.dcm"),
+                bytes: None,
+                stamp: None,
+            }],
+            skipped: Vec::new(),
+            root: "/p".into(),
+            dicomdirs: Vec::new(),
+        });
+        workspace
+    }
+
+    /// The rows of the plan with `expansion`, marked with its check.
+    fn marked(workspace: &Workspace, expansion: &TagExpansion) -> Vec<TagRow> {
+        let id = FileId(0);
+        let mut listed = rows(
+            &workspace.get(id).unwrap().file,
+            expansion,
+            &PrivateDictionaries::new(),
+        );
+        let results = crate::check(workspace, &crate::CheckOptions::default());
+        mark_issues(&mut listed, id, &results);
+        listed
+    }
+
+    /// The (depth, label, inside) of each sequence and item row.
+    fn insides(rows: &[TagRow]) -> Vec<(usize, String, usize)> {
+        rows.iter()
+            .filter(|row| row.kind != TagRowKind::Element)
+            .map(|row| {
+                let label = if row.tag.is_empty() {
+                    row.name.clone()
+                } else {
+                    row.tag.clone()
+                };
+                (row.depth, label, row.inside)
+            })
+            .collect()
+    }
+
+    fn inside_of(rows: &[TagRow], depth: usize, label: &str) -> Vec<usize> {
+        insides(rows)
+            .into_iter()
+            .filter(|(d, l, _)| *d == depth && l == label)
+            .map(|(_, _, inside)| inside)
+            .collect()
+    }
+
+    // @req-13.2 @unit: a closed sequence counts the warnings below it; open,
+    // it counts none, as they are listed beneath it.
+    #[test]
+    fn a_closed_sequence_counts_the_warnings_inside_and_an_open_one_does_not() {
+        let workspace = plan_with_a_deep_warning();
+        let file = &workspace.get(FileId(0)).unwrap().file;
+        let closed = marked(&workspace, &TagExpansion::new());
+        assert_eq!(inside_of(&closed, 0, "(300A,00B0)"), [1]);
+        assert!(
+            closed
+                .iter()
+                .filter(|row| row.tag != "(300A,00B0)")
+                .all(|row| row.inside == 0),
+            "{:?}",
+            insides(&closed)
+        );
+
+        let mut expansion = TagExpansion::new();
+        expansion.toggle(&beam_sequence(file));
+        let open = marked(&workspace, &expansion);
+        assert_eq!(inside_of(&open, 0, "(300A,00B0)"), [0]);
+        // Each closed item counts only its own: the first beam's.
+        assert_eq!(inside_of(&open, 1, "Item 1"), [1]);
+        assert_eq!(inside_of(&open, 1, "Item 2"), [0]);
+
+        // Closed again, the count is back.
+        expansion.toggle(&beam_sequence(file));
+        assert_eq!(
+            inside_of(&marked(&workspace, &expansion), 0, "(300A,00B0)"),
+            [1]
+        );
+    }
+
+    // @req-13.2 @unit: a warning two sequences deep is counted on every
+    // closed sequence and item above it, down to its own item.
+    #[test]
+    fn a_warning_two_sequences_deep_is_counted_on_each_closed_row_above_it() {
+        let workspace = plan_with_a_deep_warning();
+        let file = &workspace.get(FileId(0)).unwrap().file;
+        let beams = beam_sequence(file);
+        let first = beams.item_at(0).unwrap();
+        let mut expansion = TagExpansion::new();
+        expansion.toggle(&beams);
+        expansion.toggle(&first);
+        let listed = marked(&workspace, &expansion);
+        // The first beam is open: its control points are closed.
+        assert_eq!(inside_of(&listed, 1, "Item 1"), [0]);
+        assert_eq!(inside_of(&listed, 2, "(300A,0111)"), [1]);
+        let points = listed
+            .iter()
+            .find(|row| row.tag == "(300A,0111)")
+            .unwrap()
+            .path
+            .clone();
+
+        expansion.toggle(&points);
+        let listed = marked(&workspace, &expansion);
+        assert_eq!(inside_of(&listed, 2, "(300A,0111)"), [0]);
+        assert_eq!(inside_of(&listed, 3, "Item 1"), [1]);
+        assert_eq!(inside_of(&listed, 3, "Item 2"), [0]);
+
+        expansion.toggle(&points.item_at(0).unwrap());
+        let listed = marked(&workspace, &expansion);
+        assert!(listed.iter().all(|row| row.inside == 0));
+        let angle = row(&listed, "(300A,011E)");
+        assert_eq!(angle.issue.as_ref().unwrap().label, "VR");
+    }
+
+    // @req-13.2 @unit: an attribute missing from a closed item is counted
+    // on it and on the sequences above it.
+    #[test]
+    fn an_attribute_missing_from_a_closed_item_is_counted_on_it() {
+        let change = |file: &mut DicomFile| remove_in_first_beam(file, 0x300A_00B2);
+        let (mut closed, results) = checked_plan(change, |_, _| {});
+        mark_issues(&mut closed, FileId(0), &results);
+        assert_eq!(row(&closed, "(300A,00B0)").inside, 1);
+
+        let (mut open, results) = checked_plan(change, |file, expansion| {
+            expansion.toggle(&beam_sequence(file));
+        });
+        mark_issues(&mut open, FileId(0), &results);
+        assert_eq!(inside_of(&open, 1, "Item 1"), [1]);
+        assert_eq!(inside_of(&open, 1, "Item 2"), [0]);
+    }
+
+    // @req-13.2 @unit: an edit that clears the last warning below a closed
+    // sequence clears its count.
+    #[test]
+    fn an_edit_that_clears_the_last_warning_clears_the_count() {
+        use crate::commands::{CommandKind, Edit, Source};
+        use sigiledit_dicom::ElementPath;
+        let mut workspace = plan_with_a_deep_warning();
+        let closed = TagExpansion::new();
+        assert_eq!(
+            inside_of(&marked(&workspace, &closed), 0, "(300A,00B0)"),
+            [1]
+        );
+        workspace
+            .apply(
+                CommandKind::SetValue,
+                vec![Edit::set_value(
+                    FileId(0),
+                    ElementPath::nested(first_point_steps(), GANTRY_ANGLE),
+                    "90",
+                )],
+                Source::User,
+            )
+            .unwrap();
+        let listed = marked(&workspace, &closed);
+        assert!(listed.iter().all(|row| row.inside == 0));
+        workspace.undo().unwrap();
+        assert_eq!(
+            inside_of(&marked(&workspace, &closed), 0, "(300A,00B0)"),
+            [1]
+        );
     }
 }

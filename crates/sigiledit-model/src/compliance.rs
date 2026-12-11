@@ -374,6 +374,8 @@ pub struct Results {
     at_element: HashMap<(FileId, NodePath), Vec<At>>,
     missing: HashMap<FileId, Vec<At>>,
     counts: HashMap<FileId, usize>,
+    /// The number of findings below each sequence and item that has any.
+    inside: HashMap<(FileId, NodePath), usize>,
 }
 
 impl Results {
@@ -395,15 +397,25 @@ impl Results {
                             finding: finding_index,
                         };
                         *results.counts.entry(file.file).or_default() += 1;
-                        match &finding.place {
-                            Place::Element(path) => results
-                                .at_element
-                                .entry((file.file, path.clone()))
-                                .or_default()
-                                .push(at),
-                            Place::Missing { .. } => {
-                                results.missing.entry(file.file).or_default().push(at)
+                        // The innermost sequence or item it is below.
+                        let below = match &finding.place {
+                            Place::Element(path) => {
+                                results
+                                    .at_element
+                                    .entry((file.file, path.clone()))
+                                    .or_default()
+                                    .push(at);
+                                path.parent()
                             }
+                            Place::Missing { target, .. } => {
+                                results.missing.entry(file.file).or_default().push(at);
+                                target.item.clone()
+                            }
+                        };
+                        let mut above = below;
+                        while let Some(path) = above {
+                            above = path.parent();
+                            *results.inside.entry((file.file, path)).or_default() += 1;
                         }
                     }
                 }
@@ -451,6 +463,13 @@ impl Results {
             .get(&(file, path.clone()))
             .map(|list| list.iter().map(|&at| self.finding(at)).collect())
             .unwrap_or_default()
+    }
+
+    /// The number of findings below the sequence or item at `path` of
+    /// `file`, at any depth: on its elements, and attributes missing from
+    /// its items, but not on the sequence itself. 0 for an element.
+    pub fn findings_inside(&self, file: FileId, path: &NodePath) -> usize {
+        self.inside.get(&(file, path.clone())).copied().unwrap_or(0)
     }
 
     /// The findings of attributes `file` lacks.
@@ -2220,5 +2239,65 @@ mod tests {
             results.all().cloned().collect::<Vec<_>>()
         );
         assert_eq!(fewer.revision(), workspace.revision());
+    }
+
+    // @req-13.2 @unit: each sequence and item counts the findings below it,
+    // at any depth, missing attributes included, and not its own; an
+    // element counts none.
+    #[test]
+    fn a_sequence_and_an_item_count_the_findings_below_them() {
+        let workspace = plan_with(|f| {
+            let beams = beams(f);
+            beams[0].data_set.elements.retain(|e| e.tag != FINAL_WEIGHT);
+            let points = beams[0]
+                .data_set
+                .elements
+                .iter_mut()
+                .find(|e| e.tag == CONTROL_POINTS)
+                .unwrap();
+            let angle = items(points)[0]
+                .data_set
+                .elements
+                .iter_mut()
+                .find(|e| e.tag == GANTRY_ANGLE)
+                .unwrap();
+            angle.value = Value::Bytes(b"ab".to_vec());
+            angle.length = Length::Defined(2);
+        });
+        let results = check(&workspace, &CheckOptions::default());
+        assert_eq!(findings(&results, PLAN).len(), 2);
+        let file = &workspace.get(PLAN).unwrap().file;
+        let index = |data_set: &sigiledit_dicom::DataSet, tag: u32| {
+            data_set.elements.iter().position(|e| e.tag == tag).unwrap()
+        };
+        let sequence = NodePath::top(Part::Body, index(&file.body, BEAMS), BEAMS);
+        let beam = |n: usize| sequence.item_at(n).unwrap();
+        let first = &beam(0).item(file).unwrap().data_set;
+        let points = beam(0)
+            .element_at(index(first, CONTROL_POINTS), CONTROL_POINTS)
+            .unwrap();
+        let point = |n: usize| points.item_at(n).unwrap();
+        let angle = point(0)
+            .element_at(
+                index(&point(0).item(file).unwrap().data_set, GANTRY_ANGLE),
+                GANTRY_ANGLE,
+            )
+            .unwrap();
+        assert_eq!(results.findings_at(PLAN, &angle).len(), 1);
+
+        let inside = |path: &NodePath| results.findings_inside(PLAN, path);
+        // The missing weight and the angle two sequences down.
+        assert_eq!(inside(&sequence), 2);
+        assert_eq!(inside(&beam(0)), 2);
+        assert_eq!(inside(&beam(1)), 0);
+        assert_eq!(inside(&points), 1);
+        assert_eq!(inside(&point(0)), 1);
+        assert_eq!(inside(&point(1)), 0);
+        assert_eq!(
+            inside(&angle),
+            0,
+            "an element's own finding is not inside it"
+        );
+        assert_eq!(results.findings_inside(FileId(1), &sequence), 0);
     }
 }

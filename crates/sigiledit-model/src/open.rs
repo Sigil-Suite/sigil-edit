@@ -228,8 +228,9 @@ pub struct Loaded {
     pub location: Location,
     /// The file, parsed header-first.
     pub file: DicomFile,
-    /// A zip entry's bytes; `None` for a disk file.
-    pub bytes: Option<Vec<u8>>,
+    /// A zip entry's bytes, shared rather than copied; `None` for a disk
+    /// file.
+    pub bytes: Option<std::sync::Arc<[u8]>>,
     /// A disk file's stamp, taken before it was parsed; `None` for a zip
     /// entry.
     pub stamp: Option<FileStamp>,
@@ -601,7 +602,7 @@ impl Reader<'_> {
                 Ok(file) => self.loaded.push(Loaded {
                     location,
                     file,
-                    bytes: Some(bytes),
+                    bytes: Some(bytes.into()),
                     stamp: None,
                 }),
                 Err(error) => self.skip(location, error.into()),

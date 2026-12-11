@@ -166,6 +166,83 @@ pub enum CommandKind {
     /// UID follow on its own, undone together. Built by
     /// [`Workspace::regenerate_uids`](crate::Workspace::regenerate_uids).
     RegenerateUids,
+    /// Scales the MU of one Fraction Group of a photon or electron plan
+    /// (requirement 5.5): every Beam Meterset (300A,0086) of the group's
+    /// Referenced Beam Sequence, by a factor or to a total, one line per
+    /// beam. Built by [`Workspace::scale_mu`](crate::Workspace::scale_mu).
+    ScaleMu,
+    /// Sets one beam's gantry, collimator or couch angle of a photon or
+    /// electron plan (requirement 5.5): the new value on every control
+    /// point of the beam that holds its own value for that angle, one line
+    /// each. Built by [`Workspace::set_angle`](crate::Workspace::set_angle).
+    SetAngle,
+    /// Changes an arc beam's gantry angles by a change (requirement 5.9):
+    /// the whole arc, or only its start or its stop, one line per control
+    /// point changed; the Gantry Rotation Direction is kept. Built by
+    /// [`Workspace::edit_arc`](crate::Workspace::edit_arc).
+    EditArc,
+    /// Shifts the isocenter of a photon or electron plan (requirement
+    /// 5.8): one offset, in mm in the DICOM patient coordinate system,
+    /// added to every Isocenter Position (300A,012C) a control point of the
+    /// plan's beams holds, one line each. Built by
+    /// [`Workspace::shift_isocenter`](crate::Workspace::shift_isocenter).
+    ShiftIsocenter,
+    /// Renames a structure of an RT Structure Set (requirement 5.5): its
+    /// ROI Name (3006,0026) and, where it is exactly the old name, its ROI
+    /// Observation Label (3006,0085). Built by
+    /// [`Workspace::rename_structure`](crate::Workspace::rename_structure).
+    RenameStructure,
+    /// Sets the ROI Display Color (3006,002A) of a structure of an RT
+    /// Structure Set (requirement 5.5). Built by
+    /// [`Workspace::recolor_structure`](crate::Workspace::recolor_structure).
+    RecolorStructure,
+}
+
+/// What a command does to an RT plan, for the stale-dose flag (requirement
+/// 5.7): a dose of a plan with a pending [`PlanEffect::Geometry`] or
+/// [`PlanEffect::Mu`] command no longer matches it. Read from the command's
+/// kind alone, so a restored command has it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlanEffect {
+    /// Nothing a dose depends on: every tag edit, and every command that is
+    /// not a semantic plan edit.
+    None,
+    /// The plan's geometry: its beam angles or isocenter.
+    Geometry,
+    /// The plan's MU.
+    Mu,
+}
+
+impl CommandKind {
+    /// What a command of this kind does to the plan it changes. Matched
+    /// exhaustively, so a new kind must say.
+    pub fn plan_effect(self) -> PlanEffect {
+        match self {
+            CommandKind::SetValue
+            | CommandKind::DeleteElement
+            | CommandKind::SwitchToUtf8
+            | CommandKind::AddElement
+            | CommandKind::AddPrivateElement
+            | CommandKind::ItemAdd
+            | CommandKind::ItemRemove
+            | CommandKind::ItemMove
+            | CommandKind::Paste
+            | CommandKind::AddMissing
+            | CommandKind::BulkEdit
+            | CommandKind::FindReplace
+            | CommandKind::MergePatients
+            | CommandKind::SplitPatient
+            | CommandKind::MoveToPatient
+            | CommandKind::FollowUid
+            | CommandKind::RegenerateUids
+            | CommandKind::RenameStructure
+            | CommandKind::RecolorStructure => PlanEffect::None,
+            CommandKind::ScaleMu => PlanEffect::Mu,
+            CommandKind::SetAngle | CommandKind::EditArc | CommandKind::ShiftIsocenter => {
+                PlanEffect::Geometry
+            }
+        }
+    }
 }
 
 /// The title of a [`CommandKind::SwitchToUtf8`] command in pending changes.
@@ -543,6 +620,9 @@ pub struct Command {
     pub patients: BTreeSet<PatientKey>,
     /// How it is shown.
     pub description: Description,
+    /// The agent tool that made it (12.8), such as `set_element`; `None`
+    /// for the user's own edits. Set by [`Workspace::name_tool_of_last`].
+    pub tool: Option<String>,
 }
 
 impl Command {
@@ -964,6 +1044,20 @@ impl Workspace {
         edits: Vec<Edit>,
         source: Source,
     ) -> Result<&Command, ApplyError> {
+        self.apply_titled(kind, edits, source, None)
+    }
+
+    /// [`Workspace::apply`], with `title` in place of the one worked out
+    /// from the kind and the changed elements, when given: for a semantic
+    /// edit whose title its elements' labels cannot say (*Scale MU ×1.1 of
+    /// "Plan"*).
+    pub(crate) fn apply_titled(
+        &mut self,
+        kind: CommandKind,
+        edits: Vec<Edit>,
+        source: Source,
+        title: Option<String>,
+    ) -> Result<&Command, ApplyError> {
         if edits.is_empty() {
             return Err(ApplyError::Empty);
         }
@@ -1245,7 +1339,7 @@ impl Workspace {
         patients.extend(after);
         let last_tag = changes.last().map_or(0, |change| change.path().tag);
         let last_label = labels.last().cloned().unwrap_or_default();
-        let title = match (kind, labels.as_slice()) {
+        let title = title.unwrap_or_else(|| match (kind, labels.as_slice()) {
             (CommandKind::SetValue, [label]) => format!("Set {label}"),
             (CommandKind::SetValue, _) => format!("Set {} values", labels.len()),
             (CommandKind::DeleteElement, [label]) => format!("Delete {label}"),
@@ -1314,7 +1408,30 @@ impl Workspace {
                 "Regenerate UIDs in {}",
                 count_text(files.len(), "file", "files")
             ),
-        };
+            (CommandKind::ScaleMu, _) => {
+                format!("Scale MU in {}", count_text(labels.len(), "beam", "beams"))
+            }
+            (CommandKind::SetAngle, _) => format!(
+                "Set an angle at {}",
+                count_text(labels.len(), "control point", "control points")
+            ),
+            (CommandKind::EditArc, _) => format!(
+                "Change an arc at {}",
+                count_text(labels.len(), "control point", "control points")
+            ),
+            (CommandKind::ShiftIsocenter, _) => format!(
+                "Shift isocenter at {}",
+                count_text(labels.len(), "control point", "control points")
+            ),
+            (CommandKind::RenameStructure, _) => format!(
+                "Rename a structure at {}",
+                count_text(labels.len(), "element", "elements")
+            ),
+            (CommandKind::RecolorStructure, _) => format!(
+                "Recolor a structure at {}",
+                count_text(labels.len(), "element", "elements")
+            ),
+        });
         let command = Command {
             kind,
             source,
@@ -1325,6 +1442,7 @@ impl Workspace {
                 place,
                 lines,
             },
+            tool: None,
         };
         self.history.mark(&command);
         self.history.undo.push(command);
@@ -1470,6 +1588,18 @@ impl Workspace {
         self.history.mark(&command);
         self.history.undo.push(command);
         self.history.undo.last()
+    }
+
+    /// Names `tool` as the agent tool that made the latest pending command
+    /// (12.8), as the pending changes and the change log show it. Nothing
+    /// changes unless that command's source is [`Source::Agent`]: a user's
+    /// edit names no tool. Called right after an agent's edit is applied.
+    pub fn name_tool_of_last(&mut self, tool: &str) {
+        if let Some(command) = self.history.undo.last_mut()
+            && command.source == Source::Agent
+        {
+            command.tool = Some(tool.to_owned());
+        }
     }
 
     /// Whether a command can be undone.
@@ -1718,6 +1848,27 @@ mod tests {
         by_user.undo().unwrap();
         by_agent.undo().unwrap();
         assert_eq!(files(&by_user), files(&by_agent));
+    }
+
+    // @req-12.8 @unit: the tool is named on the latest command only when an
+    // agent made it; a user's edit names none, and the name stays through
+    // undo and redo.
+    #[test]
+    fn a_tool_is_named_only_on_an_agents_latest_command() {
+        let mut workspace = three_files();
+        workspace.name_tool_of_last("set_element");
+        assert!(workspace.pending().is_empty(), "nothing to name");
+        set(&mut workspace, vec![name(0, "A^B")], Source::User);
+        workspace.name_tool_of_last("set_element");
+        assert_eq!(workspace.pending()[0].tool, None, "a user's edit");
+        set(&mut workspace, vec![name(1, "C^D")], Source::Agent);
+        assert_eq!(workspace.pending()[1].tool, None, "until named");
+        workspace.name_tool_of_last("set_element");
+        assert_eq!(workspace.pending()[1].tool.as_deref(), Some("set_element"));
+        assert_eq!(workspace.pending()[0].tool, None, "only the latest");
+        workspace.undo().unwrap();
+        workspace.redo().unwrap();
+        assert_eq!(workspace.pending()[1].tool.as_deref(), Some("set_element"));
     }
 
     // @req-2.4: a Patient ID edit touches the patient the file leaves and

@@ -14,6 +14,10 @@
 //!   its contour count and the slices its contours cover.
 //! - **Selection:** a row is selected while the tag table's selected row is
 //!   inside one of its structure's items ([`crate::inspector_view::row_for`]).
+//! - **Footer** (5.5): *Rename…* and *Change color…*, acting on the
+//!   selected structure ([`footer`]). With none selected both are disabled;
+//!   *Change color…* is disabled too for a structure with no ROI Contour
+//!   item, with a tooltip saying why.
 //!
 //! The rows are read from the file as the workspace holds it, so a pending
 //! edit shows at once. The model is set on the window once and refilled in
@@ -31,6 +35,53 @@ use crate::ui::StructureRow;
 
 /// What shows for a structure with no name.
 pub const NO_NAME: &str = "—";
+
+/// The tooltip of a disabled *Change color…* for a structure with no ROI
+/// Contour item.
+pub const NO_CONTOUR_ITEM: &str = "This structure has no contour item to hold a colour.";
+
+/// (3006,0039) ROI Contour Sequence.
+const ROI_CONTOUR: u32 = 0x3006_0039;
+
+/// Whether `structure` has a ROI Contour item, which holds its colour.
+pub fn has_contour_item(structure: &Structure) -> bool {
+    structure.paths.iter().any(|path| {
+        path.levels
+            .first()
+            .is_some_and(|level| level.tag == ROI_CONTOUR)
+    })
+}
+
+/// The footer's state for the selected structure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Footer {
+    /// Whether *Rename…* is enabled.
+    pub rename_enabled: bool,
+    /// Whether *Change color…* is enabled.
+    pub color_enabled: bool,
+    /// The tooltip of *Change color…*: why it is disabled when a structure
+    /// is selected, or empty.
+    pub color_tooltip: String,
+}
+
+/// The footer for `selected`, the structure selected, if any: both buttons
+/// disabled with none; *Change color…* disabled, with [`NO_CONTOUR_ITEM`],
+/// for a structure with no ROI Contour item.
+pub fn footer(selected: Option<&Structure>) -> Footer {
+    let Some(structure) = selected else {
+        return Footer::default();
+    };
+    let contour = has_contour_item(structure);
+    Footer {
+        rename_enabled: true,
+        color_enabled: contour,
+        color_tooltip: if contour {
+            String::new()
+        } else {
+            NO_CONTOUR_ITEM.to_owned()
+        },
+    }
+}
 
 /// The line under the title: *RTSTRUCT · 1 structure* or *RTSTRUCT · N
 /// structures*, then * · on <series>* when `on` names one.
@@ -95,11 +146,13 @@ fn ui_row(index: usize, structure: &Structure, selected: bool) -> StructureRow {
     }
 }
 
-/// The view's state: the rows the window draws, the paths of each row's
-/// structure, and the line under the title.
+/// The view's state: the rows the window draws, the structures they show
+/// and the paths of each, the row selected, and the line under the title.
 pub struct StructureViewState {
     model: Rc<VecModel<StructureRow>>,
+    structures: Vec<Structure>,
     paths: Vec<Vec<NodePath>>,
+    chosen: Option<usize>,
     subtitle: String,
 }
 
@@ -107,7 +160,9 @@ impl Default for StructureViewState {
     fn default() -> Self {
         StructureViewState {
             model: Rc::new(VecModel::default()),
+            structures: Vec::new(),
             paths: Vec::new(),
+            chosen: None,
             subtitle: String::new(),
         }
     }
@@ -134,7 +189,9 @@ impl StructureViewState {
         selected: Option<&NodePath>,
     ) {
         let Some(set) = set else {
+            self.structures.clear();
             self.paths.clear();
+            self.chosen = None;
             self.subtitle.clear();
             self.model.set_vec(Vec::new());
             return;
@@ -149,7 +206,9 @@ impl StructureViewState {
             .as_deref()
             .map(|uid| series_shown(tree, uid));
         self.subtitle = subtitle_text(set.structures.len(), on.as_deref());
+        self.structures = set.structures.clone();
         let chosen = selected.and_then(|node| row_for(&self.paths, node));
+        self.chosen = chosen;
         let rows: Vec<StructureRow> = set
             .structures
             .iter()
@@ -173,6 +232,7 @@ impl StructureViewState {
     /// in, and no other; changes only the rows whose selection changes.
     pub fn select(&mut self, selected: Option<&NodePath>) {
         let chosen = selected.and_then(|node| row_for(&self.paths, node));
+        self.chosen = chosen;
         for index in 0..self.model.row_count() {
             let Some(mut row) = self.model.row_data(index) else {
                 continue;
@@ -189,6 +249,18 @@ impl StructureViewState {
     /// Structure Set ROI item.
     pub fn first_path(&self, index: usize) -> Option<NodePath> {
         self.paths.get(index)?.first().cloned()
+    }
+
+    /// The selected row's index and its structure, as last listed; `None`
+    /// when no row is selected.
+    pub fn selected(&self) -> Option<(usize, &Structure)> {
+        let index = self.chosen?;
+        Some((index, self.structures.get(index)?))
+    }
+
+    /// The footer for the selected structure: see [`footer`].
+    pub fn footer(&self) -> Footer {
+        footer(self.selected().map(|(_, structure)| structure))
     }
 
     /// The line under the title; empty with no structure set.
@@ -294,6 +366,68 @@ mod tests {
         one.contours = 1;
         one.slices = 1;
         assert_eq!(accessible_text(&one), "—, 1 contour, 1 slice");
+    }
+
+    // @req-5.5 @unit: with no structure selected both buttons are
+    // disabled; a structure with no ROI Contour item cannot be recoloured,
+    // and the tooltip says why.
+    #[test]
+    fn the_footer_follows_the_selected_structure() {
+        assert_eq!(
+            footer(None),
+            Footer {
+                rename_enabled: false,
+                color_enabled: false,
+                color_tooltip: String::new(),
+            }
+        );
+        let with_contour = structure(Some("PTV"), None, 0);
+        assert!(has_contour_item(&with_contour));
+        assert_eq!(
+            footer(Some(&with_contour)),
+            Footer {
+                rename_enabled: true,
+                color_enabled: true,
+                color_tooltip: String::new(),
+            }
+        );
+        let mut without = with_contour.clone();
+        without.paths.truncate(1);
+        assert!(!has_contour_item(&without));
+        assert_eq!(
+            footer(Some(&without)),
+            Footer {
+                rename_enabled: true,
+                color_enabled: false,
+                color_tooltip: "This structure has no contour item to hold a colour.".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_selected_structure_follows_the_selection() {
+        let set = StructureSet {
+            structures: vec![
+                structure(Some("PTV"), Some("PTV"), 0),
+                structure(Some("CTV"), None, 1),
+            ],
+            referenced_series: None,
+        };
+        let tree = PatientTree::default();
+        let mut state = StructureViewState::new();
+        state.refresh(Some(&set), &tree, None);
+        assert_eq!(state.selected(), None);
+        assert!(!state.footer().rename_enabled);
+        state.select(Some(&set.structures[1].paths[0]));
+        let (index, structure) = state.selected().unwrap();
+        assert_eq!((index, structure.name.as_deref()), (1, Some("CTV")));
+        assert!(state.footer().rename_enabled);
+        state.refresh(Some(&set), &tree, Some(&set.structures[0].paths[1]));
+        assert_eq!(state.selected().map(|(index, _)| index), Some(0));
+        state.select(None);
+        assert_eq!(state.selected(), None);
+        state.refresh(None, &tree, Some(&set.structures[0].paths[0]));
+        assert_eq!(state.selected(), None);
     }
 
     #[test]

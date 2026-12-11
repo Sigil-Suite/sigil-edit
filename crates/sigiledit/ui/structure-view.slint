@@ -4,6 +4,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
 
 // The RT view at the top of the inspector, chosen by the kind of the
 // instance in the tag table (`src/inspector_view.rs`); `none` shows none.
@@ -143,15 +144,27 @@ component ColumnHead inherits Text {
 // The structure set view (RT views page; requirement 5.1): an RT Structure
 // Set's structures, one row each, read-only. The panel frame: `panel`, a
 // `line` border and a 10 px radius; a header with the title and one muted
-// line; the column heads; and the rows, which scroll. Only the rows in view
+// line; the column heads; the rows, which scroll; and the footer, with a
+// `line` border above it and two equal buttons, *Rename…* and *Change
+// color…*, acting on the selected structure (5.5). Only the rows in view
 // are built.
 export component StructureSetView inherits Rectangle {
     // *RTSTRUCT · N structures · on <series>*.
     in property <string> subtitle;
     in property <[StructureRow]> rows;
+    // The footer (5.5): both buttons disabled with no structure selected;
+    // *Change color…* disabled too, with `color-tooltip` saying why, for a
+    // structure with no ROI Contour item.
+    in property <bool> rename-enabled;
+    in property <bool> color-enabled;
+    in property <string> color-tooltip;
 
     // A row was clicked: select its structure in the tag tree.
     callback row-clicked(int);
+    // *Rename…* and *Change color…*: open their dialog on the selected
+    // structure.
+    callback rename-clicked();
+    callback color-clicked();
 
     background: Tokens.panel;
     border-color: Tokens.line;
@@ -227,6 +240,42 @@ export component StructureSetView inherits Rectangle {
                 data: row;
                 clicked => {
                     root.row-clicked(row.index);
+                }
+            }
+        }
+
+        // The footer, with a `line` border above it.
+        Rectangle {
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Tokens.line;
+            }
+
+            HorizontalLayout {
+                padding-left: Columns.padding;
+                padding-right: Columns.padding;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+
+                CardButton {
+                    text: "Rename…";
+                    horizontal-stretch: 1;
+                    enabled: root.rename-enabled;
+                    clicked => {
+                        root.rename-clicked();
+                    }
+                }
+
+                CardButton {
+                    text: "Change color…";
+                    horizontal-stretch: 1;
+                    enabled: root.color-enabled;
+                    tooltip: root.color-tooltip;
+                    clicked => {
+                        root.color-clicked();
+                    }
                 }
             }
         }

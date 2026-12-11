@@ -30,6 +30,15 @@ regex = "1"
 # as JSON. Pure Rust, so the crate still builds for wasm32.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Decodes JPEG baseline frames for display (requirement 8.3). Pure Rust,
+# so the crate still builds for wasm32; without `rayon`, which needs
+# threads the web build does not have. MIT or Apache-2.0.
+jpeg-decoder = { version = "0.3", default-features = false }
+# Decodes JPEG 2000 frames for display (requirement 8.3). Pure Rust and
+# memory-safe, so the crate still builds for wasm32; without `simd`, which
+# brings unsafe code, and without `image`, which it does not need. MIT or
+# Apache-2.0.
+hayro-jpeg2000 = { version = "0.6", default-features = false, features = ["std"] }
 
 [features]
 # The text quoted from the DICOM Standard and the IHE-RO Technical

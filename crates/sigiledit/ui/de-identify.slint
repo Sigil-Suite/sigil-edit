@@ -1,0 +1,1046 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
+import { CheckBox } from "find-view.slint";
+
+// One profile option's checkbox: its label, whether it is ticked, and
+// whether it can be (Retain UIDs is not while Regenerate UIDs is ticked).
+export struct DeidOptionRow {
+    text: string,
+    checked: bool,
+    enabled: bool,
+}
+
+// One row of the replacement values: the tag (empty for the date offset),
+// the name, the value typed, the placeholder of an empty field, the note
+// (the reason when the value is not valid), and whether it can be removed.
+export struct DeidValueRow {
+    tag: string,
+    name: string,
+    value: string,
+    placeholder: string,
+    note: string,
+    invalid: bool,
+    removable: bool,
+}
+
+// One attribute *+ Add attribute…* offers.
+export struct DeidAddMatch {
+    tag: string,
+    name: string,
+}
+
+// One row of the dry run: its label and its count.
+export struct DeidCountRow {
+    label: string,
+    count: string,
+}
+
+// A checkbox and its label, the whole row a click target; faded and inert
+// when disabled.
+component DeidCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: row.preferred-height;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled(!root.checked);
+        }
+    }
+
+    row := HorizontalLayout {
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+
+            CheckBox {
+                checked: root.checked;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Tokens.fg;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if root.enabled {
+                root.toggled(!root.checked);
+            }
+        }
+    }
+}
+
+// A value field (IBM Plex Mono, `sunk`, `line2` border, `accent` focused,
+// `err` when the value is not valid) that follows `value` as Rust gives it
+// without losing what is being typed.
+component DeidField inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> invalid;
+    callback edited(string);
+
+    init => {
+        input.text = root.value;
+    }
+    changed value => {
+        if input.text != root.value {
+            input.text = root.value;
+        }
+    }
+
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.invalid ? Tokens.err : (input.has-focus ? Tokens.accent : Tokens.line2);
+    background: Tokens.sunk;
+
+    if input.text == "": Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Tokens.muted;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Tokens.fg;
+        selection-background-color: Tokens.accentbg;
+        selection-foreground-color: Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accessible-value: self.text;
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}
+
+// A muted label over a group of the settings column.
+component DeidLabel inherits Text {
+    color: Tokens.muted;
+    font-size: Tokens.body-size;
+    accessible-role: none;
+}
+
+// The *De-identify* dialog (design page *De-identify*; 7.2, 7.6, 7.7),
+// opened by File › De-identify… for the current patient. A modal card on
+// `panel`, 1 px `line2` border, 12 px radius. Four parts: the title bar
+// (the title, the patient and *always written as copies*, the scope list,
+// ✕); the settings column, taking the free width; the 360 px *Before you
+// export* column on `sunk`; and the footer (the note, *Cancel*, and the
+// primary button). The columns sit side by side and each scrolls, so the
+// card fits the 1024 × 700 window.
+//
+// Rust works out everything shown (`src/deidentify.rs`). ✕, *Cancel* and Esc
+// raise `cancelled`: nothing is written, and a run writing is stopped. The
+// primary button raises `confirmed`, which writes the copies; what the run
+// did shows at the top of *Before you export*. No control saves in place.
+export component DeidentifyPanel inherits Rectangle {
+    in property <string> patient;
+    in property <[string]> scopes;
+    in property <int> scope-index;
+    in property <string> profile;
+    in property <[DeidOptionRow]> options;
+    in property <[string]> option-notes;
+    in property <[DeidValueRow]> rows;
+    in property <bool> adding;
+    in property <string> add-query;
+    in property <[DeidAddMatch]> add-matches;
+    in property <string> save-text;
+    in property <bool> can-save-values;
+    in property <bool> save-values;
+    in property <string> saved-note;
+    in property <string> regenerate-text;
+    in property <bool> regenerate;
+    in property <bool> regenerate-enabled;
+    in property <string> output-folder;
+    in property <string> warning;
+    in property <string> copies;
+    in property <string> burned-count;
+    in property <[string]> burned-files;
+    in property <[string]> may-contain;
+    in property <string> burned-note;
+    in property <[string]> statements;
+    in property <string> dry-status;
+    in property <[DeidCountRow]> dry-rows;
+    in property <[string]> dry-notes;
+    in property <string> footer-note;
+    in property <string> primary-text;
+    in property <bool> can-run;
+    in property <string> blocked;
+    in property <string> notice;
+    // While a run writes: the primary button is disabled and *Cancel*
+    // stops the run.
+    in property <bool> busy;
+    // What the last run did, line by line; `result-failed` when it wrote
+    // nothing.
+    in property <[string]> result;
+    in property <bool> result-failed;
+    // *Cancel*, or *Close* once a run has ended.
+    in property <string> cancel-text: "Cancel";
+
+    callback scope-chosen(int);
+    callback option-toggled(int, bool);
+    callback value-edited(int, string);
+    callback row-removed(int);
+    callback add-requested();
+    callback add-query-edited(string);
+    callback add-picked(int);
+    callback add-cancelled();
+    callback save-toggled(bool);
+    callback load-saved();
+    callback forget-saved();
+    callback regenerate-toggled(bool);
+    callback choose-output-folder();
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 12px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "De-identify";
+
+    // Clicks on the dialog stay in it.
+    TouchArea { }
+
+    // Esc closes it, as *Cancel* does.
+    FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    VerticalLayout {
+        // The title bar.
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 12px;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 10px;
+
+            Text {
+                text: "De-identify";
+                color: Tokens.fg;
+                font-size: 16px;
+                font-weight: 600;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+
+            Text {
+                text: root.patient;
+                color: Tokens.muted;
+                font-size: Tokens.body-size;
+                overflow: elide;
+                min-width: 0;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-label: "De-identify patient";
+                accessible-value: self.text;
+            }
+
+            ComboBox {
+                width: min(300px, max(160px, root.width * 0.3));
+                model: root.scopes;
+                current-index: root.scope-index;
+                accessible-label: "Scope";
+                selected => {
+                    root.scope-chosen(self.current-index);
+                }
+            }
+
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: 6px;
+                background: close-touch.has-hover ? Tokens.bg : transparent;
+                accessible-role: button;
+                accessible-label: "Close";
+                accessible-action-default => {
+                    root.cancelled();
+                }
+
+                Text {
+                    text: "✕";
+                    color: Tokens.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                close-touch := TouchArea {
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        // The two columns, side by side, each scrolling.
+        HorizontalLayout {
+            vertical-stretch: 1;
+            min-height: 120px;
+
+            settings := ScrollView {
+                horizontal-stretch: 1;
+                preferred-height: settings-body.preferred-height;
+                content-width: self.visible-width;
+                content-height: settings-body.preferred-height;
+
+                settings-body := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: settings.visible-width;
+                    padding: 20px;
+                    spacing: 10px;
+
+                    // *Profile*.
+                    DeidLabel {
+                        text: "Profile";
+                    }
+
+                    ComboBox {
+                        model: [root.profile];
+                        current-index: 0;
+                        accessible-label: "Profile";
+                    }
+
+                    // *Profile options*, in two equal columns.
+                    DeidLabel {
+                        text: "Profile options";
+                    }
+
+                    HorizontalLayout {
+                        spacing: 16px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            width: (parent.width - 16px) / 2;
+                            alignment: start;
+
+                            for option[i] in root.options: DeidCheck {
+                                visible: Math.mod(i, 2) == 0;
+                                height: self.visible ? self.preferred-height + 8px : 0px;
+                                text: option.text;
+                                checked: option.checked;
+                                enabled: option.enabled;
+                                toggled(on) => {
+                                    root.option-toggled(i, on);
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            width: (parent.width - 16px) / 2;
+                            alignment: start;
+
+                            for option[i] in root.options: DeidCheck {
+                                visible: Math.mod(i, 2) == 1;
+                                height: self.visible ? self.preferred-height + 8px : 0px;
+                                text: option.text;
+                                checked: option.checked;
+                                enabled: option.enabled;
+                                toggled(on) => {
+                                    root.option-toggled(i, on);
+                                }
+                            }
+                        }
+                    }
+
+                    for note in root.option-notes: Text {
+                        text: note;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "Profile note";
+                        accessible-value: note;
+                    }
+
+                    // *Replacement values*.
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        DeidLabel {
+                            text: "Replacement values";
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        CardButton {
+                            text: "Load saved values";
+                            enabled: root.can-save-values;
+                            clicked => {
+                                root.load-saved();
+                            }
+                        }
+
+                        CardButton {
+                            text: "Forget saved values";
+                            enabled: root.can-save-values;
+                            clicked => {
+                                root.forget-saved();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        border-color: Tokens.line;
+                        border-width: 1px;
+                        border-radius: 8px;
+                        accessible-role: list;
+                        accessible-label: "Replacement values";
+
+                        VerticalLayout {
+                            padding-top: 1px;
+                            padding-bottom: 1px;
+
+                            for row[r] in root.rows: VerticalLayout {
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        width: 34%;
+                                        spacing: 6px;
+
+                                        if row.tag != "": Text {
+                                            text: row.tag;
+                                            color: Tokens.muted;
+                                            font-family: Tokens.mono-font;
+                                            font-size: Tokens.small-size;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+
+                                        Text {
+                                            text: row.name;
+                                            color: Tokens.fg;
+                                            font-size: Tokens.small-size;
+                                            overflow: elide;
+                                            min-width: 0;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                    }
+
+                                    DeidField {
+                                        horizontal-stretch: 1;
+                                        value: row.value;
+                                        placeholder: row.placeholder;
+                                        invalid: row.invalid;
+                                        label: row.name;
+                                        edited(text) => {
+                                            root.value-edited(r, text);
+                                        }
+                                    }
+
+                                    Text {
+                                        width: 28%;
+                                        text: row.note;
+                                        color: row.invalid ? Tokens.err : Tokens.muted;
+                                        font-size: Tokens.small-size;
+                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                        accessible-label: row.name + " note";
+                                        accessible-value: self.text;
+                                    }
+
+                                    Rectangle {
+                                        width: 22px;
+                                        accessible-role: none;
+
+                                        if row.removable: Rectangle {
+                                            accessible-role: button;
+                                            accessible-label: "Remove " + row.name;
+                                            accessible-action-default => {
+                                                root.row-removed(r);
+                                            }
+
+                                            Text {
+                                                text: "✕";
+                                                color: Tokens.muted;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                accessible-role: none;
+                                            }
+
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.row-removed(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Tokens.line;
+                                }
+                            }
+
+                            // *+ Add attribute…*, and its list while open.
+                            if !root.adding: HorizontalLayout {
+                                padding: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: "+ Add attribute…";
+                                    color: Tokens.accent;
+                                    font-size: Tokens.small-size;
+                                    accessible-role: button;
+                                    accessible-label: "Add attribute";
+                                    accessible-action-default => {
+                                        root.add-requested();
+                                    }
+
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.add-requested();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.adding: VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+
+                                    DeidField {
+                                        horizontal-stretch: 1;
+                                        value: root.add-query;
+                                        placeholder: "Search attributes the profile replaces";
+                                        label: "Search attributes";
+                                        edited(text) => {
+                                            root.add-query-edited(text);
+                                        }
+                                    }
+
+                                    CardButton {
+                                        height: 28px;
+                                        text: "Cancel adding";
+                                        clicked => {
+                                            root.add-cancelled();
+                                        }
+                                    }
+                                }
+
+                                matches := ScrollView {
+                                    height: min(match-list.preferred-height, 168px);
+                                    content-width: self.visible-width;
+                                    content-height: match-list.preferred-height;
+
+                                    match-list := VerticalLayout {
+                                        x: 0;
+                                        y: 0;
+                                        width: matches.visible-width;
+
+                                        for match[m] in root.add-matches: Rectangle {
+                                            height: 28px;
+                                            border-radius: 4px;
+                                            background: match-touch.has-hover ? Tokens.accentbg2 : transparent;
+                                            accessible-role: button;
+                                            accessible-label: match.tag + " " + match.name;
+                                            accessible-action-default => {
+                                                root.add-picked(m);
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 6px;
+                                                spacing: 8px;
+
+                                                Text {
+                                                    text: match.tag;
+                                                    color: Tokens.muted;
+                                                    font-family: Tokens.mono-font;
+                                                    font-size: Tokens.small-size;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+
+                                                Text {
+                                                    text: match.name;
+                                                    color: Tokens.fg;
+                                                    font-size: Tokens.small-size;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+                                            }
+
+                                            match-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.add-picked(m);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    DeidCheck {
+                        text: root.save-text;
+                        checked: root.save-values;
+                        enabled: root.can-save-values;
+                        toggled(on) => {
+                            root.save-toggled(on);
+                        }
+                    }
+
+                    if root.saved-note != "": Text {
+                        text: root.saved-note;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-label: "Saved values note";
+                        accessible-value: self.text;
+                    }
+
+                    // *Regenerate UIDs* (7.7).
+                    DeidCheck {
+                        text: root.regenerate-text;
+                        checked: root.regenerate;
+                        enabled: root.regenerate-enabled;
+                        toggled(on) => {
+                            root.regenerate-toggled(on);
+                        }
+                    }
+
+                    // *Output folder*.
+                    DeidLabel {
+                        text: "Output folder";
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 32px;
+                            background: Tokens.sunk;
+                            border-color: Tokens.line2;
+                            border-width: 1px;
+                            border-radius: 6px;
+                            accessible-role: text;
+                            accessible-label: "Output folder";
+                            accessible-value: root.output-folder;
+
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text: root.output-folder != "" ? root.output-folder : "No folder chosen";
+                                color: root.output-folder != "" ? Tokens.fg : Tokens.muted;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+
+                        CardButton {
+                            height: 32px;
+                            text: "Choose…";
+                            clicked => {
+                                root.choose-output-folder();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: Tokens.line;
+            }
+
+            // *Before you export*, on `sunk`.
+            Rectangle {
+                width: min(360px, root.width * 0.4);
+                background: Tokens.sunk;
+
+                before := ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: self.visible-width;
+                    content-height: before-body.preferred-height;
+
+                    before-body := VerticalLayout {
+                        x: 0;
+                        y: 0;
+                        width: before.visible-width;
+                        padding: 20px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        Text {
+                            text: "Before you export";
+                            color: Tokens.fg;
+                            font-weight: 600;
+                            accessible-role: none;
+                        }
+
+                        // What the last run did: the copies and the report,
+                        // or why nothing was written, and each file not
+                        // written.
+                        if root.result.length > 0: Rectangle {
+                            background: root.result-failed ? Tokens.warnbg : Tokens.panel;
+                            border-color: root.result-failed ? Tokens.warnline : Tokens.line;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            accessible-role: none;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+
+                                for line in root.result: Text {
+                                    text: line;
+                                    color: root.result-failed ? Tokens.warn : Tokens.fg;
+                                    font-size: Tokens.small-size;
+                                    wrap: word-wrap;
+                                    accessible-label: "Run result";
+                                    accessible-value: line;
+                                }
+                            }
+                        }
+
+                        // The no-guarantee statement, always shown.
+                        Rectangle {
+                            background: Tokens.warnbg;
+                            border-color: Tokens.warnline;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            accessible-role: none;
+
+                            VerticalLayout {
+                                padding: 12px;
+
+                                Text {
+                                    text: root.warning;
+                                    color: Tokens.warn;
+                                    wrap: word-wrap;
+                                    accessible-label: "No guarantee";
+                                    accessible-value: self.text;
+                                }
+                            }
+                        }
+
+                        // The two count tiles.
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            for tile in [
+                                { count: root.copies, caption: "copies to write" },
+                                { count: root.burned-count, caption: "files with burned-in text" },
+                            ]: Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0;
+                                background: Tokens.panel;
+                                border-color: Tokens.line;
+                                border-width: 1px;
+                                border-radius: 8px;
+                                accessible-role: text;
+                                accessible-label: tile.caption;
+                                accessible-value: tile.count;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: tile.count;
+                                        color: Tokens.fg;
+                                        font-size: 20px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                        accessible-role: none;
+                                    }
+
+                                    Text {
+                                        text: tile.caption;
+                                        color: Tokens.muted;
+                                        font-size: Tokens.small-size;
+                                        wrap: word-wrap;
+                                        accessible-role: none;
+                                    }
+                                }
+                            }
+                        }
+
+                        // The files flagged (7.6), still written.
+                        if root.burned-files.length > 0 || root.may-contain.length > 0: Rectangle {
+                            background: Tokens.warnbg2;
+                            border-color: Tokens.warnline;
+                            border-width: 1px;
+                            border-radius: 8px;
+                            accessible-role: none;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+
+                                if root.burned-files.length > 0: Text {
+                                    text: "Burned In Annotation is YES:";
+                                    color: Tokens.warn;
+                                    font-size: Tokens.small-size;
+                                    font-weight: 600;
+                                    accessible-role: none;
+                                }
+
+                                for name in root.burned-files: Text {
+                                    text: name;
+                                    color: Tokens.warn;
+                                    font-family: Tokens.mono-font;
+                                    font-size: Tokens.small-size;
+                                    overflow: elide;
+                                    accessible-label: "Burned-in file";
+                                    accessible-value: name;
+                                }
+
+                                if root.may-contain.length > 0: Text {
+                                    text: "May contain burned-in text (secondary capture, ultrasound, RT image):";
+                                    color: Tokens.warn;
+                                    font-size: Tokens.small-size;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+
+                                for name in root.may-contain: Text {
+                                    text: name;
+                                    color: Tokens.warn;
+                                    font-family: Tokens.mono-font;
+                                    font-size: Tokens.small-size;
+                                    overflow: elide;
+                                    accessible-label: "May contain burned-in text";
+                                    accessible-value: name;
+                                }
+
+                                Text {
+                                    text: root.burned-note;
+                                    color: Tokens.warn;
+                                    font-size: Tokens.small-size;
+                                    wrap: word-wrap;
+                                    accessible-label: "Burned-in note";
+                                    accessible-value: self.text;
+                                }
+                            }
+                        }
+
+                        // The four statements.
+                        VerticalLayout {
+                            spacing: 4px;
+
+                            for statement in root.statements: HorizontalLayout {
+                                spacing: 6px;
+
+                                Text {
+                                    text: "•";
+                                    color: Tokens.muted;
+                                    font-size: Tokens.small-size;
+                                    accessible-role: none;
+                                }
+
+                                Text {
+                                    text: statement;
+                                    color: Tokens.muted;
+                                    font-size: Tokens.small-size;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                    accessible-label: "Statement";
+                                    accessible-value: statement;
+                                }
+                            }
+                        }
+
+                        // The dry run, worked out after every change.
+                        HorizontalLayout {
+                            Text {
+                                text: "Dry run";
+                                color: Tokens.fg;
+                                font-weight: 600;
+                                horizontal-stretch: 1;
+                                accessible-role: none;
+                            }
+
+                            Text {
+                                text: root.dry-status;
+                                color: Tokens.accent;
+                                font-size: Tokens.small-size;
+                                vertical-alignment: center;
+                                accessible-label: "Dry run status";
+                                accessible-value: self.text;
+                            }
+                        }
+
+                        Rectangle {
+                            background: Tokens.panel;
+                            border-color: Tokens.line;
+                            border-width: 1px;
+                            border-radius: 6px;
+                            accessible-role: list;
+                            accessible-label: "Dry run";
+
+                            VerticalLayout {
+                                for count[c] in root.dry-rows: VerticalLayout {
+                                    if c > 0: Rectangle {
+                                        height: 1px;
+                                        background: Tokens.line;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        accessible-role: text;
+                                        accessible-label: count.label;
+                                        accessible-value: count.count;
+
+                                        Text {
+                                            text: count.label;
+                                            color: Tokens.fg;
+                                            font-family: Tokens.mono-font;
+                                            font-size: Tokens.small-size;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            accessible-role: none;
+                                        }
+
+                                        Text {
+                                            text: count.count;
+                                            color: Tokens.muted;
+                                            font-family: Tokens.mono-font;
+                                            font-size: Tokens.small-size;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for note in root.dry-notes: Text {
+                            text: note;
+                            color: Tokens.muted;
+                            font-size: Tokens.small-size;
+                            wrap: word-wrap;
+                            accessible-label: "Dry run note";
+                            accessible-value: note;
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Tokens.line;
+        }
+
+        // The footer.
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            // What the last press of the primary button said, then why the
+            // run cannot start, then the all-or-nothing note.
+            Text {
+                text: root.notice != "" ? root.notice : (root.blocked != "" ? root.blocked : root.footer-note);
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                accessible-label: "De-identify note";
+                accessible-value: self.text;
+            }
+
+            CardButton {
+                text: root.cancel-text;
+                clicked => {
+                    root.cancelled();
+                }
+            }
+
+            CardButton {
+                text: root.primary-text;
+                primary: true;
+                enabled: root.can-run && !root.busy;
+                clicked => {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+}

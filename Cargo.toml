@@ -10,6 +10,7 @@ members = [
     "crates/sigiledit",
     "crates/web-smoke",
     "tools/dmg-layout",
+    "tools/gate-report",
     "tools/icon-gen",
     "tools/installer-meta",
     "tools/macos-bundle",
@@ -19,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

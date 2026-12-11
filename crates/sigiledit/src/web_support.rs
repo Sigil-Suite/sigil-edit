@@ -213,6 +213,47 @@ mod tests {
         }
     }
 
+    // @req-1.13 @unit: the page's floor for the editor's canvas is the
+    // windows' minimum size, so that below it the page scrolls rather than
+    // squeezing the window under its minimum.
+    #[test]
+    fn the_canvas_floor_is_the_windows_minimum_size() {
+        let rule = &INDEX_HTML[INDEX_HTML
+            .find("html.editor canvas#canvas {")
+            .expect("the page sizes the editor's canvas")..];
+        let rule = &rule[..rule.find('}').expect("the rule ends")];
+        let floor = |property: &str| {
+            let value = rule
+                .split(&format!("{property}: max(100%, "))
+                .nth(1)
+                .unwrap_or_else(|| panic!("the canvas's {property} has a floor: {rule}"));
+            let value = &value[..value.find("px) !important;").expect("in px, !important")];
+            value.parse::<u32>().expect("a number of px")
+        };
+        let (width, height) = (floor("width"), floor("height"));
+        assert_eq!((width, height), (1024, 700));
+        for (name, slint) in [
+            (
+                "statement-window.slint",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/ui/statement-window.slint"
+                )),
+            ),
+            (
+                "app-window.slint",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/app-window.slint")),
+            ),
+        ] {
+            assert!(
+                slint.contains(&format!(
+                    "\n    min-width: {width}px;\n    min-height: {height}px;\n"
+                )),
+                "{name}'s window has the minimum size {width} × {height}"
+            );
+        }
+    }
+
     #[test]
     fn the_name_is_never_asked_for() {
         let asked = std::cell::RefCell::new(Vec::new());

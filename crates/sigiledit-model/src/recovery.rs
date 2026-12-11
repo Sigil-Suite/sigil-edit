@@ -312,6 +312,7 @@ impl Workspace {
                         .map(PatientRecord::to_key)
                         .collect(),
                     description: recorded.description.to_description(),
+                    tool: recorded.tool.clone(),
                 });
                 report.restored += 1;
             } else {
@@ -599,6 +600,10 @@ struct CommandRecord {
     changes: Vec<ChangeRecord>,
     patients: Vec<PatientRecord>,
     description: DescriptionRecord,
+    /// The agent tool that made it; absent in records saved before tools
+    /// were named, and for the user's own edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
 }
 
 impl CommandRecord {
@@ -615,6 +620,7 @@ impl CommandRecord {
                 .collect(),
             patients: command.patients.iter().map(PatientRecord::of).collect(),
             description: DescriptionRecord::of(&command.description),
+            tool: command.tool.clone(),
         }
     }
 
@@ -651,6 +657,12 @@ enum KindRecord {
     MoveToPatient,
     FollowUid,
     RegenerateUids,
+    ScaleMu,
+    SetAngle,
+    EditArc,
+    ShiftIsocenter,
+    RenameStructure,
+    RecolorStructure,
 }
 
 impl KindRecord {
@@ -673,6 +685,12 @@ impl KindRecord {
             CommandKind::MoveToPatient => KindRecord::MoveToPatient,
             CommandKind::FollowUid => KindRecord::FollowUid,
             CommandKind::RegenerateUids => KindRecord::RegenerateUids,
+            CommandKind::ScaleMu => KindRecord::ScaleMu,
+            CommandKind::SetAngle => KindRecord::SetAngle,
+            CommandKind::EditArc => KindRecord::EditArc,
+            CommandKind::ShiftIsocenter => KindRecord::ShiftIsocenter,
+            CommandKind::RenameStructure => KindRecord::RenameStructure,
+            CommandKind::RecolorStructure => KindRecord::RecolorStructure,
         }
     }
 
@@ -695,6 +713,12 @@ impl KindRecord {
             KindRecord::MoveToPatient => CommandKind::MoveToPatient,
             KindRecord::FollowUid => CommandKind::FollowUid,
             KindRecord::RegenerateUids => CommandKind::RegenerateUids,
+            KindRecord::ScaleMu => CommandKind::ScaleMu,
+            KindRecord::SetAngle => CommandKind::SetAngle,
+            KindRecord::EditArc => CommandKind::EditArc,
+            KindRecord::ShiftIsocenter => CommandKind::ShiftIsocenter,
+            KindRecord::RenameStructure => CommandKind::RenameStructure,
+            KindRecord::RecolorStructure => CommandKind::RecolorStructure,
         }
     }
 }
@@ -1540,6 +1564,12 @@ mod tests {
             CommandKind::MoveToPatient,
             CommandKind::FollowUid,
             CommandKind::RegenerateUids,
+            CommandKind::ScaleMu,
+            CommandKind::SetAngle,
+            CommandKind::EditArc,
+            CommandKind::ShiftIsocenter,
+            CommandKind::RenameStructure,
+            CommandKind::RecolorStructure,
         ];
         let records: Vec<KindRecord> = kinds.iter().map(|kind| KindRecord::of(*kind)).collect();
         let json = serde_json::to_string(&records).unwrap();
@@ -1726,6 +1756,41 @@ mod tests {
         assert_eq!(json_round_trip(&record), record);
     }
 
+    // @req-12.8 @req-9.7 @unit: an agent's command keeps the tool that made
+    // it through the record; a record saved before tools were named, with
+    // no `tool`, still restores, naming none.
+    #[test]
+    fn the_agent_tool_round_trips_and_an_older_record_still_restores() {
+        let mut before = workspace();
+        let ct1 = id_of(&before, "ct-1.dcm");
+        before
+            .apply(
+                CommandKind::SetValue,
+                vec![Edit::set_value(
+                    ct1,
+                    ElementPath::top(PATIENTS_NAME),
+                    "AGENT^NAME",
+                )],
+                Source::Agent,
+            )
+            .unwrap();
+        before.name_tool_of_last("set_element");
+        let record = before.recovery_record().unwrap();
+        let json = record.to_json().unwrap();
+        assert!(json.contains("\"tool\":\"set_element\""), "{json}");
+        let mut after = workspace();
+        assert_eq!(after.restore(&json_round_trip(&record)).restored, 1);
+        assert_eq!(after.pending()[0].tool.as_deref(), Some("set_element"));
+        assert_eq!(after.pending()[0].source, Source::Agent);
+
+        let older = json.replace(",\"tool\":\"set_element\"", "");
+        assert!(!older.contains("tool"), "{older}");
+        let mut restored = workspace();
+        let report = restored.restore(&RecoveryRecord::from_json(&older).unwrap());
+        assert_eq!(report.restored, 1);
+        assert_eq!(restored.pending()[0].tool, None);
+    }
+
     #[test]
     fn paths_name_each_file_or_archive_once() {
         let record = RecoveryRecord {
@@ -1813,6 +1878,177 @@ mod tests {
         assert_eq!(files(&after), files(&before));
         after.discard();
         assert_eq!(files(&after), opened);
+    }
+
+    // @req-9.7 @req-5.7: a restored MU scaling is a ScaleMu command again,
+    // and its plan's dose is flagged stale, with no change to the record.
+    #[test]
+    fn a_restored_mu_scaling_still_flags_its_dose() {
+        use crate::references::tests::workspace as rt_workspace;
+        use crate::rt::mu::ScaleMode;
+        use crate::stale::tests::{dose, plan};
+        let files = || vec![plan("3.1"), dose("4.1", &["3.1"])];
+        let mut before = rt_workspace(files());
+        let p = before.files()[0].id;
+        before
+            .scale_mu(p, 0, ScaleMode::Factor(1.5), Source::User)
+            .unwrap();
+        let record = json_round_trip(&before.recovery_record().unwrap());
+        let mut after = rt_workspace(files());
+        assert!(crate::stale::stale_doses(&after).is_empty());
+        assert_eq!(after.restore(&record).restored, 1);
+        assert_eq!(after.pending()[0].kind, CommandKind::ScaleMu);
+        assert_eq!(
+            after.pending()[0].description.title,
+            before.pending()[0].description.title
+        );
+        assert_eq!(
+            crate::stale::stale_doses(&after),
+            crate::stale::stale_doses(&before)
+        );
+        assert_eq!(crate::stale::stale_doses(&after).len(), 1);
+    }
+
+    /// Applies `edit` to a workspace of `files`, restores its recovery
+    /// record, after a JSON round trip, into a fresh workspace of the same
+    /// files, and checks that the one command comes back as `kind` with
+    /// its title.
+    fn assert_title_survives(
+        files: impl Fn() -> Vec<sigiledit_dicom::DicomFile>,
+        kind: CommandKind,
+        edit: impl Fn(&mut Workspace, FileId),
+    ) {
+        use crate::references::tests::workspace as rt_workspace;
+        let mut before = rt_workspace(files());
+        let id = before.files()[0].id;
+        edit(&mut before, id);
+        assert_eq!(before.pending().len(), 1, "{kind:?}");
+        assert_eq!(before.pending()[0].kind, kind);
+        let record = json_round_trip(&before.recovery_record().unwrap());
+        let mut after = rt_workspace(files());
+        assert_eq!(after.restore(&record).restored, 1, "{kind:?}");
+        assert_eq!(after.pending()[0].kind, kind);
+        assert_eq!(
+            after.pending()[0].description.title,
+            before.pending()[0].description.title,
+            "{kind:?}"
+        );
+        assert_eq!(after.files()[0].file, before.files()[0].file, "{kind:?}");
+    }
+
+    /// A photon plan of one static beam "A", holding its gantry,
+    /// collimator and couch angles, and one arc "ARC", 0 to 20 clockwise.
+    fn angle_files() -> Vec<sigiledit_dicom::DicomFile> {
+        use crate::angle_edit::tests::{EMPTY, Point, angle_plan, arc, beam};
+        let held = Point {
+            gantry: Some("0"),
+            collimator: Some("0"),
+            couch: Some("0"),
+            ..EMPTY
+        };
+        let mut arc = arc("ARC", 0.0, 10.0, 3, "CW");
+        arc[0] = crate::tags::path::tests::text(0x300A_00C0, b"IS", b"2 ");
+        vec![angle_plan("1.1", vec![beam("1", Some("A"), &[held]), arc])]
+    }
+
+    // @req-9.7 @req-5.5: every F12 command keeps its title through crash
+    // recovery: MU scaling.
+    #[test]
+    fn a_restored_mu_scaling_keeps_its_title() {
+        use crate::rt::mu::ScaleMode;
+        assert_title_survives(
+            || vec![crate::stale::tests::plan("3.1")],
+            CommandKind::ScaleMu,
+            |ws, plan| {
+                ws.scale_mu(plan, 0, ScaleMode::Total(500.0), Source::User)
+                    .unwrap();
+            },
+        );
+    }
+
+    // @req-9.7 @req-5.5: a gantry angle.
+    #[test]
+    fn a_restored_gantry_angle_keeps_its_title() {
+        assert_title_survives(angle_files, CommandKind::SetAngle, |ws, plan| {
+            ws.set_angle(plan, 0, crate::rt::angle::Angle::Gantry, 90.0, Source::User)
+                .unwrap();
+        });
+    }
+
+    // @req-9.7 @req-5.5: a collimator angle.
+    #[test]
+    fn a_restored_collimator_angle_keeps_its_title() {
+        assert_title_survives(angle_files, CommandKind::SetAngle, |ws, plan| {
+            ws.set_angle(
+                plan,
+                0,
+                crate::rt::angle::Angle::Collimator,
+                45.0,
+                Source::User,
+            )
+            .unwrap();
+        });
+    }
+
+    // @req-9.7 @req-5.5: a couch angle.
+    #[test]
+    fn a_restored_couch_angle_keeps_its_title() {
+        assert_title_survives(angle_files, CommandKind::SetAngle, |ws, plan| {
+            ws.set_angle(plan, 0, crate::rt::angle::Angle::Couch, 270.0, Source::User)
+                .unwrap();
+        });
+    }
+
+    // @req-9.7 @req-5.9: an arc rotated, its start moved, and its stop
+    // moved.
+    #[test]
+    fn a_restored_arc_edit_keeps_its_title_for_each_choice() {
+        use crate::rt::angle::ArcChoice;
+        for choice in [ArcChoice::WholeArc, ArcChoice::Start, ArcChoice::Stop] {
+            assert_title_survives(angle_files, CommandKind::EditArc, |ws, plan| {
+                ws.edit_arc(plan, 1, 10.0, choice, Source::User).unwrap();
+            });
+        }
+    }
+
+    // @req-9.7 @req-5.8: an isocenter shift.
+    #[test]
+    fn a_restored_isocenter_shift_keeps_its_title() {
+        use crate::isocenter_edit::tests::two_beams;
+        assert_title_survives(
+            || vec![two_beams("0\\0\\0", "-10\\25.5\\4")],
+            CommandKind::ShiftIsocenter,
+            |ws, plan| {
+                ws.shift_isocenter(plan, [10.0, -5.0, 20.0], Source::User)
+                    .unwrap();
+            },
+        );
+    }
+
+    // @req-9.7 @req-5.5: a structure renamed, its label with it.
+    #[test]
+    fn a_restored_rename_keeps_its_title() {
+        assert_title_survives(
+            || vec![crate::structure_edit::tests::three()],
+            CommandKind::RenameStructure,
+            |ws, file| {
+                ws.rename_structure(file, "1", "PTV_7000", Source::User)
+                    .unwrap();
+            },
+        );
+    }
+
+    // @req-9.7 @req-5.5: a structure recoloured.
+    #[test]
+    fn a_restored_recolour_keeps_its_title() {
+        assert_title_survives(
+            || vec![crate::structure_edit::tests::three()],
+            CommandKind::RecolorStructure,
+            |ws, file| {
+                ws.recolor_structure(file, "2", [0, 128, 255], Source::User)
+                    .unwrap();
+            },
+        );
     }
 
     // @req-9.7: a missing file's commands are listed, a command over two

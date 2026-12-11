@@ -118,11 +118,15 @@ jobs:
     displayName: Desktop (${{ parameters.name }})
     pool:
       vmImage: ${{ parameters.vmImage }}
+    # A nightly or manual run on main has 180 minutes; a pull request has 90.
     # A signed macOS run waits on two notarization submissions, each for up
     # to an hour (ci/macos/sign-and-notarize.sh), on top of the tests and
-    # the release builds, so it has 180 minutes; every other run has 90.
+    # the release builds. A Windows one compiles three times (the tests, the
+    # standard-text tests and the release build for the pilot gate and the
+    # installer): run 20261211.10 passed every test but ran out of its 90
+    # minutes before the installer, as the build cache had missed.
     # SIGNING SWITCH (see the top of this file).
-    ${{ if and(eq(parameters.package, 'macos'), in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}:
+    ${{ if and(in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}:
       timeoutInMinutes: 180
     ${{ else }}:
       timeoutInMinutes: 90
@@ -161,10 +165,28 @@ jobs:
               env:
                 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
+      # The library tests, then the binaries' tests, in two runs of cargo
+      # rather than one `--lib --bins`, so that the app crate's two big
+      # compiles, its library's test harness and the library itself (which
+      # its binary needs), do not run at the same time. Each takes about 4 GB;
+      # together, in build 701, they took the Windows agent's memory to 96.5%
+      # (`Free memory is lower than 5%`). Debug info and fewer parallel jobs
+      # did not lower that peak: most of each compile's memory is rustc's
+      # front end. Every test still runs once; the compile takes longer, as
+      # the two no longer overlap.
+      #
+      # Every test runs even after one fails, so a run shows all its failures
+      # at once: `--no-fail-fast` goes on past a crate whose tests failed,
+      # each command runs whatever the one before did, and the test steps
+      # after this one run too (`succeededOrFailed()`). The step fails at the
+      # end if any command did.
       - bash: |
-          set -euo pipefail
-          cargo test --workspace --locked --lib --bins
-          cargo test --workspace --locked --doc
+          set -uo pipefail
+          status=0
+          cargo test --workspace --locked --no-fail-fast --lib || status=1
+          cargo test --workspace --locked --no-fail-fast --bins || status=1
+          cargo test --workspace --locked --no-fail-fast --doc || status=1
+          exit $status
         displayName: Unit tests
         ${{ if ne(parameters.linker, '') }}:
           env:
@@ -172,14 +194,19 @@ jobs:
 
       # The unit tests again with the `standard-text` feature, which compiles
       # in the text quoted from the Standard: nightly and manual runs only,
-      # which keep the text folder, and only the crates that read it.
+      # which keep the text folder, and only the crates that read it. The
+      # library tests and the binaries' tests run apart, as in the step above.
       - ${{ if parameters.standardText }}:
-          - bash: >-
-              cargo test --locked --lib --bins
-              -p sigiledit-standard -p sigiledit-model -p sigiledit -p standard-extract
-              --features sigiledit/standard-text,standard-extract/standard-text
+          - bash: |
+              set -uo pipefail
+              packages=(-p sigiledit-standard -p sigiledit-model -p sigiledit -p standard-extract)
+              features=sigiledit/standard-text,standard-extract/standard-text
+              status=0
+              cargo test --locked --no-fail-fast --lib "${packages[@]}" --features "$features" || status=1
+              cargo test --locked --no-fail-fast --bins "${packages[@]}" --features "$features" || status=1
+              exit $status
             displayName: Unit tests (standard-text)
-            condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+            condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
             ${{ if ne(parameters.linker, '') }}:
               env:
                 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
@@ -187,11 +214,12 @@ jobs:
       - bash: |
           set -euo pipefail
           if compgen -G '*/*/tests/integration*' > /dev/null; then
-            cargo test --workspace --locked --test 'integration*'
+            cargo test --workspace --locked --no-fail-fast --test 'integration*'
           else
             echo "No integration test files yet."
           fi
         displayName: Integration tests
+        condition: succeededOrFailed()
         ${{ if ne(parameters.linker, '') }}:
           env:
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
@@ -199,30 +227,78 @@ jobs:
       - bash: |
           set -euo pipefail
           if compgen -G '*/*/tests/e2e*' > /dev/null; then
-            cargo test --workspace --locked --test 'e2e*' -- smoke_
+            cargo test --workspace --locked --no-fail-fast --test 'e2e*' -- smoke_
           else
             echo "No end-to-end test files yet."
           fi
         displayName: Smoke tests
         # The full suite below includes them on nightly and release runs.
-        condition: and(succeeded(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))
+        condition: and(succeededOrFailed(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))
         ${{ if ne(parameters.linker, '') }}:
           env:
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
+      # Every end-to-end test but the pilot gate's, which runs in a release
+      # build in the next step: this one builds in debug, whose times are
+      # not valid, and each gate test runs once.
       - bash: |
           set -euo pipefail
           if compgen -G '*/*/tests/e2e*' > /dev/null; then
-            cargo test --workspace --locked --test 'e2e*' -- --include-ignored
+            cargo test --workspace --locked --no-fail-fast --test 'e2e*' -- --include-ignored --skip pilot_gate::
           else
             echo "No end-to-end test files yet."
           fi
         displayName: End-to-end tests (full suite)
         # Nightly and manual (release) runs only; never a pull request.
-        condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
         ${{ if ne(parameters.linker, '') }}:
           env:
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      # The pilot gate for Sigil (requirement 1.15, SE-74;
+      # crates/sigiledit/tests/e2e/pilot_gate.rs), in a release build, as its
+      # timings need. Each measurement is a test of its own and writes
+      # `<id>.json` into SIGILEDIT_GATE_REPORT before it asserts.
+      #
+      # A red nightly run at this step is a failed pilot-gate measurement.
+      # The owner named in the pipeline's settings is notified of the failed
+      # run (the notification is set up in Azure DevOps, not here), and it
+      # triggers Sigil's stack review of requirement 1.15. NOT RUN is
+      # neither: the frame rate is NOT RUN on these agents, which have no
+      # GPU, and the owner measures it by hand on the reference GPU with
+      # SIGILEDIT_GATE_REQUIRE_GPU=1. The software-adapter test stands in
+      # for a remote-desktop session here.
+      # One test at a time, so no measurement's work slows another's timing.
+      # It runs after an earlier step failed too (an unrelated end-to-end
+      # test, say), so that failure does not hide the gate's figures; if the
+      # build itself failed, this step fails fast.
+      - bash: 'cargo test -p sigiledit --release --locked --test e2e -- --include-ignored --test-threads=1 pilot_gate::'
+        displayName: Pilot gate (release)
+        condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        env:
+          SIGILEDIT_GATE_REPORT: $(Agent.TempDirectory)/pilot-gate
+          ${{ if ne(parameters.linker, '') }}:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      # The gate's report, each measurement with its value, limit and PASS,
+      # FAIL or NOT RUN, attached to the run: also after a failed
+      # measurement, so the failure is in it. `gate-report` exits 0 when it
+      # wrote the report; the failing test has already failed the run.
+      - bash: cargo run -p gate-report --release --locked -- "$SIGILEDIT_GATE_REPORT"
+        displayName: Pilot gate report
+        condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        env:
+          SIGILEDIT_GATE_REPORT: $(Agent.TempDirectory)/pilot-gate
+          ${{ if ne(parameters.linker, '') }}:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+      - task: PublishPipelineArtifact@1
+        displayName: Publish the pilot gate report
+        condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        inputs:
+          targetPath: $(Agent.TempDirectory)/pilot-gate
+          artifact: pilot-gate-${{ parameters.name }}
+          publishLocation: pipeline
 
       - ${{ each target in parameters.targets }}:
           - bash: cargo build --workspace --release --locked --target ${{ target }}

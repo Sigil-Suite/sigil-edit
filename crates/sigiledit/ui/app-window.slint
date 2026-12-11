@@ -31,18 +31,28 @@ import { CompareView, CompareRow, CompareStatus, CompareValueKind } from "compar
 import { ComplianceView, ComplianceExportPanel, ComplianceRow, ComplianceResult, ComplianceObject } from "compliance-view.slint";
 import { PendingChanges, PendingCard, PendingLine, ConfirmCard } from "pending-changes.slint";
 import { StructureSetView, StructureRow, InspectorView } from "structure-view.slint";
-import { PlanView, PlanRow, PlanRowKind, PlanField } from "plan-view.slint";
+import { PlanView, PlanRow, PlanRowKind, PlanField, AngleAction } from "plan-view.slint";
 import { DoseView, DoseField } from "dose-view.slint";
+import { ScaleMuPanel, MuBeamRow } from "scale-mu.slint";
+import { ShiftIsocenterPanel } from "shift-isocenter.slint";
+import { RenameStructurePanel } from "rename-structure.slint";
+import { AgentConsentPanel, AgentAccessPanel, UnmaskWarning } from "agent-consent.slint";
+import { AgentSavePrompt } from "agent-save.slint";
+import { JobHistoryCard, JobRow } from "job-history.slint";
+import { RecolorStructurePanel } from "recolor-structure.slint";
+import { ArcEditPanel } from "arc-edit.slint";
 import { AddElementPanel, AddMatchRow } from "add-element.slint";
 import { AddMissingPanel, AddMissingRow } from "add-missing.slint";
 import { BulkEditPanel } from "bulk-edit.slint";
 import { EditUidPanel } from "edit-uid.slint";
 import { RegenerateUidsPanel, RegenerateDuplicate, RegenerateReference, RegenerateShared } from "regenerate-uids.slint";
+import { DeidentifyPanel, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow } from "de-identify.slint";
 import { FindReplacePanel } from "find-replace.slint";
 import { PatientCommandsPanel, PatientChoiceRow, PatientPreviewRow, PatientDialogMode } from "patient-commands.slint";
 import { SaveDialog, DryRunRow } from "save-dialog.slint";
 import { ReferenceGraphView, ViewTab, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
 import { CheckReferencesCard, CheckReferenceRow } from "check-references.slint";
+import { GraphicsView, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags } from "graphics-view.slint";
 
 // IBM Plex Sans for UI text and IBM Plex Mono for tags, UIDs and values
 // (`Tokens.sans-font`, `Tokens.mono-font`), embedded by `build.rs`. Their
@@ -53,12 +63,12 @@ import "fonts/IBMPlexMono-Regular.ttf";
 import "fonts/IBMPlexMono-SemiBold.ttf";
 import "fonts/IBMPlexMono-Italic.ttf";
 
-export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, DoseField, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference }
+export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, JobRow }
 
 // What fills the space between the menu bar and the status bar: the
-// Workspace's view tabs and panels, Find in all files, Compare files, or
-// the Compliance view.
-export enum MainView { tags, find, compare, compliance }
+// Workspace's view tabs and panels, Find in all files, Compare files, the
+// Compliance view, or the Graphics tab.
+export enum MainView { tags, find, compare, compliance, graphics }
 
 export component AppWindow inherits Window {
     in property <string> about-text;
@@ -106,6 +116,67 @@ export component AppWindow inherits Window {
     callback compliance-arrived();
     // The status bar's left text: the workspace counts, or *Opening…*.
     in property <string> status-left;
+    // The status bar's note in the Tags view: why a double-clicked value
+    // cannot be edited in place, until the tag table changes.
+    in property <string> tag-note;
+
+    // Agent access (12.1), desktop only (`src/agent.rs`). The status bar's
+    // agent state: *Agent: off*, *Agent: on* or *Agent: connected*; the
+    // web build shows none.
+    in property <string> agent-status;
+    // The consent prompt, open while a client waits for the user's choice:
+    // the client's name, and the agent folders. *Allow*, *Deny* (and Esc)
+    // and *Add folder…* go to Rust.
+    in property <bool> agent-consent-open: false;
+    in property <string> agent-consent-client;
+    in property <[string]> agent-folders;
+    callback agent-allow();
+    callback agent-deny();
+    callback agent-add-folder();
+    // Tools › Agent Access (MCP)…: the panel, with the switch, why
+    // SigilEdit cannot listen when so, the agent folders and the output
+    // folder.
+    in-out property <bool> agent-access-open: false;
+    in property <bool> agent-access-on: false;
+    in property <string> agent-access-error;
+    in property <string> agent-output-folder;
+    callback agent-access-requested();
+    callback agent-access-toggled(bool);
+    callback agent-remove-folder(int);
+    callback agent-choose-output();
+    callback agent-clear-output();
+    // *Show unmasked patient data for this session* (12.3), in the prompt
+    // and the panel: ticked only once the warning is confirmed. Ticking it
+    // opens *Show unmasked patient data to the agent?*.
+    in property <bool> agent-unmasked: false;
+    in-out property <bool> agent-unmask-warning-open: false;
+    callback agent-unmask-toggled(bool);
+    callback agent-unmask-confirmed();
+    callback agent-unmask-cancelled();
+    // *Agent asks to save* (12.7): the request the prompt shows, the
+    // oldest first, its texts, and its three buttons (Esc is *Deny*).
+    // *Review changes* hides it while the request stays open; the status
+    // bar's *Agent asks to save* (`agent-save-waiting`) shows it again.
+    in property <bool> agent-save-open: false;
+    in property <bool> agent-save-waiting: false;
+    in property <string> agent-save-request;
+    in property <string> agent-save-mode;
+    in property <string> agent-save-folder;
+    in property <string> agent-save-files;
+    in property <[string]> agent-save-stale;
+    callback agent-save-approve();
+    callback agent-save-deny();
+    callback agent-save-review();
+    callback agent-save-show();
+    // The server's events have arrived from its threads.
+    callback agent-arrived();
+    // Window › Job History (12.9), desktop only (`src/job_history.rs`):
+    // the headless runs, the newest first, read from disk each time it
+    // opens; a row's *Report* opens the run's report.
+    in-out property <bool> job-history-open: false;
+    in property <[JobRow]> job-rows;
+    callback job-history-requested();
+    callback job-report-clicked(int);
 
     // The patient tree (2.2): the rows on screen, which Rust lists. A click
     // on a row selects it, and a Ctrl-click (Cmd-click on macOS) adds an
@@ -249,6 +320,148 @@ export component AppWindow inherits Window {
     // nothing is written.
     callback open-compliance();
     callback check-compliance();
+
+    // The Graphics tab (1.16, 1.18; Graphics page). View › Graphics (Ctrl+2)
+    // and its view tab raise `open-graphics`, and Rust shows the tab and
+    // renders (`src/graphics.rs`). The Layers panel's select lists the
+    // workspace's image series, `graphics-series`; choosing one raises
+    // `graphics-choose-series`. `graphics-image` is what the renderer drew.
+    // In the web build, `webgpu-missing` replaces the viewports with the
+    // no-WebGPU panel. `graphics-note` is the status bar's text while the
+    // tab is shown: empty, unless graphics cannot run at all.
+    callback open-graphics();
+    callback graphics-choose-series(int);
+    in property <[string]> graphics-series;
+    in-out property <int> graphics-series-index;
+    in property <image> graphics-image;
+    in property <bool> webgpu-missing;
+    in property <string> graphics-note;
+    // The chosen series' pixels loading (2.3): whether they are, how far
+    // (0 to 1) and the viewports' text, *Loading pixels… N/M*; and the
+    // Layers panel's message when they cannot be shown.
+    // `graphics-pixels-arrived` is raised when a load on another thread
+    // has news.
+    in property <bool> graphics-loading;
+    in property <float> graphics-progress;
+    in property <string> graphics-progress-text;
+    in property <string> graphics-message;
+    callback graphics-pixels-arrived();
+    // The native view (SE-69; 11.1, 1.19, 11.24), once a series is loaded:
+    // see `graphics-view.slint` and `viewport.slint`. Rust draws
+    // `graphics-native-image` at the Axial viewport's size,
+    // `graphics-native-width` × `graphics-native-height`, and fills in the
+    // readouts. The 2D viewports' raw input is raised as
+    // `graphics-view-…`, which Rust turns into the views' actions.
+    // `graphics-cursor-text` is the status bar's cursor readout while the
+    // pointer is over the image.
+    in property <bool> graphics-native-shown;
+    in property <image> graphics-native-image;
+    in property <string> graphics-native-title;
+    in property <string> graphics-position-text;
+    in property <string> graphics-window-text;
+    in property <string> graphics-value-text;
+    in property <string> graphics-chip-text;
+    in property <bool> graphics-chip-warning;
+    in property <int> graphics-slice-count;
+    in property <int> graphics-slice-index;
+    in property <bool> graphics-colour-bar;
+    in property <string> graphics-bar-top;
+    in property <string> graphics-bar-bottom;
+    in property <[string]> graphics-nm-detectors;
+    in property <[string]> graphics-nm-energy-windows;
+    in property <[string]> graphics-nm-gates;
+    in property <int> graphics-nm-detector-index;
+    in property <int> graphics-nm-energy-window-index;
+    in property <int> graphics-nm-gate-index;
+    in property <string> graphics-window-choice;
+    in property <[string]> graphics-window-choices;
+    in property <int> graphics-window-choice-index;
+    in property <bool> graphics-window-from-file;
+    in property <string> graphics-cursor-text;
+    out property <length> graphics-native-width: graphics.native-width;
+    out property <length> graphics-native-height: graphics.native-height;
+    callback graphics-view-pointer(view: int, kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback graphics-view-scrolled(view: int, x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback graphics-view-double-clicked(view: int, x: length, y: length);
+    callback graphics-view-pinched(view: int, x: length, y: length, factor: float);
+    callback graphics-view-left(view: int);
+    // Keys pressed in a 2D view, which give whether they were taken, and
+    // the views' toolbars (SE-69b). `graphics-active-view`,
+    // `graphics-wl-tool`, `graphics-view-cursors` and
+    // `graphics-focus-serial` are the views' controls; `graphics-menu-…` opens a view's context menu; and
+    // `graphics-shortcuts-…` is the shortcut card. See `graphics-view.slint`.
+    callback graphics-view-key(view: int, text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    // A 2D view took keyboard focus: it becomes the active view.
+    callback graphics-view-focused(view: int);
+    callback graphics-view-tool(view: int);
+    callback graphics-view-zoom(view: int, steps: int);
+    callback graphics-view-fit(view: int);
+    callback graphics-view-help(view: int, touch: bool);
+    callback graphics-shortcuts-select(int);
+    callback graphics-shortcuts-close();
+    in property <int> graphics-active-view;
+    in property <bool> graphics-wl-tool;
+    in property <[int]> graphics-view-cursors: [0, 0, 0];
+    in property <int> graphics-focus-serial;
+    in property <int> graphics-menu-view: -1;
+    in property <int> graphics-menu-serial;
+    in property <length> graphics-menu-x;
+    in property <length> graphics-menu-y;
+    in property <bool> graphics-shortcuts-open;
+    in property <int> graphics-shortcuts-tab;
+    in property <[ShortcutRow]> graphics-shortcuts-rows;
+    // The reformats, the geometry chips, the stacks and the crosshair
+    // (SE-70): see `graphics-view.slint`. `graphics-coronal-image` and
+    // `graphics-sagittal-image` are drawn at the same size as the native
+    // view.
+    in property <image> graphics-coronal-image;
+    in property <image> graphics-sagittal-image;
+    in property <string> graphics-coronal-title;
+    in property <string> graphics-sagittal-title;
+    in property <string> graphics-coronal-position;
+    in property <string> graphics-sagittal-position;
+    in property <[ViewChip]> graphics-native-chips;
+    in property <[ViewChip]> graphics-coronal-chips;
+    in property <[ViewChip]> graphics-sagittal-chips;
+    in property <int> graphics-value-view;
+    in property <[string]> graphics-stacks;
+    in property <int> graphics-stack-index;
+    in property <bool> graphics-crosshair;
+    callback graphics-choose-stack(int);
+    callback graphics-view-crosshair(view: int, x: length, y: length);
+    callback graphics-slice-moved(int);
+    callback graphics-nm-choose(int, int);
+    callback graphics-choose-window(int);
+    callback graphics-native-resized();
+    // The Layers panel's Structures section (SE-71): see
+    // `graphics-view.slint`.
+    in property <[StructureLayerRow]> graphics-structures;
+    in property <bool> graphics-overlays-enabled;
+    callback graphics-structure-toggled(int);
+    callback graphics-structure-style(int);
+    // The Layers panel's Dose section and the views' scale bar (SE-72):
+    // see `graphics-view.slint`.
+    in property <DoseSection> graphics-dose;
+    in property <[DoseLevelRow]> graphics-dose-levels;
+    in property <image> graphics-scale-bar;
+    callback graphics-dose-unit(bool);
+    callback graphics-dose-isodose-toggled();
+    callback graphics-dose-wash-toggled();
+    callback graphics-dose-level-toggled(int);
+    callback graphics-dose-edit-levels();
+    callback graphics-dose-apply-levels(string);
+    callback graphics-dose-cancel-levels();
+    // The frame-of-reference check and the Linked tags panel (SE-73): see
+    // `graphics-view.slint`. `graphics-frame-status` is the status bar's
+    // frame-of-reference text, in the warn colour on a mismatch.
+    in property <string> graphics-frame-text;
+    in property <bool> graphics-frame-mismatch;
+    in property <string> graphics-frame-status;
+    in property <bool> graphics-dimmed;
+    in property <LinkedTags> graphics-linked;
+    in property <[LinkedTagRow]> graphics-linked-rows;
+    callback graphics-linked-edit(int, string);
+    callback graphics-open-in-tags();
     in property <string> compliance-check-text;
     in property <string> compliance-edition;
     in property <string> compliance-scope-text;
@@ -290,7 +503,7 @@ export component AppWindow inherits Window {
     callback redo();
     // The *Add element* panel's fields count too: while it is open, its
     // field keeps Enter, Ins, Del, Ctrl+Z and Ctrl+Y.
-    property <bool> text-focused: search.focused || find-view.search-focused || root.value-editing || root.add-open || root.add-missing-open || root.bulk-open || root.edit-uid-open || root.regenerate-open || root.replace-open || root.patient-dialog-open || root.save-open || root.compliance-export-open;
+    property <bool> text-focused: search.focused || find-view.search-focused || root.value-editing || root.add-open || root.add-missing-open || root.bulk-open || root.edit-uid-open || root.regenerate-open || root.scale-mu-open || root.shift-isocenter-open || root.rename-structure-open || root.recolor-structure-open || root.arc-edit-open || root.plan-angle-editing || root.deid-open || root.replace-open || root.patient-dialog-open || root.save-open || root.compliance-export-open;
 
     // Editing values in place (4.1, 8.4; Editing page). Edit › Edit Value
     // (Enter) and Delete Element (Del) act on the selected row, and are
@@ -530,6 +743,75 @@ export component AppWindow inherits Window {
     callback regenerate-dry-run();
     callback regenerate-confirmed();
     callback regenerate-cancelled();
+    // De-identify (7.2, 7.6, 7.7; design page *De-identify*). File ›
+    // De-identify… raises `deidentify-requested`, enabled while
+    // `can-deidentify` (a patient is loaded, no value is being edited, on
+    // the desktop). Rust fills the dialog's properties (`src/deidentify.rs`)
+    // and sets `deid-open`. ✕, *Cancel*, Esc or a click outside raise
+    // `deid-cancelled`; Rust closes it, and nothing is written, or while a
+    // run writes stops the run. Every setting's callback makes Rust work
+    // the dry run out again; the primary button raises `deid-confirmed`,
+    // which writes the copies and the change report (`src/deid_run.rs`).
+    in property <bool> can-deidentify: false;
+    callback deidentify-requested();
+    in property <bool> deid-open: false;
+    in property <string> deid-patient;
+    in property <[string]> deid-scopes;
+    in property <int> deid-scope-index;
+    in property <string> deid-profile;
+    in property <[DeidOptionRow]> deid-options;
+    in property <[string]> deid-option-notes;
+    in property <[DeidValueRow]> deid-rows;
+    in property <bool> deid-adding;
+    in property <string> deid-add-query;
+    in property <[DeidAddMatch]> deid-add-matches;
+    in property <string> deid-save-text;
+    in property <bool> deid-can-save-values;
+    in property <bool> deid-save-values;
+    in property <string> deid-saved-note;
+    in property <string> deid-regenerate-text;
+    in property <bool> deid-regenerate;
+    in property <bool> deid-regenerate-enabled;
+    in property <string> deid-output-folder;
+    in property <string> deid-warning;
+    in property <string> deid-copies;
+    in property <string> deid-burned-count;
+    in property <[string]> deid-burned-files;
+    in property <[string]> deid-may-contain;
+    in property <string> deid-burned-note;
+    in property <[string]> deid-statements;
+    in property <string> deid-dry-status;
+    in property <[DeidCountRow]> deid-dry-rows;
+    in property <[string]> deid-dry-notes;
+    in property <string> deid-footer-note;
+    in property <string> deid-primary-text;
+    in property <bool> deid-can-run;
+    in property <string> deid-blocked;
+    in property <string> deid-notice;
+    // While a run writes (`deid-busy`), the primary button says *Writing…*
+    // and is disabled, and *Cancel*, ✕ or Esc stop the run. What the run
+    // did is `deid-result`, `deid-result-failed` when it wrote nothing; the
+    // run on its own thread raises `deid-run-finished` when it ends.
+    in property <bool> deid-busy: false;
+    in property <[string]> deid-result;
+    in property <bool> deid-result-failed: false;
+    in property <string> deid-cancel-text: "Cancel";
+    callback deid-run-finished();
+    callback deid-scope-chosen(int);
+    callback deid-option-toggled(int, bool);
+    callback deid-value-edited(int, string);
+    callback deid-row-removed(int);
+    callback deid-add-requested();
+    callback deid-add-query-edited(string);
+    callback deid-add-picked(int);
+    callback deid-add-cancelled();
+    callback deid-save-toggled(bool);
+    callback deid-load-saved();
+    callback deid-forget-saved();
+    callback deid-regenerate-toggled(bool);
+    callback deid-choose-output-folder();
+    callback deid-confirmed();
+    callback deid-cancelled();
     // Tools › Rebuild DICOMDIR… (6.5): opens *Save changes* in place with
     // *Rebuild DICOMDIR* ticked, enabled while a DICOMDIR was opened.
     in property <bool> can-rebuild-dicomdir: false;
@@ -612,6 +894,14 @@ export component AppWindow inherits Window {
     in property <string> structure-subtitle;
     in property <[StructureRow]> structure-rows;
     callback structure-row-clicked(int);
+    // The structure set view's footer (5.5): *Rename…* and *Change
+    // color…*, enabled as Rust says (`src/structure_view.rs`), raise
+    // `structure-rename-requested` and `structure-color-requested`.
+    in property <bool> structure-rename-enabled;
+    in property <bool> structure-color-enabled;
+    in property <string> structure-color-tooltip;
+    callback structure-rename-requested();
+    callback structure-color-requested();
     // The plan view (5.2, 5.10): its line under the title, its rows, and
     // for an ion or brachytherapy plan its summary fields
     // (`src/plan_view.rs`). A click on a row selects its beam's or control
@@ -627,10 +917,137 @@ export component AppWindow inherits Window {
     in property <length> plan-scroll-height;
     callback plan-row-clicked(int);
     callback plan-row-toggled(int);
+    // The plan view's footer (5.5, 5.10): shown for a photon or electron
+    // plan, with *Scale MU…*, or `plan-mu-message` in its place when the
+    // plan has no Fraction Group or no Beam Meterset; and *Shift
+    // isocenter…*, or `plan-isocenter-message` in its place when the plan
+    // holds no isocenter that can be shifted.
+    in property <bool> plan-edits-shown;
+    in property <string> plan-mu-message;
+    in property <string> plan-isocenter-message;
+    // Angle edits in the plan view (5.5, 5.9): angle `field` (0 gantry, 1
+    // collimator, 2 couch) of row `index` was clicked; Rust starts editing
+    // it in place, marked in the row, or opens the arc dialog. Enter gives
+    // `plan-angle-committed` the text, Esc raises `plan-angle-cancelled`.
+    // `plan-angle-message` says why the last edit was refused.
+    // While an angle is edited in place, `plan-angle-editing` is set: its
+    // field keeps Enter, Del, Ctrl+Z and Ctrl+Y.
+    in property <string> plan-angle-message;
+    in property <bool> plan-angle-editing: false;
+    callback plan-angle-clicked(int, int);
+    callback plan-angle-committed(string);
+    callback plan-angle-cancelled();
     // The dose view (5.3): its line under the title and its fields
-    // (`src/dose_view.rs`). It has no edit controls and no selection.
+    // (`src/dose_view.rs`). It has no edit controls and no selection. The
+    // stale-dose banner (5.7) shows `dose-banner`'s lines, while it has any.
     in property <string> dose-subtitle;
     in property <[DoseField]> dose-fields;
+    in property <[string]> dose-banner;
+
+    // The *Scale MU* dialog (5.5). *Scale MU…* in the plan view's footer
+    // raises `scale-mu-requested`: Rust fills the dialog's properties
+    // (`src/scale_mu.rs`) and sets `scale-mu-open`; Esc, *Cancel* or a click
+    // outside the dialog clears it, and nothing is staged.
+    in-out property <bool> scale-mu-open: false;
+    callback scale-mu-requested();
+    in property <string> scale-mu-title;
+    in property <[string]> scale-mu-groups;
+    in property <int> scale-mu-group-index;
+    in property <bool> scale-mu-by-total;
+    in property <string> scale-mu-value;
+    in property <bool> scale-mu-value-bad;
+    in property <string> scale-mu-message;
+    in property <string> scale-mu-current-total;
+    in property <string> scale-mu-result-total;
+    in property <[MuBeamRow]> scale-mu-beams;
+    in property <string> scale-mu-unscaled;
+    in property <bool> scale-mu-can-confirm;
+    callback scale-mu-group-chosen(int);
+    callback scale-mu-mode-chosen(bool);
+    callback scale-mu-value-edited(string);
+    callback scale-mu-confirmed();
+
+    // The *Shift isocenter* dialog (5.5, 5.8). *Shift isocenter…* in the
+    // plan view's footer raises `shift-isocenter-requested`: Rust fills the
+    // dialog's properties (`src/shift_isocenter.rs`) and sets
+    // `shift-isocenter-open`; Esc, *Cancel* or a click outside the dialog
+    // clears it, and nothing is staged. `shift-isocenter-edited` gives the
+    // field (0 x, 1 y, 2 z) and its text.
+    in-out property <bool> shift-isocenter-open: false;
+    callback shift-isocenter-requested();
+    in property <string> shift-isocenter-title;
+    in property <string> shift-isocenter-context;
+    in property <string> shift-isocenter-x;
+    in property <string> shift-isocenter-y;
+    in property <string> shift-isocenter-z;
+    in property <bool> shift-isocenter-x-bad;
+    in property <bool> shift-isocenter-y-bad;
+    in property <bool> shift-isocenter-z-bad;
+    in property <string> shift-isocenter-message;
+    in property <[string]> shift-isocenter-preview;
+    in property <[string]> shift-isocenter-warnings;
+    in property <bool> shift-isocenter-can-confirm;
+    callback shift-isocenter-edited(int, string);
+    callback shift-isocenter-confirmed();
+
+    // The *Rename structure* dialog (5.5). *Rename…* in the structure set
+    // view's footer raises `structure-rename-requested`: Rust fills the
+    // dialog's properties (`src/rename_structure.rs`) and sets
+    // `rename-structure-open`; Esc, *Cancel* or a click outside the dialog
+    // clears it, and nothing is staged.
+    in-out property <bool> rename-structure-open: false;
+    in property <string> rename-structure-title;
+    in property <string> rename-structure-context;
+    in property <string> rename-structure-name;
+    in property <bool> rename-structure-name-bad;
+    in property <string> rename-structure-message;
+    in property <string> rename-structure-warning;
+    in property <string> rename-structure-label-note;
+    in property <bool> rename-structure-can-confirm;
+    callback rename-structure-edited(string);
+    callback rename-structure-confirmed();
+
+    // The *Change color* dialog (5.5). *Change color…* in the structure set
+    // view's footer raises `structure-color-requested`: Rust fills the
+    // dialog's properties (`src/recolor_structure.rs`) and sets
+    // `recolor-structure-open`; Esc, *Cancel* or a click outside the dialog
+    // clears it, and nothing is staged. `recolor-structure-edited` gives the
+    // field (0 red, 1 green, 2 blue) and its text.
+    in-out property <bool> recolor-structure-open: false;
+    in property <string> recolor-structure-title;
+    in property <string> recolor-structure-context;
+    in property <string> recolor-structure-red;
+    in property <string> recolor-structure-green;
+    in property <string> recolor-structure-blue;
+    in property <bool> recolor-structure-red-bad;
+    in property <bool> recolor-structure-green-bad;
+    in property <bool> recolor-structure-blue-bad;
+    in property <bool> recolor-structure-has-swatch;
+    in property <color> recolor-structure-swatch;
+    in property <string> recolor-structure-message;
+    in property <bool> recolor-structure-can-confirm;
+    callback recolor-structure-edited(int, string);
+    callback recolor-structure-confirmed();
+
+    // The arc dialog (5.9). Clicking the gantry angle of an arc beam's
+    // control point raises `plan-angle-clicked`: Rust fills the dialog's
+    // properties (`src/arc_edit.rs`) and sets `arc-edit-open`; Esc,
+    // *Cancel* or a click outside the dialog clears it, and nothing is
+    // staged. `arc-edit-choice` is 0 rotate the whole arc, 1 move only the
+    // start, 2 move only the stop.
+    in-out property <bool> arc-edit-open: false;
+    in property <string> arc-edit-title;
+    in property <string> arc-edit-context;
+    in property <int> arc-edit-choice;
+    in property <string> arc-edit-value;
+    in property <bool> arc-edit-value-bad;
+    in property <string> arc-edit-message;
+    in property <string> arc-edit-start;
+    in property <string> arc-edit-stop;
+    in property <bool> arc-edit-can-confirm;
+    callback arc-edit-choice-chosen(int);
+    callback arc-edit-value-edited(string);
+    callback arc-edit-confirmed();
 
     // Whether any file is open: View › Reference Graph and Tools › Check
     // References… are enabled while one is. Rust sets it.
@@ -679,6 +1096,8 @@ export component AppWindow inherits Window {
     in-out property <int> pending-patient-index: 0;
     in property <[PendingCard]> pending-cards;
     in property <int> pending-count: 0;
+    // One line per RTDOSE a pending plan edit flags as stale (5.7).
+    in property <[string]> pending-stale;
     in property <string> pending-badge-label;
     callback pending-patient-chosen(int);
     // *Discard* asks first, with `discard-text`; confirming raises
@@ -989,6 +1408,13 @@ export component AppWindow inherits Window {
                     root.export-change-log-requested();
                 }
             }
+            MenuItem {
+                title: "De-identify…";
+                enabled: root.can-deidentify && !root.text-focused && !root.web;
+                activated => {
+                    root.deidentify-requested();
+                }
+            }
             MenuSeparator { }
             MenuItem {
                 title: "Close Patient";
@@ -1144,7 +1570,9 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Graphics";
                 shortcut: @keys(Control + "2");
-                enabled: false;
+                activated => {
+                    root.open-graphics();
+                }
             }
             MenuItem {
                 title: "Beam's-Eye View";
@@ -1309,10 +1737,6 @@ export component AppWindow inherits Window {
             }
             MenuSeparator { }
             MenuItem {
-                title: "De-identify…";
-                enabled: false;
-            }
-            MenuItem {
                 title: "Regenerate UIDs…";
                 enabled: !root.text-focused && root.can-regenerate-uids;
                 activated => {
@@ -1352,7 +1776,9 @@ export component AppWindow inherits Window {
             // The web build has no agent access (`src/menus.rs`).
             if !root.web: MenuItem {
                 title: "Agent Access (MCP)…";
-                enabled: false;
+                activated => {
+                    root.agent-access-requested();
+                }
             }
             MenuItem {
                 title: "Settings…";
@@ -1363,9 +1789,12 @@ export component AppWindow inherits Window {
 
         Menu {
             title: "Window";
-            MenuItem {
+            // The web build has no job history (`src/menus.rs`).
+            if !root.web: MenuItem {
                 title: "Job History";
-                enabled: false;
+                activated => {
+                    root.job-history-requested();
+                }
             }
             MenuItem {
                 title: "Reset Panel Layout";
@@ -1732,8 +2161,17 @@ export component AppWindow inherits Window {
                                 min-height: 140px;
                                 subtitle: root.structure-subtitle;
                                 rows: root.structure-rows;
+                                rename-enabled: root.structure-rename-enabled;
+                                color-enabled: root.structure-color-enabled;
+                                color-tooltip: root.structure-color-tooltip;
                                 row-clicked(index) => {
                                     root.structure-row-clicked(index);
+                                }
+                                rename-clicked => {
+                                    root.structure-rename-requested();
+                                }
+                                color-clicked => {
+                                    root.structure-color-requested();
                                 }
                             }
 
@@ -1747,11 +2185,30 @@ export component AppWindow inherits Window {
                                 scroll-request: root.plan-scroll-request;
                                 scroll-top: root.plan-scroll-top;
                                 scroll-height: root.plan-scroll-height;
+                                edits-shown: root.plan-edits-shown;
+                                mu-message: root.plan-mu-message;
+                                isocenter-message: root.plan-isocenter-message;
+                                angle-message: root.plan-angle-message;
                                 row-clicked(index) => {
                                     root.plan-row-clicked(index);
                                 }
                                 row-toggled(index) => {
                                     root.plan-row-toggled(index);
+                                }
+                                scale-mu-clicked => {
+                                    root.scale-mu-requested();
+                                }
+                                shift-isocenter-clicked => {
+                                    root.shift-isocenter-requested();
+                                }
+                                angle-clicked(index, field) => {
+                                    root.plan-angle-clicked(index, field);
+                                }
+                                angle-committed(text) => {
+                                    root.plan-angle-committed(text);
+                                }
+                                angle-cancelled => {
+                                    root.plan-angle-cancelled();
                                 }
                             }
 
@@ -1760,6 +2217,7 @@ export component AppWindow inherits Window {
                                 min-height: 140px;
                                 subtitle: root.dose-subtitle;
                                 fields: root.dose-fields;
+                                banner: root.dose-banner;
                             }
 
                             // Pending changes, the one list for the whole
@@ -1772,6 +2230,7 @@ export component AppWindow inherits Window {
                                 patient-index <=> root.pending-patient-index;
                                 cards: root.pending-cards;
                                 count: root.pending-count;
+                                stale: root.pending-stale;
                                 can-save: root.can-save;
                                 patient-chosen(index) => {
                                     root.pending-patient-chosen(index);
@@ -1923,12 +2382,201 @@ export component AppWindow inherits Window {
                     root.compliance-open-link(index);
                 }
             }
+
+            graphics := GraphicsView {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.graphics;
+                series: root.graphics-series;
+                series-index <=> root.graphics-series-index;
+                slice-image: root.graphics-image;
+                loading: root.graphics-loading;
+                progress: root.graphics-progress;
+                progress-text: root.graphics-progress-text;
+                message: root.graphics-message;
+                native-shown: root.graphics-native-shown;
+                native-image: root.graphics-native-image;
+                native-title: root.graphics-native-title;
+                position-text: root.graphics-position-text;
+                window-text: root.graphics-window-text;
+                value-text: root.graphics-value-text;
+                chip-text: root.graphics-chip-text;
+                chip-warning: root.graphics-chip-warning;
+                slice-count: root.graphics-slice-count;
+                slice-index: root.graphics-slice-index;
+                colour-bar: root.graphics-colour-bar;
+                bar-top: root.graphics-bar-top;
+                bar-bottom: root.graphics-bar-bottom;
+                nm-detectors: root.graphics-nm-detectors;
+                nm-energy-windows: root.graphics-nm-energy-windows;
+                nm-gates: root.graphics-nm-gates;
+                nm-detector-index: root.graphics-nm-detector-index;
+                nm-energy-window-index: root.graphics-nm-energy-window-index;
+                nm-gate-index: root.graphics-nm-gate-index;
+                window-choice: root.graphics-window-choice;
+                window-choices: root.graphics-window-choices;
+                window-choice-index: root.graphics-window-choice-index;
+                window-from-file: root.graphics-window-from-file;
+                coronal-image: root.graphics-coronal-image;
+                sagittal-image: root.graphics-sagittal-image;
+                coronal-title: root.graphics-coronal-title;
+                sagittal-title: root.graphics-sagittal-title;
+                coronal-position: root.graphics-coronal-position;
+                sagittal-position: root.graphics-sagittal-position;
+                native-chips: root.graphics-native-chips;
+                coronal-chips: root.graphics-coronal-chips;
+                sagittal-chips: root.graphics-sagittal-chips;
+                value-view: root.graphics-value-view;
+                stacks: root.graphics-stacks;
+                stack-index: root.graphics-stack-index;
+                crosshair: root.graphics-crosshair;
+                structures: root.graphics-structures;
+                overlays-enabled: root.graphics-overlays-enabled;
+                structure-toggled(index) => {
+                    root.graphics-structure-toggled(index);
+                }
+                structure-style(index) => {
+                    root.graphics-structure-style(index);
+                }
+                dose: root.graphics-dose;
+                dose-levels: root.graphics-dose-levels;
+                scale-bar: root.graphics-scale-bar;
+                dose-unit(percent) => {
+                    root.graphics-dose-unit(percent);
+                }
+                dose-isodose-toggled => {
+                    root.graphics-dose-isodose-toggled();
+                }
+                dose-wash-toggled => {
+                    root.graphics-dose-wash-toggled();
+                }
+                dose-level-toggled(index) => {
+                    root.graphics-dose-level-toggled(index);
+                }
+                dose-edit-levels => {
+                    root.graphics-dose-edit-levels();
+                }
+                dose-apply-levels(text) => {
+                    root.graphics-dose-apply-levels(text);
+                }
+                dose-cancel-levels => {
+                    root.graphics-dose-cancel-levels();
+                }
+                frame-text: root.graphics-frame-text;
+                frame-mismatch: root.graphics-frame-mismatch;
+                dimmed: root.graphics-dimmed;
+                linked: root.graphics-linked;
+                linked-rows: root.graphics-linked-rows;
+                linked-edit(index, text) => {
+                    root.graphics-linked-edit(index, text);
+                }
+                open-in-tags => {
+                    root.graphics-open-in-tags();
+                }
+                choose-stack(index) => {
+                    root.graphics-choose-stack(index);
+                }
+                view-crosshair(view, x, y) => {
+                    root.graphics-view-crosshair(view, x, y);
+                }
+                view-pointer(view, kind, button, x, y, shift, control, alt, meta, touch) => {
+                    root.graphics-view-pointer(view, kind, button, x, y, shift, control, alt, meta, touch);
+                }
+                view-scrolled(view, x, y, dx, dy, shift, control, meta) => {
+                    root.graphics-view-scrolled(view, x, y, dx, dy, shift, control, meta);
+                }
+                view-double-clicked(view, x, y) => {
+                    root.graphics-view-double-clicked(view, x, y);
+                }
+                view-pinched(view, x, y, factor) => {
+                    root.graphics-view-pinched(view, x, y, factor);
+                }
+                view-left(view) => {
+                    root.graphics-view-left(view);
+                }
+                view-key(view, text, shift, control, alt, meta) => {
+                    return root.graphics-view-key(view, text, shift, control, alt, meta);
+                }
+                view-focused(view) => {
+                    root.graphics-view-focused(view);
+                }
+                view-tool(view) => {
+                    root.graphics-view-tool(view);
+                }
+                view-zoom(view, steps) => {
+                    root.graphics-view-zoom(view, steps);
+                }
+                view-fit(view) => {
+                    root.graphics-view-fit(view);
+                }
+                view-help(view, touch) => {
+                    root.graphics-view-help(view, touch);
+                }
+                shortcuts-select(index) => {
+                    root.graphics-shortcuts-select(index);
+                }
+                shortcuts-close => {
+                    root.graphics-shortcuts-close();
+                }
+                active-view: root.graphics-active-view;
+                wl-tool: root.graphics-wl-tool;
+                view-cursors: root.graphics-view-cursors;
+                focus-serial: root.graphics-focus-serial;
+                menu-view: root.graphics-menu-view;
+                menu-serial: root.graphics-menu-serial;
+                menu-x: root.graphics-menu-x;
+                menu-y: root.graphics-menu-y;
+                copy-text: root.graphics-cursor-text;
+                shortcuts-open: root.graphics-shortcuts-open;
+                shortcuts-tab: root.graphics-shortcuts-tab;
+                shortcuts-rows: root.graphics-shortcuts-rows;
+                slice-moved(index) => {
+                    root.graphics-slice-moved(index);
+                }
+                nm-choose(selector, index) => {
+                    root.graphics-nm-choose(selector, index);
+                }
+                choose-window(index) => {
+                    root.graphics-choose-window(index);
+                }
+                native-resized => {
+                    root.graphics-native-resized();
+                }
+                webgpu-missing: root.webgpu-missing;
+                graph-open: root.graph-open;
+                tags-tab => {
+                    root.graph-active = false;
+                    root.main-view = MainView.tags;
+                }
+                graph-tab => {
+                    root.graph-active = true;
+                    root.main-view = MainView.tags;
+                }
+                compliance-tab => {
+                    root.open-compliance();
+                }
+                choose-series(index) => {
+                    root.graphics-choose-series(index);
+                }
+            }
         }
 
         StatusBar {
-            left-text: root.main-view == MainView.find ? root.find-status : root.status-left;
-            warn-text: root.main-view == MainView.find ? root.find-pending : "";
-            right-text: root.main-view == MainView.find ? "Double-click a file to open it in the tag tree" : "";
+            left-text: root.main-view == MainView.find ? root.find-status
+                : root.main-view == MainView.graphics && root.graphics-cursor-text != "" ? root.graphics-cursor-text
+                : root.status-left;
+            warn-text: root.main-view == MainView.find ? root.find-pending
+                : root.main-view == MainView.graphics && root.graphics-frame-mismatch ? root.graphics-frame-status
+                : "";
+            accent-text: root.main-view == MainView.graphics && !root.graphics-frame-mismatch ? root.graphics-frame-status : "";
+            right-text: root.main-view == MainView.find ? "Double-click a file to open it in the tag tree"
+                : root.main-view == MainView.tags ? root.tag-note
+                : root.main-view == MainView.graphics ? root.graphics-note : "";
+            agent-text: root.web ? "" : root.agent-status;
+            agent-ask: !root.web && root.agent-save-waiting;
+            agent-ask-clicked => {
+                root.agent-save-show();
+            }
         }
     }
 
@@ -2098,6 +2746,228 @@ export component AppWindow inherits Window {
         }
     }
 
+    // The *Scale MU* dialog, placed as the *Bulk edit* dialog: 480 px wide
+    // or narrower, so it fits the 1024 × 700 window. A click outside it
+    // cancels, and nothing is staged.
+    if root.scale-mu-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.scale-mu-open = false;
+            }
+        }
+
+        ScaleMuPanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.scale-mu-title;
+            groups: root.scale-mu-groups;
+            group-index: root.scale-mu-group-index;
+            by-total: root.scale-mu-by-total;
+            value: root.scale-mu-value;
+            value-bad: root.scale-mu-value-bad;
+            message: root.scale-mu-message;
+            current-total: root.scale-mu-current-total;
+            result-total: root.scale-mu-result-total;
+            beams: root.scale-mu-beams;
+            unscaled: root.scale-mu-unscaled;
+            can-confirm: root.scale-mu-can-confirm;
+            group-chosen(index) => {
+                root.scale-mu-group-chosen(index);
+            }
+            mode-chosen(total) => {
+                root.scale-mu-mode-chosen(total);
+            }
+            value-edited(text) => {
+                root.scale-mu-value-edited(text);
+            }
+            confirmed => {
+                root.scale-mu-confirmed();
+            }
+            cancelled => {
+                root.scale-mu-open = false;
+            }
+        }
+    }
+
+    // The *Shift isocenter* dialog, placed as the *Scale MU* dialog: 480 px
+    // wide or narrower, so it fits the 1024 × 700 window. A click outside
+    // it cancels, and nothing is staged.
+    if root.shift-isocenter-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.shift-isocenter-open = false;
+            }
+        }
+
+        ShiftIsocenterPanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.shift-isocenter-title;
+            context: root.shift-isocenter-context;
+            x-value: root.shift-isocenter-x;
+            y-value: root.shift-isocenter-y;
+            z-value: root.shift-isocenter-z;
+            x-bad: root.shift-isocenter-x-bad;
+            y-bad: root.shift-isocenter-y-bad;
+            z-bad: root.shift-isocenter-z-bad;
+            message: root.shift-isocenter-message;
+            preview: root.shift-isocenter-preview;
+            warnings: root.shift-isocenter-warnings;
+            can-confirm: root.shift-isocenter-can-confirm;
+            edited(axis, text) => {
+                root.shift-isocenter-edited(axis, text);
+            }
+            confirmed => {
+                root.shift-isocenter-confirmed();
+            }
+            cancelled => {
+                root.shift-isocenter-open = false;
+            }
+        }
+    }
+
+    // The *Rename structure* dialog, placed as the *Scale MU* dialog:
+    // 480 px wide or narrower, so it fits the 1024 × 700 window. A click
+    // outside it cancels, and nothing is staged.
+    if root.rename-structure-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.rename-structure-open = false;
+            }
+        }
+
+        RenameStructurePanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.rename-structure-title;
+            context: root.rename-structure-context;
+            name: root.rename-structure-name;
+            name-bad: root.rename-structure-name-bad;
+            message: root.rename-structure-message;
+            warning: root.rename-structure-warning;
+            label-note: root.rename-structure-label-note;
+            can-confirm: root.rename-structure-can-confirm;
+            edited(text) => {
+                root.rename-structure-edited(text);
+            }
+            confirmed => {
+                root.rename-structure-confirmed();
+            }
+            cancelled => {
+                root.rename-structure-open = false;
+            }
+        }
+    }
+
+    // The *Change color* dialog, placed as the *Scale MU* dialog: 480 px
+    // wide or narrower, so it fits the 1024 × 700 window. A click outside
+    // it cancels, and nothing is staged.
+    if root.recolor-structure-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.recolor-structure-open = false;
+            }
+        }
+
+        RecolorStructurePanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.recolor-structure-title;
+            context: root.recolor-structure-context;
+            red: root.recolor-structure-red;
+            green: root.recolor-structure-green;
+            blue: root.recolor-structure-blue;
+            red-bad: root.recolor-structure-red-bad;
+            green-bad: root.recolor-structure-green-bad;
+            blue-bad: root.recolor-structure-blue-bad;
+            has-swatch: root.recolor-structure-has-swatch;
+            swatch: root.recolor-structure-swatch;
+            message: root.recolor-structure-message;
+            can-confirm: root.recolor-structure-can-confirm;
+            edited(channel, text) => {
+                root.recolor-structure-edited(channel, text);
+            }
+            confirmed => {
+                root.recolor-structure-confirmed();
+            }
+            cancelled => {
+                root.recolor-structure-open = false;
+            }
+        }
+    }
+
+    // The arc dialog, placed as the *Scale MU* dialog: 480 px wide or
+    // narrower, so it fits the 1024 × 700 window. A click outside it
+    // cancels, and nothing is staged.
+    if root.arc-edit-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.arc-edit-open = false;
+            }
+        }
+
+        ArcEditPanel {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            title: root.arc-edit-title;
+            context: root.arc-edit-context;
+            choice: root.arc-edit-choice;
+            value: root.arc-edit-value;
+            value-bad: root.arc-edit-value-bad;
+            message: root.arc-edit-message;
+            start-line: root.arc-edit-start;
+            stop-line: root.arc-edit-stop;
+            can-confirm: root.arc-edit-can-confirm;
+            choice-chosen(index) => {
+                root.arc-edit-choice-chosen(index);
+            }
+            value-edited(text) => {
+                root.arc-edit-value-edited(text);
+            }
+            confirmed => {
+                root.arc-edit-confirmed();
+            }
+            cancelled => {
+                root.arc-edit-open = false;
+            }
+        }
+    }
+
     // The *Edit a UID* dialog, placed as the *Bulk edit* dialog: 480 px wide
     // or narrower, so it fits the 1024 × 700 window. A click outside it
     // cancels, and nothing is staged.
@@ -2227,6 +3097,112 @@ export component AppWindow inherits Window {
             }
             cancelled => {
                 root.regenerate-cancelled();
+            }
+        }
+    }
+
+    // The *De-identify* dialog, centred over the dimmed window: 1060 px wide
+    // or narrower, its two columns scrolling, so it fits the 1024 × 700
+    // window. A click outside it cancels, and nothing is written.
+    if root.deid-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Tokens.shadow;
+
+        TouchArea {
+            clicked => {
+                root.deid-cancelled();
+            }
+        }
+
+        DeidentifyPanel {
+            width: min(1060px, root.width - 32px);
+            height: min(self.preferred-height, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: max(24px, (parent.height - self.height) / 2);
+            patient: root.deid-patient;
+            scopes: root.deid-scopes;
+            scope-index: root.deid-scope-index;
+            profile: root.deid-profile;
+            options: root.deid-options;
+            option-notes: root.deid-option-notes;
+            rows: root.deid-rows;
+            adding: root.deid-adding;
+            add-query: root.deid-add-query;
+            add-matches: root.deid-add-matches;
+            save-text: root.deid-save-text;
+            can-save-values: root.deid-can-save-values;
+            save-values: root.deid-save-values;
+            saved-note: root.deid-saved-note;
+            regenerate-text: root.deid-regenerate-text;
+            regenerate: root.deid-regenerate;
+            regenerate-enabled: root.deid-regenerate-enabled;
+            output-folder: root.deid-output-folder;
+            warning: root.deid-warning;
+            copies: root.deid-copies;
+            burned-count: root.deid-burned-count;
+            burned-files: root.deid-burned-files;
+            may-contain: root.deid-may-contain;
+            burned-note: root.deid-burned-note;
+            statements: root.deid-statements;
+            dry-status: root.deid-dry-status;
+            dry-rows: root.deid-dry-rows;
+            dry-notes: root.deid-dry-notes;
+            footer-note: root.deid-footer-note;
+            primary-text: root.deid-primary-text;
+            can-run: root.deid-can-run;
+            blocked: root.deid-blocked;
+            notice: root.deid-notice;
+            busy: root.deid-busy;
+            result: root.deid-result;
+            result-failed: root.deid-result-failed;
+            cancel-text: root.deid-cancel-text;
+            scope-chosen(index) => {
+                root.deid-scope-chosen(index);
+            }
+            option-toggled(index, on) => {
+                root.deid-option-toggled(index, on);
+            }
+            value-edited(index, text) => {
+                root.deid-value-edited(index, text);
+            }
+            row-removed(index) => {
+                root.deid-row-removed(index);
+            }
+            add-requested => {
+                root.deid-add-requested();
+            }
+            add-query-edited(text) => {
+                root.deid-add-query-edited(text);
+            }
+            add-picked(index) => {
+                root.deid-add-picked(index);
+            }
+            add-cancelled => {
+                root.deid-add-cancelled();
+            }
+            save-toggled(on) => {
+                root.deid-save-toggled(on);
+            }
+            load-saved => {
+                root.deid-load-saved();
+            }
+            forget-saved => {
+                root.deid-forget-saved();
+            }
+            regenerate-toggled(on) => {
+                root.deid-regenerate-toggled(on);
+            }
+            choose-output-folder => {
+                root.deid-choose-output-folder();
+            }
+            confirmed => {
+                root.deid-confirmed();
+            }
+            cancelled => {
+                root.deid-cancelled();
             }
         }
     }
@@ -2918,6 +3894,198 @@ export component AppWindow inherits Window {
     // Help › Not for Clinical Use Statement: the statement, read-only, with
     // no checkbox, Accept or Quit. Close it with its Close button, Escape or
     // a click outside.
+    // Tools › Agent Access (MCP)…, placed as the *Rename structure*
+    // dialog: 520 px wide or narrower, so it fits the 1024 × 700 window.
+    // Not in the web build.
+    if root.agent-access-open && !root.web: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.agent-access-open = false;
+            }
+        }
+
+        AgentAccessPanel {
+            width: min(520px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: 72px;
+            on: root.agent-access-on;
+            status: root.agent-status;
+            error: root.agent-access-error;
+            folders: root.agent-folders;
+            output-folder: root.agent-output-folder;
+            unmasked: root.agent-unmasked;
+            toggled(on) => {
+                root.agent-access-toggled(on);
+            }
+            unmask-toggled(on) => {
+                root.agent-unmask-toggled(on);
+            }
+            add-folder => {
+                root.agent-add-folder();
+            }
+            remove-folder(index) => {
+                root.agent-remove-folder(index);
+            }
+            choose-output => {
+                root.agent-choose-output();
+            }
+            clear-output => {
+                root.agent-clear-output();
+            }
+            done => {
+                root.agent-access-open = false;
+            }
+        }
+    }
+
+    // Window › Job History (Dialogs and states page, 12.9): a wide panel,
+    // at most 920 px wide, its list scrolling, so it fits the 1024 × 700
+    // window. Close it with *Close*, Esc or a click outside. Not in the
+    // web build.
+    if root.job-history-open && !root.web: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+
+        TouchArea {
+            clicked => {
+                root.job-history-open = false;
+            }
+        }
+
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.job-history-open = false;
+                    return accept;
+                }
+                reject
+            }
+
+            JobHistoryCard {
+                width: min(920px, root.width - 32px);
+                height: self.preferred-height;
+                x: (root.width - self.width) / 2;
+                y: 72px;
+                rows: root.job-rows;
+                max-list-height: min(320px, root.height - 220px);
+                report(index) => {
+                    root.job-report-clicked(index);
+                }
+                close => {
+                    root.job-history-open = false;
+                }
+            }
+        }
+    }
+
+    // *Agent asks to save* (Dialogs and states page), over the same dark
+    // backdrop as the consent prompt, which shows above it. Modal: only its
+    // buttons and Esc (*Deny*) close it. At most 560 px wide, so it fits the
+    // 1024 × 700 window. Not in the web build.
+    if root.agent-save-open && !root.web: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Tokens.backdrop;
+
+        TouchArea { }
+
+        AgentSavePrompt {
+            width: min(560px, root.width - 32px);
+            height: min(self.preferred-height, root.height - 32px);
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            request: root.agent-save-request;
+            mode: root.agent-save-mode;
+            folder: root.agent-save-folder;
+            files: root.agent-save-files;
+            stale: root.agent-save-stale;
+            approve => {
+                root.agent-save-approve();
+            }
+            deny => {
+                root.agent-save-deny();
+            }
+            review => {
+                root.agent-save-review();
+            }
+        }
+    }
+
+    // The agent consent prompt (Agent consent page), over a dark backdrop
+    // that covers the workspace in both themes, above every other dialog.
+    // It is modal: a click on the backdrop does nothing, and only *Allow*,
+    // *Deny* or Esc (*Deny*) close it. At most 720 px wide.
+    if root.agent-consent-open && !root.web: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Tokens.backdrop;
+
+        TouchArea { }
+
+        AgentConsentPanel {
+            width: min(720px, root.width - 32px);
+            height: min(self.preferred-height, root.height - 32px);
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            client: root.agent-consent-client;
+            folders: root.agent-folders;
+            unmasked: root.agent-unmasked;
+            allow => {
+                root.agent-allow();
+            }
+            deny => {
+                root.agent-deny();
+            }
+            add-folder => {
+                root.agent-add-folder();
+            }
+            unmask-toggled(on) => {
+                root.agent-unmask-toggled(on);
+            }
+        }
+    }
+
+    // *Show unmasked patient data to the agent?* (12.3), over the prompt
+    // or the panel that opened it, on the same dark backdrop. Modal: only
+    // its buttons and Esc (*Cancel*) close it.
+    if root.agent-unmask-warning-open && !root.web: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: Tokens.backdrop;
+
+        TouchArea { }
+
+        UnmaskWarning {
+            width: min(480px, root.width - 32px);
+            height: self.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: max(16px, (parent.height - self.height) / 2);
+            confirm => {
+                root.agent-unmask-confirmed();
+            }
+            cancel => {
+                root.agent-unmask-cancelled();
+            }
+        }
+    }
+
     statement-popup := PopupWindow {
         width: 440px;
         x: (root.width - self.width) / 2;

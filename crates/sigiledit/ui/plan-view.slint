@@ -4,9 +4,15 @@
 
 import { ListView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
+import { CardButton } from "controls.slint";
 
 // What a row of the plan view stands for.
 export enum PlanRowKind { beam, point, leaf }
+
+// What a click on one angle of a control point does (5.5, 5.9): nothing,
+// for a value it inherits or that is absent; an edit in place; or, for the
+// gantry angle of an arc beam, the arc dialog.
+export enum AngleAction { none, edit, arc }
 
 // One row of the plan view, as Rust lists them (`src/plan_view.rs`): a
 // beam, one of its control points, or one leaf pair of a control point's
@@ -40,6 +46,16 @@ export struct PlanRow {
     y: string,
     y-inherited: bool,
     mlc-inherited: bool,
+    // What a click on each angle does.
+    gantry-action: AngleAction,
+    collimator-action: AngleAction,
+    couch-action: AngleAction,
+    // The angle edited in place: 0 gantry, 1 collimator, 2 couch, or -1
+    // for none; the text it starts with, or was refused as; and whether it
+    // was refused, marked in `err`.
+    editing: int,
+    edit-text: string,
+    edit-bad: bool,
     accessible: string,
 }
 
@@ -120,6 +136,123 @@ component Field inherits HorizontalLayout {
     }
 }
 
+// One angle of a control point: as `Field`, and, when the control point
+// holds it itself on a photon or electron plan, a button that edits it in
+// place or opens the arc dialog. While edited in place, a field with the
+// value: Enter adds the edit, Esc gives it up; a refused entry is marked
+// in `err`.
+component AngleField inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> inherited;
+    in property <AngleAction> action;
+    in property <bool> editing;
+    in property <string> edit-text;
+    in property <bool> bad;
+
+    callback clicked();
+    callback committed(string);
+    callback cancelled();
+
+    horizontal-stretch: 1;
+    min-width: 0;
+    spacing: 4px;
+
+    Text {
+        text: root.label;
+        color: Tokens.muted;
+        font-size: 11px;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    if !root.editing && root.action == AngleAction.none: Text {
+        text: root.value;
+        color: root.inherited ? Tokens.muted : Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        min-width: 0;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+
+    if !root.editing && root.action != AngleAction.none: Rectangle {
+        min-width: 0;
+        horizontal-stretch: 1;
+        border-radius: 3px;
+        border-width: touch.has-hover ? 1px : 0px;
+        border-color: Tokens.line2;
+        background: touch.has-hover ? Tokens.bg : transparent;
+        accessible-role: button;
+        accessible-label: root.label + " " + root.value;
+        accessible-description: root.action == AngleAction.arc ? "Change the arc's gantry angles" : "Edit in place";
+        accessible-action-default => {
+            root.clicked();
+        }
+
+        Text {
+            x: 2px;
+            width: parent.width - 4px;
+            text: root.value;
+            color: Tokens.fg;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+
+    if root.editing: Rectangle {
+        min-width: 0;
+        horizontal-stretch: 1;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.bad ? Tokens.err : Tokens.accent;
+        background: Tokens.sunk;
+
+        input := TextInput {
+            x: 3px;
+            width: parent.width - 6px;
+            height: parent.height;
+            text: root.edit-text;
+            color: Tokens.fg;
+            selection-background-color: Tokens.accentbg;
+            selection-foreground-color: Tokens.fg;
+            font-family: Tokens.mono-font;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            single-line: true;
+            accessible-role: text-input;
+            accessible-label: root.label + " angle";
+            accessible-value: self.text;
+            init => {
+                self.focus();
+                self.select-all();
+            }
+            accepted => {
+                root.committed(self.text);
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancelled();
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+}
+
 // One row: a beam (two lines), a control point (its title and MLC, then
 // two lines of three fields) or a leaf pair. A `line3` line above beams
 // and control points; `accentbg` when selected.
@@ -128,6 +261,11 @@ component PlanRowView inherits Rectangle {
 
     callback clicked();
     callback toggled();
+    // Angle `field` (0 gantry, 1 collimator, 2 couch) was clicked; the
+    // angle edited in place was entered as the text, or given up.
+    callback angle-clicked(int);
+    callback angle-committed(string);
+    callback angle-cancelled();
 
     property <length> indent: root.data.kind == PlanRowKind.beam ? 0px : root.data.kind == PlanRowKind.point ? Rows.indent : 2 * Rows.indent;
 
@@ -252,22 +390,61 @@ component PlanRowView inherits Rectangle {
                 height: Rows.line;
                 spacing: 8px;
 
-                Field {
+                AngleField {
                     label: "Gantry";
                     value: root.data.gantry;
                     inherited: root.data.gantry-inherited;
+                    action: root.data.gantry-action;
+                    editing: root.data.editing == 0;
+                    edit-text: root.data.edit-text;
+                    bad: root.data.edit-bad;
+                    clicked => {
+                        root.angle-clicked(0);
+                    }
+                    committed(text) => {
+                        root.angle-committed(text);
+                    }
+                    cancelled => {
+                        root.angle-cancelled();
+                    }
                 }
 
-                Field {
+                AngleField {
                     label: "Coll";
                     value: root.data.collimator;
                     inherited: root.data.collimator-inherited;
+                    action: root.data.collimator-action;
+                    editing: root.data.editing == 1;
+                    edit-text: root.data.edit-text;
+                    bad: root.data.edit-bad;
+                    clicked => {
+                        root.angle-clicked(1);
+                    }
+                    committed(text) => {
+                        root.angle-committed(text);
+                    }
+                    cancelled => {
+                        root.angle-cancelled();
+                    }
                 }
 
-                Field {
+                AngleField {
                     label: "Couch";
                     value: root.data.couch;
                     inherited: root.data.couch-inherited;
+                    action: root.data.couch-action;
+                    editing: root.data.editing == 2;
+                    edit-text: root.data.edit-text;
+                    bad: root.data.edit-bad;
+                    clicked => {
+                        root.angle-clicked(2);
+                    }
+                    committed(text) => {
+                        root.angle-committed(text);
+                    }
+                    cancelled => {
+                        root.angle-cancelled();
+                    }
                 }
             }
 
@@ -349,7 +526,14 @@ component SummaryFieldView inherits HorizontalLayout {
 // header with the title and one muted line. A photon or electron plan
 // lists its beams, which open to their control points, which open to
 // their leaf pairs; only the rows in view are built. An ion or
-// brachytherapy plan shows a summary of fields. It has no edit controls.
+// brachytherapy plan shows a summary of fields, and no edit control (5.10).
+// A photon or electron plan's control points have their own angles as
+// buttons, edited in place or, for an arc's gantry, in the arc dialog (5.5,
+// 5.9). It has a footer, with a `line` border above it: why the last angle
+// edit was refused, in `err`, while it was; then *Scale MU…* (5.5), or, for
+// a plan with no Fraction Group or no Beam Meterset, the message saying so
+// in its place; and beside it *Shift isocenter…* (5.5, 5.8), or, for a plan
+// with no isocenter to shift, the message saying so in its place.
 export component PlanView inherits Rectangle {
     // *RTPLAN · <label> · N beams*, or *RTPLAN · <plan type>*.
     in property <string> subtitle;
@@ -362,7 +546,27 @@ export component PlanView inherits Rectangle {
     in property <int> scroll-request;
     in property <length> scroll-top;
     in property <length> scroll-height;
+    // Whether the footer shows: a photon or electron plan.
+    in property <bool> edits-shown;
+    // Why MU cannot be scaled, shown in place of *Scale MU…*; empty when
+    // it can be.
+    in property <string> mu-message;
+    // Why the isocenter cannot be shifted, shown in place of *Shift
+    // isocenter…*; empty when it can be.
+    in property <string> isocenter-message;
 
+    // Why the last angle edit was refused; empty when none was.
+    in property <string> angle-message;
+
+    // *Scale MU…* was clicked.
+    callback scale-mu-clicked();
+    // *Shift isocenter…* was clicked.
+    callback shift-isocenter-clicked();
+    // Angle `field` (0 gantry, 1 collimator, 2 couch) of row `index` was
+    // clicked; the angle edited in place was entered, or given up.
+    callback angle-clicked(int, int);
+    callback angle-committed(string);
+    callback angle-cancelled();
     // A row was clicked: select its item in the tag tree.
     callback row-clicked(int);
     // A row's caret was clicked: open or close it.
@@ -432,6 +636,15 @@ export component PlanView inherits Rectangle {
                 toggled => {
                     root.row-toggled(row.index);
                 }
+                angle-clicked(field) => {
+                    root.angle-clicked(row.index, field);
+                }
+                angle-committed(text) => {
+                    root.angle-committed(text);
+                }
+                angle-cancelled => {
+                    root.angle-cancelled();
+                }
             }
         }
 
@@ -455,6 +668,73 @@ export component PlanView inherits Rectangle {
                     color: Tokens.muted;
                     font-size: Tokens.small-size;
                     wrap: word-wrap;
+                }
+            }
+        }
+
+        // The footer, with a `line` border above it.
+        if root.edits-shown && !root.summary: Rectangle {
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Tokens.line;
+            }
+
+            VerticalLayout {
+                padding-left: Rows.padding;
+                padding-right: Rows.padding;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+
+                if root.angle-message != "": Text {
+                    text: root.angle-message;
+                    color: Tokens.err;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                    accessible-label: "Angle edit message";
+                    accessible-value: self.text;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    if root.mu-message == "": CardButton {
+                        text: "Scale MU…";
+                        horizontal-stretch: 1;
+                        clicked => {
+                            root.scale-mu-clicked();
+                        }
+                    }
+
+                    if root.mu-message != "": Text {
+                        text: root.mu-message;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        accessible-label: "Scale MU";
+                        accessible-value: self.text;
+                    }
+
+                    if root.isocenter-message == "": CardButton {
+                        text: "Shift isocenter…";
+                        horizontal-stretch: 1;
+                        clicked => {
+                            root.shift-isocenter-clicked();
+                        }
+                    }
+
+                    if root.isocenter-message != "": Text {
+                        text: root.isocenter-message;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-label: "Shift isocenter";
+                        accessible-value: self.text;
+                    }
                 }
             }
         }

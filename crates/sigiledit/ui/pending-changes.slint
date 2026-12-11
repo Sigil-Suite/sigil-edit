@@ -4,7 +4,7 @@
 
 import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
-import { CardButton } from "controls.slint";
+import { CardButton, WarnBanner } from "controls.slint";
 
 // One changed element of a command, on a line of its own.
 export struct PendingLine {
@@ -20,6 +20,9 @@ export struct PendingCard {
     // Whether an agent asked for it: the badge is `warn` on `warnbg`, else
     // `accent` on `accentbg`.
     agent: bool,
+    // The agent tool that made it (12.8), such as `set_element`; empty for
+    // the user's own edits.
+    tool: string,
     // Where the edit is.
     place: string,
     // What changed.
@@ -77,8 +80,9 @@ component PanelButton inherits Rectangle {
 }
 
 // One command's card (Workspace page, Pending changes): `bg`, a `line`
-// border, 8 px radius. The source badge in capitals and where the edit is,
-// what changed, one muted line per changed element, and the patients.
+// border, 8 px radius. The source badge in capitals, an agent's tool in
+// muted mono beside it, and where the edit is; what changed, one muted line
+// per changed element, and the patients.
 component PendingCardView inherits Rectangle {
     in property <PendingCard> data;
 
@@ -88,7 +92,7 @@ component PendingCardView inherits Rectangle {
     border-radius: 8px;
     accessible-role: groupbox;
     accessible-label: root.data.title;
-    accessible-description: root.data.badge + ", " + root.data.place + ", " + root.data.patients;
+    accessible-description: root.data.badge + (root.data.tool != "" ? " " + root.data.tool : "") + ", " + root.data.place + ", " + root.data.patients;
 
     VerticalLayout {
         padding: 10px;
@@ -111,6 +115,17 @@ component PendingCardView inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
+            }
+
+            if root.data.tool != "": Text {
+                text: root.data.tool;
+                color: Tokens.muted;
+                font-family: Tokens.mono-font;
+                font-size: Tokens.small-size;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: "Agent tool";
+                accessible-value: root.data.tool;
             }
 
             Text {
@@ -147,8 +162,10 @@ component PendingCardView inherits Rectangle {
 
 // The inspector's *Pending changes* section (Workspace page; 2.4, 4.3): the
 // one list of pending edits for the whole workspace. The heading and the
-// totals, the *Patient* select that filters the cards, one card per command,
-// and *Review & save…* and *Discard*. It scrolls as one column.
+// totals, the *Patient* select that filters the cards, the stale-dose strip
+// (5.7) while a pending plan edit flags a dose, and one card per command,
+// which scroll as one column; then *Review & save…* and *Discard*, fixed
+// below them.
 export component PendingChanges inherits Rectangle {
     // *N edits · M tags*.
     in property <string> totals;
@@ -161,6 +178,9 @@ export component PendingChanges inherits Rectangle {
     // Whether *Review & save…* opens the *Save changes* dialog: edits are
     // pending.
     in property <bool> can-save: false;
+    // One line per RTDOSE a pending plan edit flags as no longer matching
+    // its plan (5.7), shown in the warn colours above the cards.
+    in property <[string]> stale;
 
     // A *Patient* entry was chosen.
     callback patient-chosen(int);
@@ -172,85 +192,96 @@ export component PendingChanges inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: "Pending changes";
 
-    scroll := ScrollView {
-        width: root.width;
-        height: root.height;
+    // The cards scroll; *Review & save…* and *Discard* stay below them, so
+    // they are always in view, however many cards and stale-dose lines
+    // there are.
+    VerticalLayout {
+        spacing: 8px;
+        padding-bottom: 12px;
 
-        VerticalLayout {
-            width: scroll.visible-width;
-            spacing: 8px;
-            padding-bottom: 12px;
+        scroll := ScrollView {
+            vertical-stretch: 1;
 
-            HorizontalLayout {
+            VerticalLayout {
+                width: scroll.visible-width;
                 spacing: 8px;
 
-                Text {
-                    text: "Pending changes";
-                    color: Tokens.fg;
-                    font-weight: 600;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Pending changes";
+                        color: Tokens.fg;
+                        font-weight: 600;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.totals;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                    }
                 }
 
-                Text {
-                    text: root.totals;
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Patient";
+                        color: Tokens.fg;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.patients;
+                        current-index <=> root.patient-index;
+                        accessible-label: "Patient";
+                        selected => {
+                            root.patient-chosen(self.current-index);
+                        }
+                    }
+                }
+
+                if root.count == 0: Text {
+                    text: "No pending changes";
                     color: Tokens.muted;
                     font-size: Tokens.small-size;
-                    vertical-alignment: center;
+                }
+
+                if root.stale.length > 0: WarnBanner {
+                    lines: root.stale;
+                    label: "Stale doses";
+                }
+
+                for card in root.cards: PendingCardView {
+                    data: card;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            PanelButton {
+                text: "Review & save…";
+                primary: true;
+                enabled: root.can-save;
+                clicked => {
+                    root.review-clicked();
                 }
             }
 
-            HorizontalLayout {
-                spacing: 8px;
-
-                Text {
-                    text: "Patient";
-                    color: Tokens.fg;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-
-                ComboBox {
-                    horizontal-stretch: 1;
-                    model: root.patients;
-                    current-index <=> root.patient-index;
-                    accessible-label: "Patient";
-                    selected => {
-                        root.patient-chosen(self.current-index);
-                    }
-                }
-            }
-
-            if root.count == 0: Text {
-                text: "No pending changes";
-                color: Tokens.muted;
-                font-size: Tokens.small-size;
-            }
-
-            for card in root.cards: PendingCardView {
-                data: card;
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-
-                PanelButton {
-                    text: "Review & save…";
-                    primary: true;
-                    enabled: root.can-save;
-                    clicked => {
-                        root.review-clicked();
-                    }
-                }
-
-                PanelButton {
-                    text: "Discard";
-                    enabled: root.count > 0;
-                    clicked => {
-                        root.discard-clicked();
-                    }
+            PanelButton {
+                text: "Discard";
+                enabled: root.count > 0;
+                clicked => {
+                    root.discard-clicked();
                 }
             }
         }

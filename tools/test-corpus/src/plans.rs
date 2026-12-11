@@ -22,8 +22,9 @@
 //!     couch 350, X/Y jaws and an MLCX at the first; the second holds only
 //!     its index and weight, so every value there is inherited. Beam
 //!     Meterset 100.
-//!   - `NOMU`, STATIC, two control points, with no Referenced Beam item in
-//!     the Fraction Group: its Beam Meterset and cumulative MU are unknown.
+//!   - `NOMU`, STATIC, two control points, whose Referenced Beam item in
+//!     the Fraction Group holds no Beam Meterset: its Beam Meterset and
+//!     cumulative MU are unknown, and MU scaling leaves it out.
 //! - [`ELECTRON_PLAN`], label `ELECTRON`: one beam, `E1`, STATIC,
 //!   ELECTRON, with an Applicator Sequence and X/Y jaws, no MLC and no
 //!   couch angle. Beam Meterset 200.
@@ -36,10 +37,27 @@
 //! [`photon_plan_beams`], [`electron_plan_beams`], [`ion_plan_summary`] and
 //! [`brachy_plan_summary`] are the known answers the plan view's tests
 //! check against.
+//!
+//! [`mu_session`], for MU scaling and the stale-dose flag (5.5, 5.7), is
+//! [`plans_session`], byte for byte, plus three files of the same patient
+//! and study, each in a series of its own:
+//!
+//! - [`PHOTON_DOSE`]: an RT Dose, Dose Summation Type PLAN, whose
+//!   Referenced RT Plan Sequence points at [`PHOTON_PLAN`].
+//! - [`ELECTRON_DOSE`]: the same, pointing at [`ELECTRON_PLAN`].
+//! - [`TWO_GROUP_PLAN`]: a photon plan, label `TWOGROUP`, of two static
+//!   beams, `G1` and `G2`, and two Fraction Groups: group 1 holds Beam
+//!   Meterset 120 for beam 1 and 80 for beam 2, group 2 holds 30 for beam
+//!   1. Each Referenced Beam item also holds a Beam Dose (300A,0084) of 2.
+//!
+//! [`structure_session`], for renaming and recolouring a structure (5.5),
+//! is [`mu_session`] with [`LABELLED_RTSTRUCT`]'s RT ROI Observations item
+//! labelled with its structure's name: ROI Observation Label (3006,0085)
+//! [`LABELLED_ROI`], as its ROI Name.
 
 use crate::CorpusFile;
-use crate::encode::{EXPLICIT_LE, Element, Object, encode};
-use crate::objects::{ObjectKind, Study, common, finish, rt_series, seq, t};
+use crate::encode::{EXPLICIT_LE, Element, Object, Value, encode};
+use crate::objects::{ObjectKind, Study, common, finish, rt_series, seq, sop_reference, t};
 use crate::rng::Rng;
 use crate::session::{SessionSpec, session, session_objects};
 
@@ -54,6 +72,20 @@ pub const ION_PLAN: &str = "plans/ion.dcm";
 
 /// The brachytherapy plan's name in the session.
 pub const BRACHY_PLAN: &str = "plans/brachy.dcm";
+
+/// The dose of [`PHOTON_PLAN`] in [`mu_session`].
+pub const PHOTON_DOSE: &str = "plans/photon-dose.dcm";
+
+/// The dose of [`ELECTRON_PLAN`] in [`mu_session`].
+pub const ELECTRON_DOSE: &str = "plans/electron-dose.dcm";
+
+/// The plan of two Fraction Groups in [`mu_session`].
+pub const TWO_GROUP_PLAN: &str = "plans/two-groups.dcm";
+
+/// The Beam Metersets of [`TWO_GROUP_PLAN`]: each group's, in the order of
+/// its Referenced Beam Sequence, as (beam number, Beam Meterset).
+pub const TWO_GROUP_METERSETS: [&[(&str, &str)]; 2] =
+    [&[("1", "120"), ("2", "80")], &[("1", "30")]];
 
 /// The control points of the photon plan's arc beam, `ARC1`.
 pub const ARC_CONTROL_POINTS: usize = 180;
@@ -436,15 +468,19 @@ fn beam_elements(beam: &BeamSpec) -> Vec<Element> {
     elements
 }
 
-/// The Fraction Group Sequence of a plan of `beams`.
+/// The Fraction Group Sequence of a plan of `beams`: one Referenced Beam
+/// item per beam, with its Beam Meterset where it has one (Type 3), so a
+/// beam with no meterset is one MU scaling leaves out.
 fn fraction_group(beams: &[BeamSpec]) -> Element {
     let referenced = beams
         .iter()
-        .filter_map(|beam| {
-            Some(vec![
-                t(0x300A_0086, "DS", beam.meterset?),
-                t(0x300C_0006, "IS", beam.number),
-            ])
+        .map(|beam| {
+            let mut item = Vec::new();
+            if let Some(meterset) = beam.meterset {
+                item.push(t(0x300A_0086, "DS", meterset));
+            }
+            item.push(t(0x300C_0006, "IS", beam.number));
+            item
         })
         .collect();
     seq(
@@ -544,6 +580,18 @@ fn brachy_plan(study: &Study, rng: &mut Rng) -> Object {
 
 /// The plans session from `seed`: see the module documentation.
 pub fn plans_session(seed: u64) -> Vec<CorpusFile> {
+    let (_, plans) = plan_objects(seed);
+    let mut files = session(seed, &SessionSpec::SMALL);
+    files.extend(plans.into_iter().map(|(name, object)| CorpusFile {
+        name: name.to_owned(),
+        bytes: encode(&object, &EXPLICIT_LE),
+    }));
+    files
+}
+
+/// The study of the plans session from `seed`, and its four plans, each
+/// with its name.
+fn plan_objects(seed: u64) -> (Study, Vec<(&'static str, Object)>) {
     let study_uid = session_objects(seed, &SessionSpec::SMALL)
         .find_map(|(_, object)| object.text(0x0020_000D).map(str::to_owned))
         .unwrap_or_default();
@@ -566,12 +614,149 @@ pub fn plans_session(seed: u64) -> Vec<CorpusFile> {
         (ION_PLAN, ion_plan(&study, &mut rng)),
         (BRACHY_PLAN, brachy_plan(&study, &mut rng)),
     ];
-    let mut files = session(seed, &SessionSpec::SMALL);
-    files.extend(plans.into_iter().map(|(name, object)| CorpusFile {
+    (study, plans.into())
+}
+
+/// An RT Dose of the plan `plan`, a SOP Instance UID: Dose Summation Type
+/// PLAN, no pixel data.
+fn plan_dose(study: &Study, rng: &mut Rng, series_number: u32, plan: &str) -> Object {
+    let (series, sop) = (rng.uid(), rng.uid());
+    let mut elements = common(study, ObjectKind::RtDose, &series, series_number, &sop);
+    elements.extend(rt_series());
+    elements.extend([
+        t(0x3004_0002, "CS", "GY"),
+        t(0x3004_0004, "CS", "PHYSICAL"),
+        t(0x3004_000A, "CS", "PLAN"),
+        t(0x3004_000E, "DS", "0.0001"),
+        seq(
+            0x300C_0002,
+            vec![sop_reference(ObjectKind::RtPlan.sop_class_uid(), plan)],
+        ),
+    ]);
+    finish(elements)
+}
+
+/// The plan of two Fraction Groups: see the module documentation.
+fn two_group_plan(study: &Study, rng: &mut Rng) -> Object {
+    let beam = |number: &'static str, name: &'static str, gantry: f64| BeamSpec {
+        number,
+        name,
+        beam_type: "STATIC",
+        radiation_type: "PHOTON",
+        meterset: None,
+        applicator: false,
+        points: vec![
+            PointSpec {
+                gantry: Some(gantry),
+                gantry_direction: Some("NONE"),
+                collimator: Some(0.0),
+                couch: Some(0.0),
+                x: Some([-40.0, 40.0]),
+                y: Some([-40.0, 40.0]),
+                asymmetric: false,
+                mlc: None,
+                weight: "0".to_owned(),
+            },
+            PointSpec::weight_only("1"),
+        ],
+    };
+    let beams = [beam("1", "G1", 0.0), beam("2", "G2", 180.0)];
+    let mut elements = plan_base(study, rng, 412, "TWOGROUP", "PATIENT");
+    let groups = TWO_GROUP_METERSETS
+        .iter()
+        .enumerate()
+        .map(|(index, metersets)| {
+            vec![
+                t(0x300A_0071, "IS", &(index + 1).to_string()),
+                t(0x300A_0078, "IS", "1"),
+                t(0x300A_0080, "IS", &metersets.len().to_string()),
+                t(0x300A_00A0, "IS", "0"),
+                seq(
+                    0x300C_0004,
+                    metersets
+                        .iter()
+                        .map(|(number, meterset)| {
+                            vec![
+                                t(0x300A_0084, "DS", "2"),
+                                t(0x300A_0086, "DS", meterset),
+                                t(0x300C_0006, "IS", number),
+                            ]
+                        })
+                        .collect(),
+                ),
+            ]
+        })
+        .collect();
+    elements.push(seq(0x300A_0070, groups));
+    elements.push(seq(0x300A_00B0, beams.iter().map(beam_elements).collect()));
+    finish(elements)
+}
+
+/// The MU session from `seed`: see the module documentation.
+pub fn mu_session(seed: u64) -> Vec<CorpusFile> {
+    let (study, plans) = plan_objects(seed);
+    let uid = |name: &str| {
+        plans
+            .iter()
+            .find(|(plan, _)| *plan == name)
+            .and_then(|(_, object)| object.text(0x0008_0018))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (photon, electron) = (uid(PHOTON_PLAN), uid(ELECTRON_PLAN));
+    let mut rng = Rng::new(seed ^ 0x006D_7573_6361_6C65);
+    let added = [
+        (PHOTON_DOSE, plan_dose(&study, &mut rng, 410, &photon)),
+        (ELECTRON_DOSE, plan_dose(&study, &mut rng, 411, &electron)),
+        (TWO_GROUP_PLAN, two_group_plan(&study, &mut rng)),
+    ];
+    let mut files = plans_session(seed);
+    files.extend(added.into_iter().map(|(name, object)| CorpusFile {
         name: name.to_owned(),
         bytes: encode(&object, &EXPLICIT_LE),
     }));
     files
+}
+
+/// The RT Structure Set [`structure_session`] labels.
+pub const LABELLED_RTSTRUCT: &str = "rt/rtstruct-01.dcm";
+/// The name, and observation label, of its one structure.
+pub const LABELLED_ROI: &str = "PTV";
+
+/// [`mu_session`], with [`LABELLED_RTSTRUCT`]'s RT ROI Observations item
+/// given a ROI Observation Label (3006,0085) of [`LABELLED_ROI`], its
+/// structure's ROI Name: see the module documentation.
+pub fn structure_session(seed: u64) -> Vec<CorpusFile> {
+    let labelled = session_objects(seed, &SessionSpec::SMALL)
+        .find(|(name, _)| *name == LABELLED_RTSTRUCT)
+        .map(|(name, mut object)| {
+            for element in &mut object.elements {
+                if element.tag != 0x3006_0080 {
+                    continue;
+                }
+                if let Value::Sequence { items, .. } = &mut element.value {
+                    for item in items {
+                        item.elements.push(t(0x3006_0085, "SH", LABELLED_ROI));
+                        item.elements.sort_by_key(|element| element.tag);
+                    }
+                }
+            }
+            CorpusFile {
+                name,
+                bytes: encode(&object, &EXPLICIT_LE),
+            }
+        })
+        .expect("the session has a structure set");
+    mu_session(seed)
+        .into_iter()
+        .map(|file| {
+            if file.name == labelled.name {
+                labelled.clone()
+            } else {
+                file
+            }
+        })
+        .collect()
 }
 
 /// The known answers of `beams`: each value in force at each control
@@ -906,5 +1091,101 @@ mod tests {
         let names: std::collections::HashSet<String> =
             files.iter().map(|f| f.name.to_lowercase()).collect();
         assert_eq!(names.len(), files.len());
+    }
+
+    #[test]
+    fn the_mu_session_adds_two_doses_and_a_plan_of_two_groups() {
+        let files = mu_session(DEFAULT_SEED);
+        let plans = plans_session(DEFAULT_SEED);
+        assert_eq!(
+            files[..plans.len()],
+            plans[..],
+            "the plans session as it is"
+        );
+        let added: Vec<&str> = files[plans.len()..]
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(added, [PHOTON_DOSE, ELECTRON_DOSE, TWO_GROUP_PLAN]);
+        assert_eq!(files, mu_session(DEFAULT_SEED));
+        let names: std::collections::HashSet<String> =
+            files.iter().map(|f| f.name.to_lowercase()).collect();
+        assert_eq!(names.len(), files.len());
+        // Each dose references its plan.
+        for (dose, plan) in [(PHOTON_DOSE, PHOTON_PLAN), (ELECTRON_DOSE, ELECTRON_PLAN)] {
+            let dose = parsed(&files, dose);
+            let plan = parsed(&files, plan);
+            assert_eq!(
+                text(&dose.body, 0x0008_0016).as_deref(),
+                Some(ObjectKind::RtDose.sop_class_uid())
+            );
+            assert_eq!(text(&dose.body, 0x3004_000A).as_deref(), Some("PLAN"));
+            let reference = &items(&dose.body, 0x300C_0002)[0];
+            assert_eq!(text(reference, 0x0008_1155), text(&plan.body, 0x0008_0018));
+        }
+        // The two groups hold the Beam Metersets they are said to.
+        let plan = parsed(&files, TWO_GROUP_PLAN);
+        assert_eq!(text(&plan.body, 0x300A_0002).as_deref(), Some("TWOGROUP"));
+        let groups = items(&plan.body, 0x300A_0070);
+        assert_eq!(groups.len(), 2);
+        for (group, metersets) in groups.iter().zip(TWO_GROUP_METERSETS) {
+            let held: Vec<(String, String)> = items(group, 0x300C_0004)
+                .iter()
+                .map(|beam| {
+                    (
+                        text(beam, 0x300C_0006).unwrap(),
+                        text(beam, 0x300A_0086).unwrap(),
+                    )
+                })
+                .collect();
+            let expected: Vec<(String, String)> = metersets
+                .iter()
+                .map(|(number, meterset)| ((*number).to_owned(), (*meterset).to_owned()))
+                .collect();
+            assert_eq!(held, expected);
+        }
+        assert_eq!(items(&plan.body, 0x300A_00B0).len(), 2);
+    }
+
+    #[test]
+    fn the_structure_session_labels_only_its_structure_set() {
+        let files = structure_session(DEFAULT_SEED);
+        let mu = mu_session(DEFAULT_SEED);
+        assert_eq!(files.len(), mu.len());
+        for (file, other) in files.iter().zip(&mu) {
+            assert_eq!(file.name, other.name);
+            if file.name != LABELLED_RTSTRUCT {
+                assert_eq!(file.bytes, other.bytes, "{}", file.name);
+            }
+        }
+        let rtstruct = parsed(&files, LABELLED_RTSTRUCT);
+        let roi = &items(&rtstruct.body, 0x3006_0020)[0];
+        assert_eq!(text(roi, 0x3006_0026).as_deref(), Some(LABELLED_ROI));
+        let observation = &items(&rtstruct.body, 0x3006_0080)[0];
+        assert_eq!(
+            text(observation, 0x3006_0085).as_deref(),
+            Some(LABELLED_ROI)
+        );
+        let tags: Vec<u32> = observation.elements.iter().map(|e| e.tag).collect();
+        assert!(tags.is_sorted(), "{tags:x?}");
+    }
+
+    #[test]
+    fn every_beam_of_the_photon_plan_has_a_referenced_beam_item() {
+        let files = plans_session(DEFAULT_SEED);
+        let plan = parsed(&files, PHOTON_PLAN);
+        let group = &items(&plan.body, 0x300A_0070)[0];
+        let referenced: Vec<(Option<String>, Option<String>)> = items(group, 0x300C_0004)
+            .iter()
+            .map(|beam| (text(beam, 0x300C_0006), text(beam, 0x300A_0086)))
+            .collect();
+        assert_eq!(
+            referenced,
+            [
+                (Some("1".to_owned()), Some("250".to_owned())),
+                (Some("2".to_owned()), Some("100".to_owned())),
+                (Some("3".to_owned()), None),
+            ]
+        );
     }
 }

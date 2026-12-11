@@ -85,6 +85,30 @@ pub struct UiSettings {
     /// none is not written.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
     pub compliance_profiles: Vec<String>,
+    /// Whether agent access (12.1) is on: whether SigilEdit listens for
+    /// the `sigiledit-mcp` bridge. Off on a fresh installation, and off is
+    /// not written. Desktop only.
+    #[serde(
+        deserialize_with = "lenient",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub agent_access: bool,
+    /// The agent folders (12.10): the folders an agent's tools may read.
+    /// None at first. Paths that are not absolute, and repeats, are dropped
+    /// when the file is read, and none is not written. They limit agents
+    /// only, never the user's own opening and saving.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
+    pub agent_folders: Vec<PathBuf>,
+    /// The folder an agent's tools may write to (12.10); `None` at first,
+    /// and `None` is not written.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub agent_output_folder: Option<PathBuf>,
+    /// The agent clients the user chose *Allow* for in the consent prompt,
+    /// by the name each gives, which are not asked again. A client denied
+    /// is not kept, so it is asked again. None at first, and none is not
+    /// written.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
+    pub agent_clients: Vec<String>,
     /// The fields of the file this build does not know, as they were read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -106,6 +130,10 @@ impl Default for UiSettings {
             accepted_major: None,
             copies_folder: None,
             compliance_profiles: Vec::new(),
+            agent_access: false,
+            agent_folders: Vec::new(),
+            agent_output_folder: None,
+            agent_clients: Vec::new(),
             unknown: Map::new(),
         }
     }
@@ -118,6 +146,17 @@ fn ids(profiles: &BTreeSet<Profile>) -> Vec<String> {
         .filter(|profile| profiles.contains(profile))
         .map(|profile| profile.id().to_owned())
         .collect()
+}
+
+/// `items` in order, each once.
+fn unique<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut kept = Vec::new();
+    for item in items {
+        if !kept.contains(&item) {
+            kept.push(item);
+        }
+    }
+    kept
 }
 
 /// Reads a field as `T`, or as `T`'s default when the file holds a value
@@ -138,6 +177,9 @@ impl UiSettings {
     /// columns' smallest widths depend on the fonts, so the table applies
     /// them when it is drawn. The compliance profiles keep only the ids of
     /// profiles this build offers, once each, in the order it lists them.
+    /// The agent folders keep only absolute paths, once each, and an output
+    /// folder that is not absolute is dropped; the agent clients keep each
+    /// name once, trimmed, without empty ones.
     pub fn corrected(self) -> Self {
         let width = |side: Side, value: f32| {
             if value.is_finite() {
@@ -155,7 +197,35 @@ impl UiSettings {
             vm_column_width: columns.vm,
             length_column_width: columns.length,
             compliance_profiles: ids(&self.profiles()),
+            agent_folders: unique(
+                self.agent_folders
+                    .iter()
+                    .filter(|path| path.is_absolute())
+                    .cloned(),
+            ),
+            agent_output_folder: self
+                .agent_output_folder
+                .clone()
+                .filter(|path| path.is_absolute()),
+            agent_clients: unique(
+                self.agent_clients
+                    .iter()
+                    .map(|name| name.trim().to_owned())
+                    .filter(|name| !name.is_empty()),
+            ),
             ..self
+        }
+    }
+
+    /// Whether the user chose *Allow* for the agent client `name` before.
+    pub fn knows_agent(&self, name: &str) -> bool {
+        self.agent_clients.iter().any(|known| known == name)
+    }
+
+    /// Remembers that the user chose *Allow* for the agent client `name`.
+    pub fn remember_agent(&mut self, name: &str) {
+        if !self.knows_agent(name) {
+            self.agent_clients.push(name.to_owned());
         }
     }
 
@@ -384,6 +454,10 @@ mod tests {
             accepted_major: Some(0),
             copies_folder: Some(dir.0.join("exports")),
             compliance_profiles: vec!["BRTO-II".to_owned(), "TPPC".to_owned()],
+            agent_access: true,
+            agent_folders: vec![dir.0.join("agent-in"), dir.0.join("agent-out")],
+            agent_output_folder: Some(dir.0.join("agent-out")),
+            agent_clients: vec!["Test Agent".to_owned()],
             unknown: Map::new(),
         };
         store.save(&settings).expect("the settings are saved");
@@ -854,5 +928,63 @@ mod tests {
         for os in ["windows", "macos", "linux"] {
             assert_eq!(config_dir(os, env(&[])), None, "{os}");
         }
+    }
+
+    // @req-12.1 @unit: a fresh installation has agent access off, with no
+    // agent folders and no client allowed, and writes none of them.
+    #[test]
+    fn agent_access_is_off_on_a_fresh_file() {
+        let dir = TempDir::new();
+        let store = SettingsStore::new(dir.0.join(FILE_NAME));
+        let fresh = store.load();
+        assert!(!fresh.agent_access);
+        assert!(fresh.agent_folders.is_empty());
+        assert_eq!(fresh.agent_output_folder, None);
+        assert!(fresh.agent_clients.is_empty());
+        store.save(&fresh).unwrap();
+        let file = fs::read_to_string(store.path()).unwrap();
+        assert!(!file.contains("agent"), "{file}");
+    }
+
+    // @req-12.1 @req-12.10 @unit: the agent settings are read leniently
+    // and corrected: folders that are not absolute and repeats are
+    // dropped, and so are empty client names, while other fields keep.
+    #[test]
+    fn agent_settings_are_corrected_when_read() {
+        let dir = TempDir::new();
+        let store = SettingsStore::new(dir.0.join(FILE_NAME));
+        let folder = dir.0.join("agent-in");
+        let file = serde_json::json!({
+            "agent_access": true,
+            "agent_folders": [folder, "relative/folder", folder],
+            "agent_output_folder": "relative",
+            "agent_clients": [" Test Agent ", "", "Test Agent", "Other"],
+            "future_agent_setting": 1,
+        });
+        fs::write(store.path(), file.to_string()).unwrap();
+        let loaded = store.load();
+        assert!(loaded.agent_access);
+        assert_eq!(loaded.agent_folders, std::slice::from_ref(&folder));
+        assert_eq!(loaded.agent_output_folder, None);
+        assert_eq!(loaded.agent_clients, ["Test Agent", "Other"]);
+        assert_eq!(loaded.unknown["future_agent_setting"], Value::from(1));
+        assert!(loaded.knows_agent("Test Agent"));
+        assert!(!loaded.knows_agent("test agent"));
+
+        // A value of the wrong kind is read as the default.
+        fs::write(
+            store.path(),
+            r#"{ "agent_access": "yes", "agent_folders": 3, "agent_clients": [1] }"#,
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert!(!loaded.agent_access);
+        assert!(loaded.agent_folders.is_empty());
+        assert!(loaded.agent_clients.is_empty());
+
+        let mut settings = UiSettings::default();
+        settings.remember_agent("Test Agent");
+        settings.remember_agent("Test Agent");
+        assert_eq!(settings.agent_clients, ["Test Agent"]);
     }
 }

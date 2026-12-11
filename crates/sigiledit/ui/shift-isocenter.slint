@@ -1,0 +1,237 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { EditDialogButtons } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// One of the three fields: its muted label above it, marked in `err` when
+// what it holds cannot be used. The *Change color* dialog's red, green and
+// blue fields are these too.
+export component AxisField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> bad;
+    in property <bool> focused-first: false;
+
+    callback edited(string);
+    callback accepted();
+    callback escaped();
+
+    spacing: 4px;
+    horizontal-stretch: 1;
+
+    Text {
+        text: root.label;
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    field := PanelField {
+        label: root.label;
+        field-height: 30px;
+        bad: root.bad;
+        text: root.value;
+        init => {
+            if root.focused-first {
+                self.focus-field();
+            }
+        }
+        edited(text) => {
+            root.edited(text);
+        }
+        accepted => {
+            root.accepted();
+        }
+        escaped => {
+            root.escaped();
+        }
+    }
+}
+
+// The *Shift isocenter* dialog (5.5, 5.8; *Dialogs and states*, *Shift
+// isocenter*), opened by *Shift isocenter…* in the plan view's footer.
+// Drawn as the app's other dialog cards: `panel` background, 1 px `line2`
+// border, 10 px radius. Top to bottom: the title; the muted context line;
+// the three fields in one row, each with its muted label above, *x (+ Left)
+// mm*, *y (+ Posterior) mm* and *z (+ Superior) mm*; the message saying why
+// a field cannot be used; the mono, muted preview, one line per isocenter,
+// which scrolls once it is taller than 120 px so the buttons stay in the
+// window however many isocenters the plan has;
+// the warning box, only when a loaded RTDOSE references the plan; and
+// *Cancel* and *Add to pending changes* (primary, last).
+//
+// Rust works out everything shown (`src/shift_isocenter.rs`). Nothing is
+// staged until *Add to pending changes*; nothing is written to disk.
+export component ShiftIsocenterPanel inherits Rectangle {
+    in property <string> title;
+    // *RTPLAN · PHOTON · applies to beams 1 and 2 · DICOM patient
+    // coordinates*.
+    in property <string> context;
+    in property <string> x-value;
+    in property <string> y-value;
+    in property <string> z-value;
+    in property <bool> x-bad;
+    in property <bool> y-bad;
+    in property <bool> z-bad;
+    in property <string> message;
+    // One line per distinct isocenter, before and after, in mm.
+    in property <[string]> preview;
+    // One line per loaded RTDOSE that references the plan.
+    in property <[string]> warnings;
+    in property <bool> can-confirm;
+
+    // Field `axis` (0 x, 1 y, 2 z) now holds the text.
+    callback edited(int, string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Shift isocenter";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.context;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            AxisField {
+                label: "x (+ Left) mm";
+                value: root.x-value;
+                bad: root.x-bad;
+                focused-first: true;
+                edited(text) => {
+                    root.edited(0, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            AxisField {
+                label: "y (+ Posterior) mm";
+                value: root.y-value;
+                bad: root.y-bad;
+                edited(text) => {
+                    root.edited(1, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+
+            AxisField {
+                label: "z (+ Superior) mm";
+                value: root.z-value;
+                bad: root.z-bad;
+                edited(text) => {
+                    root.edited(2, text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Shift isocenter message";
+            accessible-value: self.text;
+        }
+
+        // As tall as its lines, up to 120 px; it scrolls past that.
+        preview := ScrollView {
+            height: min(lines.preferred-height, 120px);
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Isocenter preview";
+
+            lines := VerticalLayout {
+                width: preview.visible-width;
+
+                for line in root.preview: Text {
+                    text: line;
+                    color: Tokens.muted;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if root.warnings.length > 0: Rectangle {
+            background: Tokens.warnbg;
+            border-color: Tokens.warnline;
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+
+                for warning in root.warnings: Text {
+                    text: warning;
+                    color: Tokens.warn;
+                    font-size: Tokens.small-size;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        EditDialogButtons {
+            can-confirm: root.can-confirm;
+            confirmed => {
+                root.confirmed();
+            }
+            cancelled => {
+                root.cancelled();
+            }
+        }
+    }
+}

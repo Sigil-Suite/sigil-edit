@@ -40,6 +40,11 @@
 //!   written to a temporary folder beside the output folder, verified, then
 //!   moved in one by one under the clash policy; a failure puts the output
 //!   folder back as it was. No original, and no DICOMDIR, is ever written.
+//! - [`deid_report`](mod@deid_report): the change report of a
+//!   de-identification run (requirements 7.3 and 7.5), [`DeidReport`]:
+//!   per file written, each tag altered and the action, never a value, and
+//!   the no-guarantee statement last. A run writes its copies through
+//!   *Write copies* with [`DeidFolders`] and no change log.
 //!
 //! - [`dicomdir`](mod@dicomdir): *Rebuild DICOMDIR* (requirement 6.5),
 //!   [`build_dicomdir`] writes a DICOMDIR listing the files of a folder as
@@ -72,6 +77,7 @@
 
 pub mod change_log;
 pub mod copies;
+pub mod deid_report;
 pub mod dicomdir;
 pub mod dry_run;
 pub mod execute;
@@ -89,12 +95,16 @@ pub use change_log::{
     CHANGE_LOG_VERSION, CSV_HEADER, ChangeLog, ChangeLogRow, action_label, write_change_log,
 };
 pub use copies::{
-    DEFAULT_PATTERN, FolderNames, MISSING_FOLDER, MISSING_VALUE, NamePattern, StandardFolders,
-    mirror_path, safe_name, under_shared, whole_path,
+    COUNTER, DEFAULT_PATTERN, DEID_PATIENT_FOLDER, DeidFolders, FolderNames, MISSING_FOLDER,
+    MISSING_VALUE, NamePattern, StandardFolders, mirror_path, safe_name, under_shared, whole_path,
+};
+pub use deid_report::{
+    DEID_CSV_HEADER, DEID_REPORT_VERSION, DeidRefused, DeidReport, DeidReportFile, DeidReportRow,
+    NOT_WRITTEN, action_text, failure_reason, path_text,
 };
 pub use dicomdir::{DicomdirSource, MEDIA_STORAGE_DIRECTORY_STORAGE, build_dicomdir};
 pub use dry_run::{
-    CHANGE_LOG_ROW, DICOMDIR_REBUILT, DryRun, DryRunRow, UNCHANGED_COPY, UP_TO_DATE,
+    CHANGE_LOG_ROW, DICOMDIR_REBUILT, DryRun, DryRunRow, UNCHANGED_COPY, UP_TO_DATE, stale_note,
 };
 pub use execute::{READ_BACK_DIFFERS, SaveError, SaveReport, SaveStep, execute};
 pub use fs::{SaveFs, StdSaveFs};

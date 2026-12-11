@@ -1,0 +1,139 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { EditDialogButtons } from "controls.slint";
+import { PanelField } from "add-element.slint";
+
+// The *Rename structure* dialog (5.5), opened by *Rename…* in the structure
+// set view's footer. No board draws it, so it is drawn as the app's other
+// dialog cards: `panel` background, 1 px `line2` border, 10 px radius. Top
+// to bottom: the title; the muted context line naming the structure; the
+// *Name* field, starting at the structure's name and marked in `err` when
+// the name cannot be used; the message saying why, in `err`; the muted
+// warning when another structure of the set has the name; the muted note
+// naming the ROI Observation Label the rename sets as well, or keeps; and
+// *Cancel* and *Add to pending changes* (primary, last).
+//
+// Rust works out everything shown (`src/rename_structure.rs`). Nothing is
+// staged until *Add to pending changes*; nothing is written to disk.
+export component RenameStructurePanel inherits Rectangle {
+    in property <string> title;
+    // *ROI Number 1 · now “PTV” · RTSTRUCT*.
+    in property <string> context;
+    in property <string> name;
+    in property <bool> name-bad;
+    // Why the name cannot be used, or why the rename was refused.
+    in property <string> message;
+    // *Another structure in this set is already named “PTV”.*
+    in property <string> warning;
+    // *Also sets ROI Observation Label (3006,0085) to the new name.*
+    in property <string> label-note;
+    in property <bool> can-confirm;
+
+    callback edited(string);
+    callback confirmed();
+    callback cancelled();
+
+    background: Tokens.panel;
+    border-color: Tokens.line2;
+    border-width: 1px;
+    border-radius: 10px;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: Tokens.shadow;
+    accessible-role: groupbox;
+    accessible-label: "Rename structure";
+
+    // Clicks on the panel stay in it.
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: root.title;
+            color: Tokens.fg;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.context;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: "Name";
+                color: Tokens.muted;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            PanelField {
+                label: "Name";
+                field-height: 30px;
+                bad: root.name-bad;
+                text: root.name;
+                init => {
+                    self.focus-field();
+                }
+                edited(text) => {
+                    root.edited(text);
+                }
+                accepted => {
+                    if root.can-confirm {
+                        root.confirmed();
+                    }
+                }
+                escaped => {
+                    root.cancelled();
+                }
+            }
+        }
+
+        if root.message != "": Text {
+            text: root.message;
+            color: Tokens.err;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Rename structure message";
+            accessible-value: self.text;
+        }
+
+        if root.warning != "": Text {
+            text: root.warning;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Rename structure warning";
+            accessible-value: self.text;
+        }
+
+        if root.label-note != "": Text {
+            text: root.label-note;
+            color: Tokens.muted;
+            font-size: Tokens.small-size;
+            wrap: word-wrap;
+            accessible-label: "Also changes";
+            accessible-value: self.text;
+        }
+
+        EditDialogButtons {
+            can-confirm: root.can-confirm;
+            confirmed => {
+                root.confirmed();
+            }
+            cancelled => {
+                root.cancelled();
+            }
+        }
+    }
+}
