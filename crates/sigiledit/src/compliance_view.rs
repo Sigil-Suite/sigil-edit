@@ -299,7 +299,7 @@ fn ui_row(row: &ReportRow, object: &str, fix: &str) -> ComplianceRow {
         "{}: {object} · {}, {rule}, {}, {tag} {attribute}",
         row.verdict.text(),
         row.origin(),
-        row.rule.section
+        row.section()
     );
     if !row.reason.is_empty() {
         accessible.push_str(&format!(" ({})", row.reason));
@@ -310,8 +310,8 @@ fn ui_row(row: &ReportRow, object: &str, fix: &str) -> ComplianceRow {
         object: object.into(),
         origin: row.origin().into(),
         rule: rule.into(),
-        section: row.rule.section.as_str().into(),
-        has_link: !row.rule.url.is_empty(),
+        section: row.section().into(),
+        has_link: !row.url().is_empty(),
         tag: tag.into(),
         attribute: attribute.into(),
         reason: row.reason.as_str().into(),
@@ -907,6 +907,56 @@ mod tests {
         window.invoke_compliance_show_failed_only(false);
         assert_eq!(ui_rows(&session).len(), all.len());
         assert_eq!(window.get_compliance_message(), "");
+    }
+
+    // @req-13.3 @unit: a failed row's Source is its finding's citation and
+    // link, so a person name's component groups show PS3.5 6.2.1, as the
+    // finding cites it, though its VR rule names 6.2.
+    #[test]
+    fn a_failed_rows_source_is_its_findings_citation() {
+        let rule = std::sync::Arc::new(sigiledit_model::Rule {
+            id: sigiledit_model::RuleId("dicom:vr:C.7-3|(0008,0090)".to_owned()),
+            origin: sigiledit_model::Origin::Dicom,
+            check: sigiledit_model::CheckKind::Vr,
+            summary: "Referring Physician's Name, VR PN".to_owned(),
+            text: "each value of Referring Physician's Name must be a valid PN".to_owned(),
+            section: "PS3.5 2026c · 6.2, Table 6.2-1".to_owned(),
+            url: "https://dicom.nema.org/medical/dicom/2026c/output/html/part05.html#table_6.2-1"
+                .to_owned(),
+        });
+        let finding = Finding {
+            rule: rule.id.clone(),
+            label: "VR".to_owned(),
+            message: "\"A^B^C^D^E^F\" has 6 components".to_owned(),
+            citation: "PS3.5 2026c · 6.2.1".to_owned(),
+            url: "https://dicom.nema.org/medical/dicom/2026c/output/html/part05.html#sect_6.2.1"
+                .to_owned(),
+            place: Place::Element(NodePath::top(sigiledit_model::Part::Body, 3, 0x0008_0090)),
+        };
+        let mut row = ReportRow {
+            file: FileId(0),
+            object: ObjectId::File(FileId(0)),
+            verdict: Verdict::Failed,
+            reason: "VR".to_owned(),
+            rule,
+            attribute: 0x0008_0090,
+            findings: vec![finding],
+        };
+        let ui = ui_row(&row, "RT Plan 1", "");
+        assert_eq!(ui.section, "PS3.5 2026c · 6.2.1");
+        assert!(ui.has_link);
+        assert!(
+            ui.accessible.contains(", PS3.5 2026c · 6.2.1, "),
+            "{}",
+            ui.accessible
+        );
+
+        // Passed, it shows the rule's.
+        row.verdict = Verdict::Passed;
+        row.reason.clear();
+        row.findings.clear();
+        let ui = ui_row(&row, "RT Plan 1", "");
+        assert_eq!(ui.section, "PS3.5 2026c · 6.2, Table 6.2-1");
     }
 
     // @req-13.3 @unit: Go to tag shows the Tags view at the attribute: the

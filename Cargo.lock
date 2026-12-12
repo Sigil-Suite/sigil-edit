@@ -1072,7 +1072,7 @@ dependencies = [
 
 [[package]]
 name = "dmg-layout"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "resvg",
 ]
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "gate-report"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
@@ -1814,6 +1814,7 @@ dependencies = [
  "i-slint-common",
  "i-slint-core",
  "i-slint-renderer-femtovg",
+ "i-slint-renderer-skia",
  "i-slint-renderer-software",
  "input",
  "libseat",
@@ -1839,6 +1840,7 @@ dependencies = [
  "i-slint-core",
  "i-slint-core-macros",
  "i-slint-renderer-femtovg",
+ "i-slint-renderer-skia",
 ]
 
 [[package]]
@@ -1850,6 +1852,7 @@ dependencies = [
  "cfg_aliases",
  "i-slint-common",
  "i-slint-core",
+ "i-slint-renderer-skia",
  "i-slint-renderer-software",
  "vtable",
 ]
@@ -2128,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "icon-gen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "resvg",
@@ -2394,7 +2397,7 @@ checksum = "36eee07d8e02bd95bf52b2e642cf13d33701b94c6e4b04fbf1d1fb07e9cb19e7"
 
 [[package]]
 name = "installer-meta"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "io-lifetimes"
@@ -2738,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "macos-bundle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "installer-meta",
 ]
@@ -3835,7 +3838,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "repo-rules"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "yaml-rust2",
@@ -4118,7 +4121,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sigiledit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "gate-report",
@@ -4148,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-dicom"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "sigiledit-standard",
@@ -4157,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom",
  "serde_json",
@@ -4165,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "csv",
  "flate2",
@@ -4182,14 +4185,14 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "wgpu",
 ]
 
 [[package]]
 name = "sigiledit-save"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "csv",
  "serde",
@@ -4203,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "sigiledit-standard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "serde",
@@ -4315,6 +4318,7 @@ dependencies = [
  "i-slint-core",
  "i-slint-core-macros",
  "i-slint-renderer-femtovg",
+ "i-slint-renderer-skia",
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
@@ -4473,6 +4477,7 @@ checksum = "aac18da81ebbf05109ab275b157c22a653bb3c12cf884450179942f81bcbf6c3"
 dependencies = [
  "as-raw-xcb-connection",
  "bytemuck",
+ "drm",
  "fastrand",
  "js-sys",
  "memmap2",
@@ -4522,7 +4527,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "standard-extract"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "roxmltree",
  "serde",
@@ -4687,7 +4692,7 @@ dependencies = [
 
 [[package]]
 name = "test-corpus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "miniz_oxide 0.8.9",
@@ -5326,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "web-smoke"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "sigiledit-dicom",

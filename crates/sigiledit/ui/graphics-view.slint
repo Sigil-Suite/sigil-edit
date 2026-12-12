@@ -76,17 +76,94 @@
 // place: Enter applies it as a pending change, Esc cancels. With nothing
 // selected, the panel says what a click selects, or, on a series where
 // nothing can be linked, its image-only text.
+//
+// While the patient has an RT Plan with beams (SE-75a), each 2D view's
+// toolbar has the *B* button that opens the beam list (`beam-list.slint`):
+// *Show beams*, and a row per beam that shows or hides it and selects it.
+// The beams' central axes and isocentres are drawn into each 2D view's
+// image by Rust, only on a series of the plan's Frame of Reference.
+//
+// Once a stack is loaded, the header has *Oblique (active view)* and *Snap
+// to beam* (SE-75; 11.3). The toggle makes the active 2D view oblique: Rust
+// draws its plane tilted, its title gains " · oblique", its position
+// readout gives the plane's offset along its normal and its tilt, its
+// slider moves it along its normal, and two handles on its crosshair lines
+// tilt it. While it is on, the header shows the two angle fields, *H*
+// (about the view's horizontal axis) and *V* (about its vertical axis),
+// each set with Enter. *Snap to beam* tilts the active view's plane to
+// contain the selected beam's central axis, through its isocentre; it is
+// disabled, its tooltip saying why, with no beam selected, no plan of the
+// series' Frame of Reference, or a beam that cannot be snapped to.
+//
+// The fourth cell is the 3D view (SE-76; `viewport-3d.slint`): the volume
+// in patient coordinates with the current slice's plane, the structures'
+// stacked contours and surfaces, the dose's isodose surface and the plan's
+// beams, drawn by Rust. The Structures section gains *Surfaces* (off at
+// first), the Dose section the *3D surface level* select, and the Plan
+// section, while the patient has a plan with beams, *Beams & isocenter*
+// (on) and *Field outlines* (off), which act on the 3D view. On a series
+// of another Frame of Reference each is dimmed with its section and takes
+// no clicks.
+//
+// Under them, the control-point stepper (SE-77; 11.11), and *Beam's-eye
+// view*, which opens the beam's-eye view (SE-78) on the beam selected.
+//
+// The control-point stepper (SE-77; 11.11): *‹* and *›* with
+// *Control point 3 / 90*, and the gantry, jaws and MLC in force at the
+// control point shown. It steps the selected beam's control point, which
+// every view draws and the tag tree selects; it is dimmed and takes no
+// clicks with no beam of two control points or more selected, or on a
+// series of another Frame of Reference. Rust says which way can step.
 
 import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { ViewTab } from "reference-graph.slint";
-import { Viewport, ViewChip } from "viewport.slint";
+import { Viewport, ViewChip, BeamRow } from "viewport.slint";
 import { NoWebGpuPanel, NoWebGpuStyle } from "no-webgpu-panel.slint";
 import { MenuButton, MenuCard, MenuRow } from "compliance-view.slint";
 import { ShortcutCard, ShortcutRow } from "shortcut-card.slint";
 import { CheckBox } from "find-view.slint";
+import { Viewport3d, Scene3dView, Label3d } from "viewport-3d.slint";
 
-export { NoWebGpuStyle, ShortcutRow, ViewChip }
+export { BeamRow, NoWebGpuStyle, ShortcutRow, ViewChip, Scene3dView, Label3d }
+
+// The Layers panel's 3D choices (SE-76): the Structures section's
+// *Surfaces*, the Dose section's *3D surface level* (its choices in the
+// toggle's unit and the one chosen), and the Plan section: whether it
+// shows (the series has a plan with beams), whether it takes clicks (the
+// plan shares the series' Frame of Reference), *Beams & isocenter* and
+// *Field outlines*.
+export struct Layers3dSection {
+    surfaces: bool,
+    levels: [string],
+    level: int,
+    plan-present: bool,
+    plan-enabled: bool,
+    beams: bool,
+    outlines: bool,
+    // Whether a beam is selected: the Plan section's *Beam's-eye view*
+    // opens the beam's-eye view on it (SE-78).
+    beam-selected: bool,
+    // What the Plan section says about the patient position the beams are
+    // drawn for: that head first supine is assumed, when neither the plan
+    // nor its image series gives one. Empty otherwise.
+    plan-note: string,
+}
+
+// The Plan section's control-point stepper (SE-77; 11.11): whether it takes
+// clicks (a beam of two control points or more is selected, on the series'
+// Frame of Reference), whether *Previous* and *Next* step, its label,
+// *Control point 3 / 90*, and the readout of what is in force at the
+// control point shown: its angles, its jaws and its MLC, a line each.
+export struct ControlPointStepper {
+    enabled: bool,
+    can-previous: bool,
+    can-next: bool,
+    label: string,
+    angles: string,
+    jaws: string,
+    mlc: string,
+}
 
 // One structure's row in the Layers panel's Structures section.
 export struct StructureLayerRow {
@@ -662,9 +739,11 @@ component DoseLevel inherits Rectangle {
     }
 }
 
-// A small bordered button of the Layers panel, such as *Edit levels…*.
+// A small bordered button of the Layers panel, such as *Edit levels…*. Its
+// accessible label is its text unless `button-label` says more.
 component PanelButton inherits Rectangle {
     in property <string> text;
+    in property <string> button-label;
     in property <bool> enabled: true;
     in property <bool> primary;
 
@@ -678,7 +757,7 @@ component PanelButton inherits Rectangle {
     background: root.primary ? (root.enabled ? Tokens.accent : Tokens.line2) : (touch.has-hover && root.enabled ? Tokens.bg : transparent);
     opacity: root.enabled || root.primary ? 1 : 0.45;
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.button-label != "" ? root.button-label : root.text;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
@@ -704,11 +783,81 @@ component PanelButton inherits Rectangle {
     }
 }
 
+// The Plan section's control-point stepper (SE-77; 11.11): *‹* (Previous)
+// and *›* (Next), each a plain click, and the label on one row that never
+// wraps, the label cut with an ellipsis; under it the readout of the
+// angles, jaws and MLC in force, a line each, 11 px, muted, wrapping.
+// Dimmed while it takes no clicks; a button that cannot step is dimmed
+// too.
+component ControlPointLayers inherits VerticalLayout {
+    in property <ControlPointStepper> data;
+
+    callback step(next: bool);
+
+    spacing: 4px;
+    padding-top: 4px;
+    opacity: root.data.enabled ? 1 : 0.45;
+    accessible-role: groupbox;
+    accessible-label: "Control point";
+
+    HorizontalLayout {
+        spacing: 6px;
+
+        PanelButton {
+            text: "\u{2039}";
+            button-label: "Previous control point";
+            min-width: 32px;
+            enabled: root.data.enabled && root.data.can-previous;
+            clicked => {
+                root.step(false);
+            }
+        }
+
+        PanelButton {
+            text: "\u{203A}";
+            button-label: "Next control point";
+            min-width: 32px;
+            enabled: root.data.enabled && root.data.can-next;
+            clicked => {
+                root.step(true);
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.data.label;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            wrap: no-wrap;
+            accessible-role: text;
+            accessible-label: root.data.label;
+        }
+    }
+
+    for line in [root.data.angles, root.data.jaws, root.data.mlc]: Text {
+        text: line;
+        visible: line != "";
+        height: line != "" ? self.preferred-height : 0px;
+        color: Tokens.muted;
+        font-size: Tokens.heading-size;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-label: line;
+    }
+}
+
 // The Dose section (Graphics page, Dose; 11.8, 11.23): see the file's
 // description. Dimmed, and taking no clicks, while not `enabled`.
 component DoseLayers inherits VerticalLayout {
     in property <DoseSection> data;
     in property <[DoseLevelRow]> levels;
+    // The 3D view's isodose surface level (SE-76): the choices and the one
+    // chosen.
+    in property <[string]> surface-levels;
+    in property <int> surface-level;
 
     callback unit(percent: bool);
     callback isodose-toggled();
@@ -717,6 +866,7 @@ component DoseLayers inherits VerticalLayout {
     callback edit-levels();
     callback apply-levels(string);
     callback cancel-levels();
+    callback surface-level-chosen(int);
 
     spacing: 6px;
 
@@ -878,6 +1028,28 @@ component DoseLayers inherits VerticalLayout {
                 }
             }
         }
+
+        if root.surface-levels.length > 0: VerticalLayout {
+            spacing: 4px;
+
+            Text {
+                text: "3D surface level";
+                color: Tokens.fg;
+                font-size: Tokens.small-size;
+                accessible-role: none;
+            }
+
+            ComboBox {
+                min-width: 0px;
+                model: root.surface-levels;
+                current-index: root.surface-level;
+                enabled: root.data.enabled;
+                accessible-label: "3D surface level";
+                selected => {
+                    root.surface-level-chosen(self.current-index);
+                }
+            }
+        }
     }
 
     if root.data.note != "": Text {
@@ -939,6 +1111,115 @@ component WindowMenu inherits Rectangle {
     }
 }
 
+// A 32 px header toggle button (*Oblique (active view)*): `raised` with a
+// `line2` border, or on, `accentbg` with `accent` text and border, as the
+// page's pressed buttons are. Disabled, it is faded and ignores clicks. Its
+// tooltip shows under it while the pointer is over it.
+component HeaderToggle inherits Rectangle {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    // False for a plain button: *Snap to beam*.
+    in property <bool> checkable: true;
+    in property <string> tooltip;
+
+    callback clicked();
+
+    min-width: label.preferred-width + 24px;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.on ? Tokens.accent : Tokens.line2;
+    background: root.on ? Tokens.accentbg : (touch.has-hover && root.enabled ? Tokens.bg : Tokens.raised);
+    opacity: root.enabled ? 1 : 0.6;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-description: root.tooltip;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.on ? Tokens.accent : Tokens.fg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    // Disabled, it still shows its tooltip, as it says why.
+    touch := TouchArea {
+        clicked => {
+            if root.enabled {
+                root.clicked();
+            }
+        }
+    }
+
+    if root.tooltip != "" && touch.has-hover: Rectangle {
+        x: 0;
+        y: root.height + 4px;
+        width: tip.preferred-width + 12px;
+        height: tip.preferred-height + 8px;
+        background: Tokens.raised;
+        border-color: Tokens.line2;
+        border-width: 1px;
+        border-radius: 4px;
+
+        tip := Text {
+            text: root.tooltip;
+            color: Tokens.fg;
+            font-size: Tokens.small-size;
+            accessible-role: none;
+        }
+    }
+}
+
+// One of the oblique view's angle fields: its short name and a field of
+// degrees, which Enter sets. It shows the tilt Rust gives whenever that
+// changes.
+component AngleField inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> label;
+    in property <string> value;
+
+    callback set(string);
+
+    spacing: 4px;
+
+    Text {
+        text: root.name;
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    field := LineEdit {
+        width: 64px;
+        font-size: Tokens.small-size;
+        input-type: decimal;
+        accessible-label: root.label;
+        init => {
+            self.text = root.value;
+        }
+        accepted(text) => {
+            root.set(text);
+            // Text that is no angle shows the tilt again.
+            self.text = root.value;
+        }
+    }
+
+    changed value => {
+        field.text = root.value;
+    }
+}
+
 export component GraphicsView inherits Rectangle {
     // The image series of the workspace, each with its instance count
     // (*CT-Sim · 180 instances*), and the one chosen.
@@ -958,6 +1239,11 @@ export component GraphicsView inherits Rectangle {
     // `viewport.slint`).
     in property <bool> native-shown;
     in property <image> native-image;
+    // Each 2D view's overlays when drawn apart, at full size (story 937):
+    // see `viewport.slint`'s `overlay`.
+    in property <image> native-overlay;
+    in property <image> coronal-overlay;
+    in property <image> sagittal-overlay;
     in property <string> native-title;
     in property <string> position-text;
     in property <string> window-text;
@@ -1046,6 +1332,37 @@ export component GraphicsView inherits Rectangle {
     in property <string> frame-text;
     in property <bool> frame-mismatch;
     in property <bool> dimmed;
+    // Whether the views show pictures drawn at an older size: while the
+    // window is resized, Rust draws them at most once a frame interval and
+    // once more when the size settles (story 867), and in between each is
+    // fitted to its viewport, its aspect ratio kept, over the background.
+    in property <bool> resizing;
+    // The beam list (SE-75a; see `beam-list.slint`): a row per beam of the
+    // RT Plan shown, whether beams show, and whether the list takes clicks.
+    in property <[BeamRow]> beams;
+    in property <bool> beams-shown;
+    in property <bool> beams-enabled;
+    // Oblique reformats (SE-75; 11.3): whether a view can be made oblique
+    // (a stack is loaded), whether one is, which (0 Axial, 1 Coronal, 2
+    // Sagittal; −1 none), its slider's steps and the one it is at, its tilt
+    // in degrees about its horizontal and vertical axes, as its fields show
+    // them, and whether *Snap to beam* can snap, with its tooltip.
+    in property <bool> oblique-enabled;
+    in property <bool> oblique;
+    in property <int> oblique-view: -1;
+    in property <int> oblique-slice-count;
+    in property <int> oblique-slice-index;
+    in property <string> tilt-right;
+    in property <string> tilt-down;
+    in property <bool> snap-enabled;
+    in property <string> snap-tooltip;
+    // The 3D view (SE-76; see `viewport-3d.slint`), drawn at the Axial
+    // viewport's size, as the four cells are one size, and the Layers
+    // panel's 3D choices.
+    in property <Scene3dView> three-d;
+    in property <Layers3dSection> layers-3d;
+    // The Plan section's control-point stepper (SE-77; 11.11).
+    in property <ControlPointStepper> control-point;
     // The Linked tags panel (SE-73; 11.14) and its rows.
     in property <LinkedTags> linked;
     in property <[LinkedTagRow]> linked-rows;
@@ -1058,6 +1375,7 @@ export component GraphicsView inherits Rectangle {
     callback tags-tab();
     callback graph-tab();
     callback compliance-tab();
+    callback beams-eye-tab();
     callback choose-series(int);
     // Raw input to 2D view `view` (0 Axial, 1 Coronal, 2 Sagittal): see
     // `Viewport`.
@@ -1103,6 +1421,45 @@ export component GraphicsView inherits Rectangle {
     // *Open in Tags*.
     callback linked-edit(int, string);
     callback open-in-tags();
+    // The beam list: *Show beams*, beam `index`'s checkbox, or its name.
+    callback beams-toggled();
+    callback beam-toggled(int);
+    callback beam-chosen(int);
+    // *Oblique (active view)* clicked; *Snap to beam* clicked; an angle
+    // field set (0 about the horizontal axis, 1 the vertical) to `text`;
+    // the oblique view's slider moved to step `index`.
+    callback oblique-toggled();
+    callback snap-to-beam();
+    callback tilt-set(int, string);
+    callback oblique-slice-moved(int);
+    // Raw input to the 3D view, its toolbar's and menu's commands (see
+    // `Viewport3d`) and its ? button.
+    callback three-d-pointer(kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback three-d-scrolled(x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback three-d-double-clicked(x: length, y: length);
+    callback three-d-pinched(x: length, y: length, factor: float);
+    callback three-d-left();
+    callback three-d-key(text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    callback three-d-command(int);
+    callback three-d-help(touch: bool);
+    // The Layers panel's 3D choices: *Surfaces*, the 3D surface level
+    // `index`, *Beams & isocenter* and *Field outlines*.
+    callback surfaces-toggled();
+    callback surface-level(int);
+    callback plan-beams-toggled();
+    callback plan-outlines-toggled();
+    // The Plan section's *Beam's-eye view*: opens the beam's-eye view on
+    // the beam selected (SE-78).
+    callback plan-beams-eye();
+    // The stepper's *Next* (`next`) or *Previous* was clicked.
+    callback control-point-step(next: bool);
+    // Scrolls the Layers panel to its end, where the Plan section's
+    // control-point stepper is: Rust calls it when a beam is selected, so
+    // the stepper is in view without scrolling, at the minimum window too.
+    // A panel that shows all it holds stays where it is.
+    public function reveal-control-point() {
+        layers-scroll.content-y = min(0px, layers-scroll.visible-height - layers-scroll.content-height);
+    }
 
     changed native-width => {
         root.native-resized();
@@ -1153,6 +1510,14 @@ export component GraphicsView inherits Rectangle {
                     }
 
                     ViewTab {
+                        text: "Beam's-eye view";
+                        active: false;
+                        clicked => {
+                            root.beams-eye-tab();
+                        }
+                    }
+
+                    ViewTab {
                         text: "Compliance";
                         active: false;
                         clicked => {
@@ -1178,6 +1543,66 @@ export component GraphicsView inherits Rectangle {
                         }
                     }
                 }
+
+                if root.native-shown: HorizontalLayout {
+                    padding-left: 8px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        HeaderToggle {
+                            text: "Oblique (active view)";
+                            on: root.oblique;
+                            enabled: root.oblique-enabled;
+                            tooltip: "Tilt the active 2D view to any angle";
+                            clicked => {
+                                root.oblique-toggled();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        HeaderToggle {
+                            text: "Snap to beam";
+                            on: false;
+                            enabled: root.snap-enabled;
+                            tooltip: root.snap-tooltip;
+                            checkable: false;
+                            clicked => {
+                                root.snap-to-beam();
+                            }
+                        }
+                    }
+
+                    if root.oblique: VerticalLayout {
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            AngleField {
+                                name: "H";
+                                label: "Tilt about the horizontal axis, degrees";
+                                value: root.tilt-right;
+                                set(text) => {
+                                    root.tilt-set(0, text);
+                                }
+                            }
+
+                            AngleField {
+                                name: "V";
+                                label: "Tilt about the vertical axis, degrees";
+                                value: root.tilt-down;
+                                set(text) => {
+                                    root.tilt-set(1, text);
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Rectangle {
@@ -1197,7 +1622,7 @@ export component GraphicsView inherits Rectangle {
                 accessible-role: groupbox;
                 accessible-label: "Layers";
 
-                ScrollView {
+                layers-scroll := ScrollView {
                     width: parent.width - 1px;
                     x: 0;
 
@@ -1285,6 +1710,20 @@ export component GraphicsView inherits Rectangle {
                             }
                         }
 
+                        if root.structures.length > 0: HorizontalLayout {
+                            alignment: start;
+                            opacity: root.overlays-enabled ? 1 : 0.45;
+
+                            LabelledCheck {
+                                text: "Surfaces";
+                                checked: root.layers-3d.surfaces;
+                                enabled: root.overlays-enabled;
+                                toggled => {
+                                    root.surfaces-toggled();
+                                }
+                            }
+                        }
+
                         if root.dose.present: Rectangle {
                             height: 8px;
                         }
@@ -1313,6 +1752,80 @@ export component GraphicsView inherits Rectangle {
                             cancel-levels => {
                                 root.dose-cancel-levels();
                             }
+                            surface-levels: root.layers-3d.levels;
+                            surface-level: root.layers-3d.level;
+                            surface-level-chosen(index) => {
+                                root.surface-level(index);
+                            }
+                        }
+
+                        if root.layers-3d.plan-present: Rectangle {
+                            height: 8px;
+                        }
+
+                        if root.layers-3d.plan-present: LayersHeading {
+                            text: "PLAN";
+                        }
+
+                        if root.layers-3d.plan-present: VerticalLayout {
+                            spacing: 2px;
+                            opacity: root.layers-3d.plan-enabled ? 1 : 0.45;
+                            accessible-role: groupbox;
+                            accessible-label: "Plan";
+
+                            HorizontalLayout {
+                                alignment: start;
+
+                                LabelledCheck {
+                                    text: "Beams & isocenter";
+                                    checked: root.layers-3d.beams;
+                                    enabled: root.layers-3d.plan-enabled;
+                                    toggled => {
+                                        root.plan-beams-toggled();
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: start;
+
+                                LabelledCheck {
+                                    text: "Field outlines";
+                                    checked: root.layers-3d.outlines;
+                                    enabled: root.layers-3d.plan-enabled;
+                                    toggled => {
+                                        root.plan-outlines-toggled();
+                                    }
+                                }
+                            }
+
+                            if root.layers-3d.plan-note != "": Text {
+                                text: root.layers-3d.plan-note;
+                                color: Tokens.warn;
+                                font-size: Tokens.small-size;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                        }
+
+                        if root.layers-3d.plan-present: ControlPointLayers {
+                            data: root.control-point;
+                            step(next) => {
+                                root.control-point-step(next);
+                            }
+                        }
+
+                        if root.layers-3d.plan-present: HorizontalLayout {
+                            alignment: start;
+
+                            PanelButton {
+                                text: "Beam's-eye view";
+                                enabled: root.layers-3d.plan-enabled && root.layers-3d.beam-selected;
+                                clicked => {
+                                    root.plan-beams-eye();
+                                }
+                            }
                         }
                     }
                 }
@@ -1339,6 +1852,11 @@ export component GraphicsView inherits Rectangle {
                     }
                 }
 
+                // The four cells set the same minimum and preferred sizes,
+                // so that what they show (the NM selects, the 3D view's
+                // zero preferred size) never makes a column or a row wider
+                // than another: `native-width` and `native-height` are each
+                // 2D view's size.
                 if !root.webgpu-missing: GridLayout {
                     spacing: 2px;
 
@@ -1350,7 +1868,8 @@ export component GraphicsView inherits Rectangle {
                             scale-top: root.dose.scale-top;
                             caption: root.native-shown ? root.native-title : "";
                             source: root.native-shown ? root.native-image : root.slice-image;
-                            fill: root.native-shown;
+                            overlay: root.native-shown ? root.native-overlay : @image-url("");
+                            fill: root.native-shown && !root.resizing;
                             dimmed: root.dimmed;
                             loading: root.loading;
                             progress: root.progress;
@@ -1376,8 +1895,8 @@ export component GraphicsView inherits Rectangle {
                             stacks: root.native-shown ? root.stacks : [];
                             stack-index: root.stack-index;
                             crosshair: root.crosshair;
-                            slice-count: root.native-shown ? root.slice-count : 0;
-                            slice-index: root.slice-index;
+                            slice-count: !root.native-shown ? 0 : root.oblique-view == 0 ? root.oblique-slice-count : root.slice-count;
+                            slice-index: root.oblique-view == 0 ? root.oblique-slice-index : root.slice-index;
                             colour-bar: root.native-shown && root.colour-bar;
                             bar-top: root.bar-top;
                             bar-bottom: root.bar-bottom;
@@ -1387,7 +1906,10 @@ export component GraphicsView inherits Rectangle {
                             detector-index: root.nm-detector-index;
                             energy-window-index: root.nm-energy-window-index;
                             gate-index: root.nm-gate-index;
+                            min-width: 0px;
+                            preferred-width: 0px;
                             min-height: 260px;
+                            preferred-height: 0px;
                             pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
                                 root.view-pointer(0, kind, button, x, y, shift, control, alt, meta, touch);
                             }
@@ -1425,7 +1947,11 @@ export component GraphicsView inherits Rectangle {
                                 root.choose-window(index);
                             }
                             slice-moved(index) => {
-                                root.slice-moved(index);
+                                if root.oblique-view == 0 {
+                                    root.oblique-slice-moved(index);
+                                } else {
+                                    root.slice-moved(index);
+                                }
                             }
                             nm-choose(selector, index) => {
                                 root.nm-choose(selector, index);
@@ -1436,6 +1962,18 @@ export component GraphicsView inherits Rectangle {
                             move-crosshair(x, y) => {
                                 root.view-crosshair(0, x, y);
                             }
+                            beams: root.native-shown ? root.beams : [];
+                            beams-shown: root.beams-shown;
+                            beams-enabled: root.beams-enabled;
+                            beams-toggled => {
+                                root.beams-toggled();
+                            }
+                            beam-toggled(index) => {
+                                root.beam-toggled(index);
+                            }
+                            beam-chosen(index) => {
+                                root.beam-chosen(index);
+                            }
                         }
 
                         Viewport {
@@ -1445,7 +1983,8 @@ export component GraphicsView inherits Rectangle {
                             scale-top: root.dose.scale-top;
                             caption: root.native-shown ? root.coronal-title : "";
                             source: root.native-shown ? root.coronal-image : root.slice-image;
-                            fill: root.native-shown;
+                            overlay: root.native-shown ? root.coronal-overlay : @image-url("");
+                            fill: root.native-shown && !root.resizing;
                             dimmed: root.dimmed;
                             position-text: root.native-shown ? root.coronal-position : "";
                             value-text: root.native-shown && root.value-view == 1 ? root.value-text : "";
@@ -1467,7 +2006,10 @@ export component GraphicsView inherits Rectangle {
                             window-choice-index: root.window-choice-index;
                             window-from-file: root.window-from-file;
                             window-text: root.native-shown ? root.window-text : "";
+                            min-width: 0px;
+                            preferred-width: 0px;
                             min-height: 260px;
+                            preferred-height: 0px;
                             pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
                                 root.view-pointer(1, kind, button, x, y, shift, control, alt, meta, touch);
                             }
@@ -1507,6 +2049,23 @@ export component GraphicsView inherits Rectangle {
                             move-crosshair(x, y) => {
                                 root.view-crosshair(1, x, y);
                             }
+                            slice-count: root.native-shown && root.oblique-view == 1 ? root.oblique-slice-count : 0;
+                            slice-index: root.oblique-slice-index;
+                            slice-moved(index) => {
+                                root.oblique-slice-moved(index);
+                            }
+                            beams: root.native-shown ? root.beams : [];
+                            beams-shown: root.beams-shown;
+                            beams-enabled: root.beams-enabled;
+                            beams-toggled => {
+                                root.beams-toggled();
+                            }
+                            beam-toggled(index) => {
+                                root.beam-toggled(index);
+                            }
+                            beam-chosen(index) => {
+                                root.beam-chosen(index);
+                            }
                         }
                     }
 
@@ -1518,7 +2077,8 @@ export component GraphicsView inherits Rectangle {
                             scale-top: root.dose.scale-top;
                             caption: root.native-shown ? root.sagittal-title : "";
                             source: root.native-shown ? root.sagittal-image : root.slice-image;
-                            fill: root.native-shown;
+                            overlay: root.native-shown ? root.sagittal-overlay : @image-url("");
+                            fill: root.native-shown && !root.resizing;
                             dimmed: root.dimmed;
                             position-text: root.native-shown ? root.sagittal-position : "";
                             value-text: root.native-shown && root.value-view == 2 ? root.value-text : "";
@@ -1540,7 +2100,10 @@ export component GraphicsView inherits Rectangle {
                             window-choice-index: root.window-choice-index;
                             window-from-file: root.window-from-file;
                             window-text: root.native-shown ? root.window-text : "";
+                            min-width: 0px;
+                            preferred-width: 0px;
                             min-height: 260px;
+                            preferred-height: 0px;
                             pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
                                 root.view-pointer(2, kind, button, x, y, shift, control, alt, meta, touch);
                             }
@@ -1580,14 +2143,58 @@ export component GraphicsView inherits Rectangle {
                             move-crosshair(x, y) => {
                                 root.view-crosshair(2, x, y);
                             }
+                            slice-count: root.native-shown && root.oblique-view == 2 ? root.oblique-slice-count : 0;
+                            slice-index: root.oblique-slice-index;
+                            slice-moved(index) => {
+                                root.oblique-slice-moved(index);
+                            }
+                            beams: root.native-shown ? root.beams : [];
+                            beams-shown: root.beams-shown;
+                            beams-enabled: root.beams-enabled;
+                            beams-toggled => {
+                                root.beams-toggled();
+                            }
+                            beam-toggled(index) => {
+                                root.beam-toggled(index);
+                            }
+                            beam-chosen(index) => {
+                                root.beam-chosen(index);
+                            }
                         }
 
-                        // The 3D view comes with a later story; its
-                        // background is the 3D viewport's.
-                        Viewport {
-                            title: "3D";
-                            background: Tokens.viewport-3d;
+                        // The 3D view (SE-76).
+                        Viewport3d {
+                            data: root.three-d;
+                            dimmed: root.dimmed;
+                            resizing: root.resizing;
+                            min-width: 0px;
+                            preferred-width: 0px;
                             min-height: 260px;
+                            preferred-height: 0px;
+                            pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
+                                root.three-d-pointer(kind, button, x, y, shift, control, alt, meta, touch);
+                            }
+                            scrolled(x, y, dx, dy, shift, control, meta) => {
+                                root.three-d-scrolled(x, y, dx, dy, shift, control, meta);
+                            }
+                            double-clicked(x, y) => {
+                                root.three-d-double-clicked(x, y);
+                            }
+                            pinched(x, y, factor) => {
+                                root.three-d-pinched(x, y, factor);
+                            }
+                            left => {
+                                root.three-d-left();
+                            }
+                            key(text, shift, control, alt, meta) => {
+                                return root.three-d-key(text, shift, control, alt, meta);
+                            }
+                            command(index) => {
+                                root.three-d-command(index);
+                            }
+                            help-clicked(touch) => {
+                                root.three-d-help(touch);
+                            }
                         }
                     }
                 }

@@ -13,10 +13,14 @@
 # | Web (wasm32)      | Yes          | Yes                          |
 # | Desktop (macOS)   | No           | Yes                          |
 #
-# Clippy runs on the Windows job (the workspace, and on nightly and manual
-# runs the workspace with the `standard-text` feature too) and the Web job
+# Clippy runs on the Windows job (the workspace; on nightly and manual runs
+# the workspace with the `standard-text` feature instead) and the Web job
 # (the workspace, and the app's library with the smoke test's hook, for
-# wasm32); the macOS job runs no clippy. The jobs run one after another on
+# wasm32; on nightly and manual runs only when the build cache missed); the
+# macOS job runs no clippy. A nightly or manual run does not repeat on
+# Windows what the pull request that merged the code already ran there:
+# clippy and the library unit tests run once, with the `standard-text`
+# feature (ci/templates/desktop-job.yml). The jobs run one after another on
 # the one parallel job, so a pull request leaves out the slowest platform.
 #
 # The public tree: the Desktop jobs, on every run but the nightly and manual
@@ -47,9 +51,10 @@
 # the bare sigiledit.exe is not published. Every run that builds it also
 # installs it silently on the agent, checks it and uninstalls it. It is
 # signed through Azure Artifact Signing only on nightly and manual runs of
-# `main`: only those runs' Windows job holds the signing steps and the
-# variable group `sigil-signing-windows`, decided when the templates expand
-# (ci/templates/desktop-job.yml).
+# `main` (sigiledit.exe, the installer and its uninstaller, each checked):
+# only those runs' Windows job holds the signing steps and the variable
+# group `sigil-signing-windows`, decided when the templates expand
+# (ci/templates/desktop-job.yml, ci/templates/windows-installer.yml).
 #
 # The macOS artifact is `sigiledit-macos`, holding
 # SigilEdit-<version>-macos-universal.dmg: one universal Sigil Edit.app
@@ -179,11 +184,28 @@ jobs:
       # only (`src/web.rs`), so the second pass lints the library alone; it
       # keeps `--workspace` so that every dependency is built with the
       # features of the first pass, and only the app is checked again.
+      #
+      # A nightly or manual run skips it when the build cache's key hit
+      # exactly: the web build is the public tree on every run, so it would
+      # lint what the pull request that merged the code linted, with the same
+      # compiler (the key names it) and the same third-party crates. When the
+      # key missed (a new Rust release, say, or new third-party crates), it
+      # runs: it lints with that compiler, and the third-party crates it
+      # checks go into the cache the run saves, which pull requests restore
+      # (ci/templates/install-rust.yml).
       - bash: |
           set -euo pipefail
           cargo clippy --workspace --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --workspace --lib --features sigiledit/web-test-hook --locked --target wasm32-unknown-unknown -- -D warnings
         displayName: cargo clippy -D warnings (wasm32)
+        condition: >-
+          and(
+            succeeded(),
+            or(
+              notIn(variables['Build.Reason'], 'Schedule', 'Manual'),
+              ne(variables['CARGO_CACHE_HIT'], 'true')
+            )
+          )
       # The web build has no agent access: the MCP bridge is not in it.
       - bash: |
           set -euo pipefail

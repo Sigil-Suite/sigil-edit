@@ -12,6 +12,10 @@
 //! They render on the desktop's adapters, so the web build has none.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod drr;
+#[cfg(not(target_arch = "wasm32"))]
+mod slab;
+#[cfg(not(target_arch = "wasm32"))]
 mod smoke_slice;
 #[cfg(not(target_arch = "wasm32"))]
 mod smoke_view_marks;

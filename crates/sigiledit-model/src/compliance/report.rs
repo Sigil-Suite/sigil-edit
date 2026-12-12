@@ -26,8 +26,10 @@
 //! object is named by its kind and a number, such as *RT Plan 1* or *CT
 //! series 2*, and each file by its number within its object. Every other
 //! column comes from the rule alone (its text, section and link), the
-//! attribute's tag and dictionary name, and the findings' short labels,
-//! never from a finding's message, which can quote a value. So the rows
+//! attribute's tag and dictionary name, and the findings' short labels and
+//! citations (a failed rule's section and link are its first finding's,
+//! [`ReportRow::section`]), never from a finding's message, which can quote
+//! a value. So the rows
 //! are the same in both forms, but for the names.
 
 use std::collections::{BTreeMap, HashMap};
@@ -144,6 +146,28 @@ impl ReportRow {
         }
     }
 
+    /// The section of the standard the row cites: for a failed rule, the
+    /// first finding's citation, so the row agrees with the finding (a
+    /// person name's component groups break PS3.5 6.2.1, while its VR rule
+    /// names 6.2); otherwise the rule's section. A rule failed at several
+    /// places is cited as its first finding is, as [`ReportRow::target`]
+    /// lands on it.
+    pub fn section(&self) -> &str {
+        match self.findings.first() {
+            Some(finding) => &finding.citation,
+            None => &self.rule.section,
+        }
+    }
+
+    /// The link of [`ReportRow::section`]: the first finding's for a failed
+    /// rule, otherwise the rule's. Empty when it has none.
+    pub fn url(&self) -> &str {
+        match self.findings.first() {
+            Some(finding) => &finding.url,
+            None => &self.rule.url,
+        }
+    }
+
     /// The attribute's tag, `(gggg,eeee)`.
     pub fn tag(&self) -> String {
         tag_text(self.attribute)
@@ -182,7 +206,8 @@ fn missing_row(target: &AddTarget, tag: u32) -> NodePath {
 
 /// The first element of `file`'s body with `tag`, at any depth, in the
 /// order the tag tree lists them: each element, then the items of its
-/// sequence. `None` when there is none.
+/// sequence; for a tag of group 0002, the File Meta Information's element.
+/// `None` when there is none.
 pub fn first_element_with_tag(file: &DicomFile, tag: u32) -> Option<NodePath> {
     fn within(elements: &[Element], at: Option<&NodePath>, tag: u32) -> Option<NodePath> {
         for (index, element) in elements.iter().enumerate() {
@@ -203,6 +228,14 @@ pub fn first_element_with_tag(file: &DicomFile, tag: u32) -> Option<NodePath> {
             }
         }
         None
+    }
+    if tag >> 16 == 0x0002 {
+        return file
+            .meta
+            .elements
+            .iter()
+            .position(|element| element.tag == tag)
+            .map(|index| NodePath::top(Part::Meta, index, tag));
     }
     within(&file.body.elements, None, tag)
 }
@@ -612,8 +645,8 @@ impl Report {
             self.labels.instance(row.file).to_string(),
             row.origin().to_owned(),
             row.rule_text(),
-            row.rule.section.clone(),
-            row.rule.url.clone(),
+            row.section().to_owned(),
+            row.url().to_owned(),
             row.tag(),
             row.attribute_name(),
             row.reason.clone(),
@@ -741,14 +774,14 @@ impl Report {
                 }
                 let _ = write!(html, "<td>{}</td>", escape(cell));
             }
-            if row.rule.url.is_empty() {
-                let _ = write!(html, "<td>{}</td>", escape(&row.rule.section));
+            if row.url().is_empty() {
+                let _ = write!(html, "<td>{}</td>", escape(row.section()));
             } else {
                 let _ = write!(
                     html,
                     "<td><a href=\"{}\">{}</a></td>",
-                    escape(&row.rule.url),
-                    escape(&row.rule.section)
+                    escape(row.url()),
+                    escape(row.section())
                 );
             }
             html.push_str("</tr>\n");
@@ -820,6 +853,12 @@ mod tests {
     /// A workspace of the corpus files `names`, in order, from FileId(0),
     /// each in [`folder`] under its own name.
     fn workspace(names: &[&str]) -> Workspace {
+        workspace_with(names, |_| {})
+    }
+
+    /// [`workspace`], the first file changed by `change`.
+    fn workspace_with(names: &[&str], change: impl FnOnce(&mut DicomFile)) -> Workspace {
+        let mut change = Some(change);
         let corpus = test_corpus::generate(test_corpus::DEFAULT_SEED);
         let mut workspace = Workspace::new();
         workspace.add(LoadBatch {
@@ -831,9 +870,13 @@ mod tests {
                         .iter()
                         .find(|f| f.name == *name)
                         .unwrap_or_else(|| panic!("{name}"));
+                    let mut parsed = parse_bytes(&file.bytes, LoadMode::HeaderFirst).unwrap();
+                    if let Some(change) = change.take() {
+                        change(&mut parsed);
+                    }
                     Loaded {
                         location: Location::Disk(folder().join(name.rsplit('/').next().unwrap())),
-                        file: parse_bytes(&file.bytes, LoadMode::HeaderFirst).unwrap(),
+                        file: parsed,
                         bytes: None,
                         stamp: None,
                     }
@@ -931,7 +974,8 @@ mod tests {
         assert!(rows.iter().any(|row| row.origin() == "BRTO-II"));
         assert!(rows.iter().any(|row| row.origin() == "DICOM"));
 
-        // The plan's Study Date fails its VR, cited to its PS3.3 table.
+        // The plan's Study Date fails its VR, cited to PS3.5, the rule it
+        // breaks, with its PS3.3 table named in the rule.
         let date = rows
             .iter()
             .find(|row| row.verdict == Verdict::Failed && row.attribute == 0x0008_0020)
@@ -940,10 +984,11 @@ mod tests {
         assert_eq!(date.reason, "VR");
         assert_eq!(date.tag(), "(0008,0020)");
         assert_eq!(date.attribute_name(), "Study Date");
+        assert_eq!(date.rule.section, "PS3.5 2026c · 6.2, Table 6.2-1");
         assert!(
-            date.rule.section.starts_with("PS3.3 2026c"),
+            date.rule_text().contains("(PS3.3 Table C.7-3)"),
             "{}",
-            date.rule.section
+            date.rule_text()
         );
         assert!(date.rule.url.starts_with("https://dicom.nema.org/"));
         assert_eq!(date.findings[0].citation, date.rule.section);
@@ -955,6 +1000,67 @@ mod tests {
                 Place::Missing { .. } => panic!("an element"),
             })
         );
+    }
+
+    // @req-13.3 @unit: a failed row's Section and link are its finding's
+    // citation: a person name with too many component groups is cited to
+    // PS3.5 6.2.1, in the row, the CSV and the HTML, while its VR rule names
+    // 6.2; a passed row keeps the rule's.
+    #[test]
+    fn a_failed_rows_section_is_its_findings_citation() {
+        const REFERRING_PHYSICIAN: u32 = 0x0008_0090;
+        let workspace = workspace_with(&["good/rtplan.dcm", "good/rtstruct.dcm"], |plan| {
+            let element = plan
+                .body
+                .elements
+                .iter_mut()
+                .find(|e| e.tag == REFERRING_PHYSICIAN)
+                .unwrap();
+            let text = b"A^B^C^D^E^F ";
+            element.value = Value::Bytes(text.to_vec());
+            element.length = sigiledit_dicom::Length::Defined(text.len() as u32);
+        });
+        let plan = FileId(0);
+        let results = check(&workspace, &CheckOptions::default());
+        let report = Report::new(&results, &workspace, &build(&workspace), &[plan], true);
+        let name = report
+            .rows
+            .iter()
+            .find(|row| row.attribute == REFERRING_PHYSICIAN && row.rule.check == CheckKind::Vr)
+            .expect("the Referring Physician's Name VR row");
+        assert_eq!(name.verdict, Verdict::Failed);
+        assert_eq!(name.rule.section, "PS3.5 2026c · 6.2, Table 6.2-1");
+        assert_eq!(name.section(), "PS3.5 2026c · 6.2.1");
+        assert_eq!(name.section(), name.findings[0].citation);
+        assert_eq!(name.url(), name.findings[0].url);
+        assert!(
+            name.url().ends_with("part05.html#sect_6.2.1"),
+            "{}",
+            name.url()
+        );
+
+        let cells = report.cells(name);
+        assert_eq!(cells[5], "PS3.5 2026c · 6.2.1");
+        assert_eq!(cells[6], name.url());
+        let csv = report.to_csv(DATE);
+        assert!(csv.contains(",PS3.5 2026c · 6.2.1,"), "{csv}");
+        let html = report.to_html(DATE);
+        assert!(
+            html.contains(&format!(
+                "<td><a href=\"{}\">PS3.5 2026c · 6.2.1</a></td>",
+                escape(name.url())
+            )),
+            "{html}"
+        );
+
+        // A passed row keeps its rule's section and link.
+        let passed = report
+            .rows
+            .iter()
+            .find(|row| row.verdict == Verdict::Passed)
+            .expect("a passed row");
+        assert_eq!(passed.section(), passed.rule.section);
+        assert_eq!(passed.url(), passed.rule.url);
     }
 
     // @req-13.3 @unit: a rule checked at several places is one row: failed

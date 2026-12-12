@@ -851,6 +851,7 @@ export component ComplianceView inherits Rectangle {
 
     callback tags-tab();
     callback graph-tab();
+    callback beams-eye-tab();
     callback choose-scope(int);
     callback show-failed-only(bool);
     callback recheck();
@@ -898,6 +899,14 @@ export component ComplianceView inherits Rectangle {
                             active: false;
                             clicked => {
                                 root.graph-tab();
+                            }
+                        }
+
+                        ViewTab {
+                            text: "Beam's-eye view";
+                            active: false;
+                            clicked => {
+                                root.beams-eye-tab();
                             }
                         }
 

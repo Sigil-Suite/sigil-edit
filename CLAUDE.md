@@ -3,6 +3,26 @@
 The README holds the layout, the test tiers and their commands, and what the pipeline runs.
 This file adds what a change must get right that the tests you run may not show.
 
+## Before you finish
+
+Run these, and fix what they report, before you call a change done:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --workspace --lib --features sigiledit/web-test-hook --locked --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace --locked --no-fail-fast --lib --bins
+cargo test --workspace --locked --no-fail-fast --doc
+cargo test --workspace --locked --no-fail-fast --test 'integration*'
+cargo test --workspace --locked --no-fail-fast --test 'e2e*' -- smoke_
+```
+
+The two wasm32 clippy commands are the Web job's, as `azure-pipelines.yml` runs them. F13
+reached its pull request without compiling for wasm32, and only the pull request's build
+found it. The factory's machine has the wasm32 target, so the check runs there; elsewhere,
+add it once with `rustup target add wasm32-unknown-unknown`.
+
 ## Tests pass on Windows, macOS and Linux
 
 A change is often written and tested on Linux, but a pull request into `main` runs every
@@ -27,6 +47,8 @@ write tests that hold on every platform:
 A path that is only passed to the file system may use `/`: Windows accepts it. The rules
 above are for text compared with what the app shows.
 
-`cargo test` stops at the first test binary that fails, and the pipeline's job stops at its
-first failing step. So one failure can hide others behind it: run every tier, not only the
-one that failed.
+Without `--no-fail-fast`, `cargo test` stops at the first test binary that fails, so one
+failure can hide others behind it: run every tier with `cargo test --no-fail-fast`, not only
+the one that failed. The pipeline does the same: its test steps pass `--no-fail-fast`, and
+the later test steps run after an earlier one failed, so a run shows every failing test at
+once. Packaging and signing still run only when every step passed.

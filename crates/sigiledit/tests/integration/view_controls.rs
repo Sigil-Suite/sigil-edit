@@ -269,8 +269,8 @@ fn the_shortcut_card_opens_by_key_and_button_cycles_and_closes_each_way() {
     // A click outside closes it.
     focus_axial(window);
     assert!(!exists(window, "Keyboard and mouse shortcuts"));
-    // So does a click in the 3D view, which takes no input of its own,
-    // above the card.
+    // So does a click in the 3D view, above the card: a press there is a
+    // click outside it (SE-76).
     press(window, "?");
     assert!(card_on(window, "Keys"));
     let three_d = find(window, "3D view", AccessibleRole::Image);

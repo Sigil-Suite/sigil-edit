@@ -52,7 +52,8 @@ import { PatientCommandsPanel, PatientChoiceRow, PatientPreviewRow, PatientDialo
 import { SaveDialog, DryRunRow } from "save-dialog.slint";
 import { ReferenceGraphView, ViewTab, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
 import { CheckReferencesCard, CheckReferenceRow } from "check-references.slint";
-import { GraphicsView, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags } from "graphics-view.slint";
+import { BevViewPanel, BevView, BevBeam, BevLegend } from "bev-view.slint";
+import { BeamRow, GraphicsView, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags, Scene3dView, Label3d, Layers3dSection, ControlPointStepper } from "graphics-view.slint";
 
 // IBM Plex Sans for UI text and IBM Plex Mono for tags, UIDs and values
 // (`Tokens.sans-font`, `Tokens.mono-font`), embedded by `build.rs`. Their
@@ -63,12 +64,12 @@ import "fonts/IBMPlexMono-Regular.ttf";
 import "fonts/IBMPlexMono-SemiBold.ttf";
 import "fonts/IBMPlexMono-Italic.ttf";
 
-export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, JobRow }
+export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, BeamRow, ViewChip, DoseLevelRow, DoseSection, JobRow, Scene3dView, Label3d, Layers3dSection, ControlPointStepper, BevView, BevBeam, BevLegend }
 
 // What fills the space between the menu bar and the status bar: the
 // Workspace's view tabs and panels, Find in all files, Compare files, the
 // Compliance view, or the Graphics tab.
-export enum MainView { tags, find, compare, compliance, graphics }
+export enum MainView { tags, find, compare, compliance, graphics, beams-eye }
 
 export component AppWindow inherits Window {
     in property <string> about-text;
@@ -331,6 +332,42 @@ export component AppWindow inherits Window {
     // tab is shown: empty, unless graphics cannot run at all.
     callback open-graphics();
     callback graphics-choose-series(int);
+    // The beam's-eye view (11.12, SE-78; `bev-view.slint`). View ›
+    // Beam's-Eye View (Ctrl+3), enabled while `beams-eye-available` (an
+    // open RT Plan has beams), and its view tab raise `open-beams-eye`;
+    // Rust shows it on the beam selected, else the plan's first. Rust sets
+    // `bev`, everything it shows, drawn at `bev-width` × `bev-height`.
+    // `bev-choose-beam` is the beam selector, `bev-step` the step buttons
+    // (`true` for Next), `bev-slide` the slider, `bev-show-in-tags` the
+    // tag-tree link; `bev-resized` asks for a new picture. Its pending
+    // note's link shows the pending changes in the inspector.
+    callback open-beams-eye();
+    in property <bool> beams-eye-available;
+    in property <BevView> bev;
+    out property <length> bev-width: bev-panel.view-width;
+    out property <length> bev-height: bev-panel.view-height;
+    callback bev-choose-beam(int);
+    callback bev-step(bool);
+    callback bev-slide(int);
+    callback bev-show-in-tags();
+    callback bev-resized();
+    // The beam's-eye view's DRR (11.13, SE-79): `bev-drr-preset` is the
+    // preset segment chosen (0 Bone, 1 Soft tissue, 2 Both),
+    // `bev-drr-contrast` and `bev-drr-brightness` the sliders' values (0 to
+    // 100), `bev-drr-range` the HU fields' text (minimum, maximum) when
+    // Enter is pressed in one or it is left, and `bev-drr-show` *Show DRR
+    // background*. Rust draws the view again with what they set.
+    callback bev-drr-preset(int);
+    callback bev-drr-contrast(float);
+    callback bev-drr-brightness(float);
+    callback bev-drr-range(string, string);
+    callback bev-drr-show(bool);
+    // The entry points that open it on a beam: the tag table's row context
+    // menu, a beam or control-point row of the RTPLAN view, and the 3D
+    // view's Plan section.
+    callback tag-row-context-beams-eye(int);
+    callback plan-row-beams-eye(int);
+    callback graphics-plan-beams-eye();
     in property <[string]> graphics-series;
     in-out property <int> graphics-series-index;
     in property <image> graphics-image;
@@ -416,6 +453,11 @@ export component AppWindow inherits Window {
     // view.
     in property <image> graphics-coronal-image;
     in property <image> graphics-sagittal-image;
+    // Each 2D view's overlays, when a coarse draw of a resize draws them
+    // apart, at full size, over its image (story 937); else empty.
+    in property <image> graphics-native-overlay;
+    in property <image> graphics-coronal-overlay;
+    in property <image> graphics-sagittal-overlay;
     in property <string> graphics-coronal-title;
     in property <string> graphics-sagittal-title;
     in property <string> graphics-coronal-position;
@@ -458,10 +500,61 @@ export component AppWindow inherits Window {
     in property <bool> graphics-frame-mismatch;
     in property <string> graphics-frame-status;
     in property <bool> graphics-dimmed;
+    // Whether the 2D and 3D views, and the beam's-eye view, show pictures
+    // drawn at an older size, while the window is resized (stories 867 and
+    // 937): see `graphics-view.slint`.
+    in property <bool> graphics-resizing;
     in property <LinkedTags> graphics-linked;
     in property <[LinkedTagRow]> graphics-linked-rows;
     callback graphics-linked-edit(int, string);
     callback graphics-open-in-tags();
+    // The beam list of each 2D view's toolbar (SE-75a): see
+    // `beam-list.slint`.
+    in property <[BeamRow]> graphics-beams;
+    in property <bool> graphics-beams-shown;
+    in property <bool> graphics-beams-enabled;
+    callback graphics-beams-toggled();
+    callback graphics-beam-toggled(int);
+    callback graphics-beam-chosen(int);
+    // Oblique reformats (SE-75; 11.3): see `graphics-view.slint`.
+    in property <bool> graphics-oblique-enabled;
+    in property <bool> graphics-oblique;
+    in property <int> graphics-oblique-view: -1;
+    in property <int> graphics-oblique-slice-count;
+    in property <int> graphics-oblique-slice-index;
+    in property <string> graphics-tilt-right;
+    in property <string> graphics-tilt-down;
+    in property <bool> graphics-snap-enabled;
+    in property <string> graphics-snap-tooltip;
+    callback graphics-oblique-toggled();
+    callback graphics-snap-to-beam();
+    callback graphics-tilt-set(int, string);
+    callback graphics-oblique-slice-moved(int);
+    // The 3D view and the Layers panel's 3D choices (SE-76): see
+    // `graphics-view.slint` and `viewport-3d.slint`.
+    in property <Scene3dView> graphics-three-d;
+    in property <Layers3dSection> graphics-layers-3d;
+    callback graphics-three-d-pointer(kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback graphics-three-d-scrolled(x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback graphics-three-d-double-clicked(x: length, y: length);
+    callback graphics-three-d-pinched(x: length, y: length, factor: float);
+    callback graphics-three-d-left();
+    callback graphics-three-d-key(text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    callback graphics-three-d-command(int);
+    callback graphics-three-d-help(bool);
+    callback graphics-surfaces-toggled();
+    callback graphics-surface-level(int);
+    callback graphics-plan-beams-toggled();
+    callback graphics-plan-outlines-toggled();
+    // The Plan section's control-point stepper (SE-77): see
+    // `graphics-view.slint`.
+    in property <ControlPointStepper> graphics-control-point;
+    callback graphics-control-point-step(bool);
+    // Brings the Layers panel's control-point stepper into view: called
+    // when a beam is selected.
+    public function graphics-reveal-control-point() {
+        graphics.reveal-control-point();
+    }
     in property <string> compliance-check-text;
     in property <string> compliance-edition;
     in property <string> compliance-scope-text;
@@ -1577,7 +1670,10 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Beam's-Eye View";
                 shortcut: @keys(Control + "3");
-                enabled: false;
+                enabled: root.beams-eye-available;
+                activated => {
+                    root.open-beams-eye();
+                }
             }
             MenuItem {
                 title: "Compliance";
@@ -1928,6 +2024,14 @@ export component AppWindow inherits Window {
                             }
 
                             ViewTab {
+                                text: "Beam's-eye view";
+                                active: false;
+                                clicked => {
+                                    root.open-beams-eye();
+                                }
+                            }
+
+                            ViewTab {
                                 text: "Compliance";
                                 active: false;
                                 clicked => {
@@ -2077,6 +2181,9 @@ export component AppWindow inherits Window {
                                             row-context-delete(index) => {
                                                 root.tag-row-context-delete(index);
                                             }
+                                            row-context-beams-eye(index) => {
+                                                root.tag-row-context-beams-eye(index);
+                                            }
                                         }
 
                                         // A search with no matches (3.3) says so in place of
@@ -2194,6 +2301,9 @@ export component AppWindow inherits Window {
                                 }
                                 row-toggled(index) => {
                                     root.plan-row-toggled(index);
+                                }
+                                row-beams-eye(index) => {
+                                    root.plan-row-beams-eye(index);
                                 }
                                 scale-mu-clicked => {
                                     root.scale-mu-requested();
@@ -2359,6 +2469,9 @@ export component AppWindow inherits Window {
                     root.graph-active = true;
                     root.main-view = MainView.tags;
                 }
+                beams-eye-tab => {
+                    root.open-beams-eye();
+                }
                 choose-scope(index) => {
                     root.compliance-choose-scope(index);
                 }
@@ -2396,6 +2509,7 @@ export component AppWindow inherits Window {
                 message: root.graphics-message;
                 native-shown: root.graphics-native-shown;
                 native-image: root.graphics-native-image;
+                native-overlay: root.graphics-native-overlay;
                 native-title: root.graphics-native-title;
                 position-text: root.graphics-position-text;
                 window-text: root.graphics-window-text;
@@ -2419,6 +2533,8 @@ export component AppWindow inherits Window {
                 window-from-file: root.graphics-window-from-file;
                 coronal-image: root.graphics-coronal-image;
                 sagittal-image: root.graphics-sagittal-image;
+                coronal-overlay: root.graphics-coronal-overlay;
+                sagittal-overlay: root.graphics-sagittal-overlay;
                 coronal-title: root.graphics-coronal-title;
                 sagittal-title: root.graphics-sagittal-title;
                 coronal-position: root.graphics-coronal-position;
@@ -2465,6 +2581,7 @@ export component AppWindow inherits Window {
                 frame-text: root.graphics-frame-text;
                 frame-mismatch: root.graphics-frame-mismatch;
                 dimmed: root.graphics-dimmed;
+                resizing: root.graphics-resizing;
                 linked: root.graphics-linked;
                 linked-rows: root.graphics-linked-rows;
                 linked-edit(index, text) => {
@@ -2472,6 +2589,84 @@ export component AppWindow inherits Window {
                 }
                 open-in-tags => {
                     root.graphics-open-in-tags();
+                }
+                beams: root.graphics-beams;
+                beams-shown: root.graphics-beams-shown;
+                beams-enabled: root.graphics-beams-enabled;
+                beams-toggled => {
+                    root.graphics-beams-toggled();
+                }
+                beam-toggled(index) => {
+                    root.graphics-beam-toggled(index);
+                }
+                beam-chosen(index) => {
+                    root.graphics-beam-chosen(index);
+                }
+                oblique-enabled: root.graphics-oblique-enabled;
+                oblique: root.graphics-oblique;
+                oblique-view: root.graphics-oblique-view;
+                oblique-slice-count: root.graphics-oblique-slice-count;
+                oblique-slice-index: root.graphics-oblique-slice-index;
+                tilt-right: root.graphics-tilt-right;
+                tilt-down: root.graphics-tilt-down;
+                snap-enabled: root.graphics-snap-enabled;
+                snap-tooltip: root.graphics-snap-tooltip;
+                oblique-toggled => {
+                    root.graphics-oblique-toggled();
+                }
+                snap-to-beam => {
+                    root.graphics-snap-to-beam();
+                }
+                tilt-set(axis, text) => {
+                    root.graphics-tilt-set(axis, text);
+                }
+                oblique-slice-moved(index) => {
+                    root.graphics-oblique-slice-moved(index);
+                }
+                three-d: root.graphics-three-d;
+                layers-3d: root.graphics-layers-3d;
+                three-d-pointer(kind, button, x, y, shift, control, alt, meta, touch) => {
+                    root.graphics-three-d-pointer(kind, button, x, y, shift, control, alt, meta, touch);
+                }
+                three-d-scrolled(x, y, dx, dy, shift, control, meta) => {
+                    root.graphics-three-d-scrolled(x, y, dx, dy, shift, control, meta);
+                }
+                three-d-double-clicked(x, y) => {
+                    root.graphics-three-d-double-clicked(x, y);
+                }
+                three-d-pinched(x, y, factor) => {
+                    root.graphics-three-d-pinched(x, y, factor);
+                }
+                three-d-left => {
+                    root.graphics-three-d-left();
+                }
+                three-d-key(text, shift, control, alt, meta) => {
+                    return root.graphics-three-d-key(text, shift, control, alt, meta);
+                }
+                three-d-command(index) => {
+                    root.graphics-three-d-command(index);
+                }
+                three-d-help(touch) => {
+                    root.graphics-three-d-help(touch);
+                }
+                surfaces-toggled => {
+                    root.graphics-surfaces-toggled();
+                }
+                surface-level(index) => {
+                    root.graphics-surface-level(index);
+                }
+                plan-beams-toggled => {
+                    root.graphics-plan-beams-toggled();
+                }
+                plan-outlines-toggled => {
+                    root.graphics-plan-outlines-toggled();
+                }
+                plan-beams-eye => {
+                    root.graphics-plan-beams-eye();
+                }
+                control-point: root.graphics-control-point;
+                control-point-step(next) => {
+                    root.graphics-control-point-step(next);
                 }
                 choose-stack(index) => {
                     root.graphics-choose-stack(index);
@@ -2555,8 +2750,74 @@ export component AppWindow inherits Window {
                 compliance-tab => {
                     root.open-compliance();
                 }
+                beams-eye-tab => {
+                    root.open-beams-eye();
+                }
                 choose-series(index) => {
                     root.graphics-choose-series(index);
+                }
+            }
+
+            bev-panel := BevViewPanel {
+                width: parent.width;
+                height: parent.height;
+                visible: root.main-view == MainView.beams-eye;
+                data: root.bev;
+                graph-open: root.graph-open;
+                resizing: root.graphics-resizing;
+                tags-tab => {
+                    root.graph-active = false;
+                    root.main-view = MainView.tags;
+                }
+                graph-tab => {
+                    root.graph-active = true;
+                    root.main-view = MainView.tags;
+                }
+                graphics-tab => {
+                    root.open-graphics();
+                }
+                compliance-tab => {
+                    root.open-compliance();
+                }
+                choose-beam(index) => {
+                    root.bev-choose-beam(index);
+                }
+                step(next) => {
+                    root.bev-step(next);
+                }
+                slide(index) => {
+                    root.bev-slide(index);
+                }
+                show-in-tags => {
+                    root.bev-show-in-tags();
+                }
+                open-pending => {
+                    // The pending changes are in the inspector, beside the
+                    // tag table.
+                    root.graph-active = false;
+                    root.main-view = MainView.tags;
+                    if root.inspector-collapsed {
+                        root.inspector-collapsed = false;
+                        root.layout-changed();
+                    }
+                }
+                resized => {
+                    root.bev-resized();
+                }
+                drr-preset(index) => {
+                    root.bev-drr-preset(index);
+                }
+                drr-contrast(value) => {
+                    root.bev-drr-contrast(value);
+                }
+                drr-brightness(value) => {
+                    root.bev-drr-brightness(value);
+                }
+                drr-range(min, max) => {
+                    root.bev-drr-range(min, max);
+                }
+                drr-show(on) => {
+                    root.bev-drr-show(on);
                 }
             }
         }

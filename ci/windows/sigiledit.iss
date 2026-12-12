@@ -18,8 +18,15 @@
 ;   IconFile   sigiledit.ico from tools/icon-gen
 ;   OutputDir  the folder to write the installer to
 ;
-; Signing happens outside Inno Setup, in the pipeline: the exe before this
-; script runs, the installer after.
+;   SignToolName  optional: the sign tool, passed to ISCC as
+;                 /S<SignToolName>=<command>, that signs the installer and
+;                 its uninstaller
+;
+; The pipeline signs sigiledit.exe before this script runs. On a signing
+; run it also passes a sign tool (ci/windows/prepare-sign-tool.ps1): Inno
+; Setup then signs the uninstaller, unins000.exe, as it builds it, and the
+; installer last, so Apps and features' uninstaller shows the publisher as
+; the installer does. Without one, as on a pull request, neither is signed.
 
 #ifndef Version
   #error Pass /DVersion and the other definitions: see ci/windows/build-installer.ps1
@@ -88,6 +95,15 @@ UninstallDisplayName={#AppName}
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
+#ifdef SignToolName
+SignTool={#SignToolName}
+SignedUninstaller=yes
+; Signing and timestamping are calls to Azure and to the timestamp server,
+; which fail with the network for a moment: a failed signing is tried
+; again, three times at most.
+SignToolRetryCount=3
+SignToolRetryDelay=5000
+#endif
 
 [Files]
 Source: "{#ExeFile}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion

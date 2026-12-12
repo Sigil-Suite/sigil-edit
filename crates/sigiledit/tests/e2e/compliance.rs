@@ -179,7 +179,8 @@ fn smoke_a_plan_that_breaks_a_rule_is_flagged_where_it_sits() {
     click(window, "Patient tree", "rtplan.dcm, 1 of 1");
 
     // Then the tag concerned, Study Date, shows a warning in the tag tree:
-    // a short label, the full rule and its PS3.3 source as the tooltip.
+    // a short label, and as the tooltip what is wrong, the rule and its
+    // PS3.5 source.
     let rows = tag_rows(window);
     let date = rows
         .iter()
@@ -187,7 +188,14 @@ fn smoke_a_plan_that_breaks_a_rule_is_flagged_where_it_sits() {
         .expect("the Study Date row");
     assert_eq!(date.issue_label, "VR");
     assert!(
-        date.issue_tooltip.starts_with("DICOM PS3.3 Table "),
+        date.issue_tooltip
+            .starts_with("\"2026-01-01\" is not a date in the form YYYYMMDD. "),
+        "{}",
+        date.issue_tooltip
+    );
+    assert!(
+        date.issue_tooltip
+            .ends_with(". DICOM PS3.5 2026c · 6.2, Table 6.2-1."),
         "{}",
         date.issue_tooltip
     );
@@ -215,11 +223,7 @@ fn smoke_a_plan_that_breaks_a_rule_is_flagged_where_it_sits() {
     assert_eq!(listed[at + 1].kind, TagRowKind::Card);
     let card = window.get_tag_card();
     assert!(card.compliance_warn);
-    assert!(
-        card.compliance.starts_with("DICOM PS3.3 Table "),
-        "{}",
-        card.compliance
-    );
+    assert_eq!(card.compliance, date.issue_tooltip);
     assert!(card.compliance.contains("Study Date"));
     assert!(card.compliance.contains("DA"));
     assert!(

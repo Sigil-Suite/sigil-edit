@@ -6,7 +6,8 @@
 //! SE-69b, SE-70): an open hand, closed while panning; a W/L cursor while
 //! the W/L tool is on or a window/level drag is under way; and over the
 //! crosshair, move over its centre and resize over one of its lines, across
-//! for the vertical line and up and down for the horizontal. The selection's
+//! for the vertical line and up and down for the horizontal; over an oblique
+//! view's tilt handle (11.3) and while dragging it, move. The selection's
 //! shape comes with the story that draws what can be selected.
 
 use super::input::{ActionKind, Axis, Target};
@@ -53,12 +54,14 @@ pub fn cursor_shape(tool_on: bool, drag: Option<ActionKind>, over: Target) -> Cu
         Target::CrosshairCentre => Some(CursorShape::Move),
         Target::CrosshairLine(Axis::Vertical) => Some(CursorShape::ResizeAcross),
         Target::CrosshairLine(Axis::Horizontal) => Some(CursorShape::ResizeUpDown),
+        Target::TiltHandle(_) => Some(CursorShape::Move),
         Target::Image => None,
     };
     match drag {
         Some(ActionKind::Pan) => CursorShape::HandClosed,
         Some(ActionKind::WindowLevel) => CursorShape::WindowLevel,
         Some(ActionKind::MoveCrosshair) => crosshair.unwrap_or(CursorShape::Move),
+        Some(ActionKind::Tilt) => CursorShape::Move,
         Some(_) if tool_on => CursorShape::WindowLevel,
         Some(_) => CursorShape::Hand,
         None => match crosshair {
@@ -133,6 +136,13 @@ mod tests {
         );
         assert_eq!(
             cursor_shape(false, Some(ActionKind::MoveCrosshair), Target::Image),
+            CursorShape::Move
+        );
+        // An oblique view's tilt handle: move, over it and dragging it.
+        let handle = Target::TiltHandle(Axis::Horizontal);
+        assert_eq!(cursor_shape(true, None, handle), CursorShape::Move);
+        assert_eq!(
+            cursor_shape(false, Some(ActionKind::Tilt), handle),
             CursorShape::Move
         );
         // A pan that started on the image keeps the closed hand over it.

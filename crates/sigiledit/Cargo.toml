@@ -63,6 +63,15 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+# Windows only: Slint's Skia renderer as well (BSD-3-Clause; on Windows it
+# draws through Direct3D 12), the default there (story 892): the app asks
+# for it unless no GPU had a Direct3D 12 adapter at its last look, and for
+# femtovg then (`src/windows_renderer.rs`). `SLINT_BACKEND=winit-femtovg`,
+# `winit-skia` or `winit-software` picks the renderer instead (bug 750). Its
+# build script downloads Skia's prebuilt binaries for the target from
+# GitHub, unless `SKIA_BINARIES_URL` names a copy (see the README). Kept out
+# of the macOS, Linux and web builds, which have no need of it.
+slint = { version = "1", features = ["renderer-skia"] }
 
 # The web build only (requirement 1.3; `src/web.rs`), each MIT OR
 # Apache-2.0 and already in Cargo.lock through Slint: the bindings to the

@@ -1,0 +1,1148 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The beam's-eye view (Beams eye view page; requirement 11.12, SE-78),
+// opened by View › Beam's-Eye View (Ctrl+3), its view tab, or a beam in
+// the tag tree, the RTPLAN view or the 3D view. It fills the space between
+// the menu bar and the status bar, as the Graphics tab does. From top to
+// bottom: the view header, 48 px on `panel` with a `line` bottom border,
+// holding the view tabs, a divider and the beam selector, one segment per
+// beam of the plan labelled *number · name*, the chosen one on `accentbg`
+// in `accent`; then the body, in columns that never wrap: the viewport,
+// which fills the width left and is never under 360 px, and the 320 px
+// side panel on `panel` with a `line` left border.
+//
+// The viewport is black in both themes (1.12). Rust draws its picture
+// (`src/graphics/bev.rs`): the MLC's leaves as bars from both sides, the
+// projected structures in their colours, the jaws as a dashed rectangle
+// in the warn colour and the isocentre crosshair in the accent with its
+// ticks. Over it, in fixed light colours: at the top left the gantry,
+// collimator and couch angles in IBM Plex Mono (a value with a pending
+// edit in #F2B36B) and, muted, the source-axis distance and the ticks'
+// spacing, and under them, when no patient position was found, that the
+// beam is drawn head first supine; at the bottom left the legend, one entry per structure drawn
+// and the dashed *Jaws*. With nothing to draw, the viewport says why in
+// one plain line; on a series of another Frame of Reference it is dimmed.
+//
+// The side panel: *CONTROL POINT*, the control point shown, large and
+// mono, *of N*, a slider from 1 to the last, *Previous control point* and
+// *Next control point*, the read-outs *Cum. MU weight*, *Jaw X*, *Jaw Y*
+// and *Open leaves*, the link *Show control point N in tag tree*, and,
+// when the chosen beam has a pending edit, the note in the warn colours,
+// whose *review in pending changes* opens the pending changes. Nothing in
+// the view edits the plan.
+//
+// The DRR (requirement 11.13, SE-79; `src/graphics/drr.rs`): with *Show DRR
+// background* on, Rust's ray-cast DRR lies under the picture, scaled to the
+// viewport, and the picture is drawn clear over it. The side panel's *DRR*
+// section, under the read-outs and above the pending note: the presets
+// *Bone*, *Soft tissue* and *Both* as segments, one always chosen;
+// *Contrast* and *Brightness* sliders; *HU range*, two mono fields joined by
+// *to*, taken on Enter or when left, with why not under them; and the *Show
+// DRR background* checkbox, disabled with the reason under it when the DRR
+// cannot run. A DRR that was asked for and could not be drawn says why
+// there too, and one drawn through a series that is not the plan's CT says
+// so. The header shows the measured redraw rate at its far right,
+// mono and muted, *DRR 14 fps*. The side panel scrolls when it is taller
+// than the window.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { ViewTab } from "reference-graph.slint";
+import { CheckBox } from "find-view.slint";
+
+// One segment of the beam selector.
+export struct BevBeam {
+    label: string,
+    chosen: bool,
+}
+
+// One entry of the legend: a structure in its colour, or the dashed
+// *Jaws*.
+export struct BevLegend {
+    label: string,
+    color: color,
+    dashed: bool,
+}
+
+// What the beam's-eye view shows, as Rust sets it.
+export struct BevView {
+    // Why nothing is drawn; empty when the picture is drawn.
+    message: string,
+    // Whether the plan does not share the series' Frame of Reference: the
+    // viewport is dimmed.
+    dimmed: bool,
+    image: image,
+    beams: [BevBeam],
+    // The overlay's first line: each angle's value, and whether it has a
+    // pending edit.
+    gantry: string,
+    collimator: string,
+    couch: string,
+    gantry-pending: bool,
+    collimator-pending: bool,
+    couch-pending: bool,
+    // The overlay's second line: *SAD 1000 mm · ticks 1 cm at isocenter*.
+    scale: string,
+    // The overlay's third line, when the beam is drawn head first supine
+    // because neither the plan nor its image series gives a patient
+    // position; empty otherwise.
+    position-note: string,
+    legend: [BevLegend],
+    // The control point: its number from 1, *of N*, the slider's place
+    // from 0 and its last, and whether each way steps.
+    point: string,
+    count: string,
+    index: int,
+    last: int,
+    stepper: bool,
+    can-previous: bool,
+    can-next: bool,
+    weight: string,
+    jaw-x: string,
+    jaw-y: string,
+    open-leaves: string,
+    // *Show control point N in tag tree*; empty with no control point.
+    tag-link: string,
+    // The pending-edit note, its text before the link; empty with none.
+    pending: string,
+    // The DRR: its image, laid under the picture while `drr-shown`.
+    drr-image: image,
+    drr-shown: bool,
+    // The header's *DRR 14 fps*, or *DRR – fps*.
+    drr-rate: string,
+    // The preset chosen: 0 Bone, 1 Soft tissue, 2 Both.
+    drr-preset: int,
+    // *Contrast* and *Brightness*, 0 to 100.
+    drr-contrast: float,
+    drr-brightness: float,
+    // The HU fields' values, and why the last text was not taken.
+    drr-min: string,
+    drr-max: string,
+    drr-error: string,
+    // *Show DRR background*, whether it can be ticked, and why not, or why
+    // the DRR asked for was not drawn.
+    drr-show: bool,
+    drr-enabled: bool,
+    drr-reason: string,
+    // While the DRR is drawn through a series that is not the plan's CT:
+    // that it is; empty otherwise.
+    drr-note: string,
+}
+
+// A beam selector segment: plain click chooses it.
+component BeamSegment inherits Rectangle {
+    in property <BevBeam> data;
+    callback clicked();
+
+    min-width: label.preferred-width + 20px;
+    background: root.data.chosen ? Tokens.accentbg : touch.has-hover ? Tokens.bg : transparent;
+    accessible-role: button;
+    accessible-label: root.data.label;
+    accessible-checkable: true;
+    accessible-checked: root.data.chosen;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.data.label;
+        color: root.data.chosen ? Tokens.accent : Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The side panel's square step buttons, ‹ and ›.
+component StepButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled;
+    callback clicked();
+
+    width: 32px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    background: touch.has-hover && root.enabled ? Tokens.bg : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: Tokens.fg;
+        font-size: Tokens.title-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The control-point slider: the track, the part done and the thumb, in
+// the accent. Dragging or clicking it picks a control point.
+component PointSlider inherits Rectangle {
+    in property <int> index;
+    in property <int> last;
+    in property <bool> enabled;
+    callback moved(int);
+
+    height: 20px;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: slider;
+    accessible-label: "Control point";
+    accessible-enabled: root.enabled;
+    accessible-value: root.index + 1;
+    accessible-value-minimum: 1;
+    accessible-value-maximum: root.last + 1;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        if root.enabled {
+            root.moved(min(root.index + 1, root.last));
+        }
+    }
+    accessible-action-decrement => {
+        if root.enabled {
+            root.moved(max(root.index - 1, 0));
+        }
+    }
+    accessible-action-set-value(value) => {
+        if root.enabled {
+            root.moved(clamp(value.to-float() - 1, 0, root.last));
+        }
+    }
+
+    function point-at(x: length) -> int {
+        return clamp(round((x - 8px) / max(1px, root.width - 16px) * root.last), 0, root.last);
+    }
+
+    property <length> thumb-x: 8px + (root.width - 16px) * (root.last > 0 ? root.index / root.last : 0);
+
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 16px;
+        height: 4px;
+        border-radius: 2px;
+        background: Tokens.line;
+    }
+
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-x - 8px;
+        height: 4px;
+        border-radius: 2px;
+        background: Tokens.accent;
+    }
+
+    Rectangle {
+        x: root.thumb-x - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Tokens.accent;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.moved(root.point-at(self.mouse-x));
+            }
+        }
+        moved => {
+            root.moved(root.point-at(self.mouse-x));
+        }
+    }
+}
+
+// A read-out row: a mono label and a mono value.
+component ReadoutRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    height: 21px;
+    spacing: 8px;
+    accessible-role: text;
+    accessible-label: root.label + " " + root.value;
+
+    Text {
+        width: 150px;
+        text: root.label;
+        color: Tokens.muted;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        color: Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// An underlined link in the accent (or `color`), a plain click.
+component LinkText inherits Text {
+    in property <color> link-color: Tokens.accent;
+    callback clicked();
+
+    color: root.link-color;
+    font-size: Tokens.small-size;
+    wrap: word-wrap;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        y: parent.height - 2px;
+        height: 1px;
+        background: root.link-color;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A side-panel section's heading, such as *CONTROL POINT* and *DRR*.
+component SectionHeading inherits Text {
+    color: Tokens.muted;
+    font-size: Tokens.heading-size;
+    font-weight: 600;
+    accessible-role: none;
+}
+
+// One segment of the DRR's presets: a plain click chooses it.
+component PresetSegment inherits Rectangle {
+    in property <string> text;
+    in property <bool> chosen;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    background: root.chosen ? Tokens.accentbg : touch.has-hover ? Tokens.bg : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Text {
+        text: root.text;
+        color: root.chosen ? Tokens.accent : Tokens.fg;
+        font-size: Tokens.small-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A slider from 0 to 100 in the accent, its accessible name `label`:
+// *Contrast* and *Brightness*. Dragging or clicking it sets its value.
+component ValueSlider inherits Rectangle {
+    in property <string> label;
+    in property <float> value;
+    callback moved(float);
+
+    height: 20px;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.value);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 1;
+    accessible-action-increment => {
+        root.moved(min(root.value + 5, 100));
+    }
+    accessible-action-decrement => {
+        root.moved(max(root.value - 5, 0));
+    }
+    accessible-action-set-value(value) => {
+        root.moved(clamp(value.to-float(), 0, 100));
+    }
+
+    function value-at(x: length) -> float {
+        return clamp(round((x - 8px) / max(1px, root.width - 16px) * 100), 0, 100);
+    }
+
+    property <length> thumb-x: 8px + (root.width - 16px) * clamp(root.value, 0, 100) / 100;
+
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 16px;
+        height: 4px;
+        border-radius: 2px;
+        background: Tokens.line;
+    }
+
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-x - 8px;
+        height: 4px;
+        border-radius: 2px;
+        background: Tokens.accent;
+    }
+
+    Rectangle {
+        x: root.thumb-x - self.width / 2;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Tokens.accent;
+    }
+
+    TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.moved(root.value-at(self.mouse-x));
+            }
+        }
+        moved => {
+            root.moved(root.value-at(self.mouse-x));
+        }
+    }
+}
+
+// A mono number field of the HU range, its accessible name `label`. Its
+// text is taken (`committed`) on Enter or when the field is left.
+component HuField inherits Rectangle {
+    in property <string> value;
+    in property <string> label;
+    in property <bool> invalid;
+    out property <string> text: input.text;
+    callback committed();
+
+    init => {
+        input.text = root.value;
+    }
+    changed value => {
+        input.text = root.value;
+    }
+
+    width: 72px;
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.invalid ? Tokens.err : (input.has-focus ? Tokens.accent : Tokens.line2);
+    background: Tokens.sunk;
+
+    input := TextInput {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        color: Tokens.fg;
+        selection-background-color: Tokens.accentbg;
+        selection-foreground-color: Tokens.fg;
+        font-family: Tokens.mono-font;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accessible-value: self.text;
+        accepted => {
+            root.committed();
+        }
+        changed has-focus => {
+            if !self.has-focus && self.text != root.value {
+                root.committed();
+            }
+        }
+    }
+}
+
+// One entry of the legend: a short bar in its colour, or dashed, then its
+// label.
+component LegendEntry inherits HorizontalLayout {
+    in property <BevLegend> data;
+
+    spacing: 6px;
+    accessible-role: text;
+    accessible-label: root.data.label;
+
+    VerticalLayout {
+        alignment: center;
+
+        if !root.data.dashed: Rectangle {
+            width: 12px;
+            height: 3px;
+            border-radius: 1px;
+            background: root.data.color;
+        }
+
+        if root.data.dashed: HorizontalLayout {
+            width: 12px;
+            height: 3px;
+            spacing: 2px;
+
+            Rectangle {
+                width: 5px;
+                background: root.data.color;
+            }
+
+            Rectangle {
+                width: 5px;
+                background: root.data.color;
+            }
+        }
+    }
+
+    Text {
+        text: root.data.label;
+        color: Tokens.viewport-text;
+        font-size: Tokens.small-size;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component BevViewPanel inherits Rectangle {
+    in property <BevView> data;
+    in property <bool> graph-open;
+    // While the window is resized, until the view is drawn at its new
+    // size: its pictures, of an older size, are shown fitted, not
+    // stretched (story 937).
+    in property <bool> resizing;
+
+    // The viewport's size: Rust draws its picture at it.
+    out property <length> view-width: viewport.width;
+    out property <length> view-height: viewport.height;
+
+    callback tags-tab();
+    callback graph-tab();
+    callback graphics-tab();
+    callback compliance-tab();
+    // The beam selector's segment `index`.
+    callback choose-beam(int);
+    // *Next control point* (`next`) or *Previous control point*.
+    callback step(next: bool);
+    // The slider picked control point `index`, from 0.
+    callback slide(int);
+    callback show-in-tags();
+    callback open-pending();
+    callback resized();
+    // The DRR's controls: preset segment `index`, the sliders' values, the
+    // HU fields' text (minimum, maximum), and *Show DRR background*.
+    callback drr-preset(int);
+    callback drr-contrast(float);
+    callback drr-brightness(float);
+    callback drr-range(string, string);
+    callback drr-show(bool);
+
+    changed view-width => {
+        root.resized();
+    }
+    changed view-height => {
+        root.resized();
+    }
+
+    background: Tokens.bg;
+    accessible-role: groupbox;
+    accessible-label: "Beam's-eye view";
+
+    VerticalLayout {
+        // The view header.
+        Rectangle {
+            height: 48px;
+            background: Tokens.panel;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 12px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    accessible-role: tab-list;
+                    accessible-label: "Views";
+
+                    ViewTab {
+                        text: "Tag tree";
+                        active: false;
+                        clicked => {
+                            root.tags-tab();
+                        }
+                    }
+
+                    if root.graph-open: ViewTab {
+                        text: "Reference graph";
+                        active: false;
+                        clicked => {
+                            root.graph-tab();
+                        }
+                    }
+
+                    ViewTab {
+                        text: "Graphics";
+                        active: false;
+                        clicked => {
+                            root.graphics-tab();
+                        }
+                    }
+
+                    ViewTab {
+                        text: "Beam's-eye view";
+                        active: true;
+                    }
+
+                    ViewTab {
+                        text: "Compliance";
+                        active: false;
+                        clicked => {
+                            root.compliance-tab();
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: 1px;
+                        height: 24px;
+                        background: Tokens.line;
+                    }
+                }
+
+                // The beam selector: clipped rather than wrapped when the
+                // plan has more beams than fit.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    clip: true;
+
+                    if root.data.beams.length > 0: Rectangle {
+                        x: 0;
+                        y: (parent.height - self.height) / 2;
+                        width: selector.preferred-width;
+                        height: 30px;
+                        border-width: 1px;
+                        border-color: Tokens.line;
+                        border-radius: 6px;
+                        clip: true;
+                        accessible-role: list;
+                        accessible-label: "Beam";
+
+                        selector := HorizontalLayout {
+                            for beam[index] in root.data.beams: BeamSegment {
+                                data: beam;
+                                clicked => {
+                                    root.choose-beam(index);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The DRR's measured redraw rate.
+                Text {
+                    text: root.data.drr-rate;
+                    color: Tokens.muted;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: text;
+                    accessible-label: "DRR redraw rate " + root.data.drr-rate;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.line;
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            viewport := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 360px;
+                background: Tokens.viewport-black;
+                clip: true;
+                accessible-role: image;
+                accessible-label: "Beam's-eye viewport";
+
+                if root.data.drr-shown: Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.data.drr-image;
+                    image-fit: root.resizing ? ImageFit.contain : ImageFit.fill;
+                    opacity: root.data.dimmed ? 0.45 : 1;
+                    accessible-role: none;
+                }
+
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.data.image;
+                    image-fit: root.resizing ? ImageFit.contain : ImageFit.fill;
+                    opacity: root.data.dimmed ? 0.45 : 1;
+                    accessible-role: none;
+                }
+
+                if root.data.message == "": VerticalLayout {
+                    x: 12px;
+                    y: 10px;
+                    width: parent.width - 24px;
+                    height: self.preferred-height;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        alignment: start;
+                        accessible-role: text;
+                        accessible-label: "Gantry " + root.data.gantry + " · Coll " + root.data.collimator + " · Couch " + root.data.couch;
+
+                        for part[index] in [
+                            { label: "Gantry ", value: root.data.gantry, pending: root.data.gantry-pending, tail: " · " },
+                            { label: "Coll ", value: root.data.collimator, pending: root.data.collimator-pending, tail: " · " },
+                            { label: "Couch ", value: root.data.couch, pending: root.data.couch-pending, tail: "" },
+                        ]: HorizontalLayout {
+                            Text {
+                                text: part.label;
+                                color: Tokens.viewport-text;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            Text {
+                                text: part.value;
+                                color: part.pending ? Tokens.viewport-chip-warning-text : Tokens.viewport-text;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            Text {
+                                text: part.tail;
+                                color: Tokens.viewport-text;
+                                font-family: Tokens.mono-font;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.data.scale;
+                        color: Tokens.viewport-muted;
+                        font-family: Tokens.mono-font;
+                        font-size: Tokens.small-size;
+                        accessible-role: text;
+                        accessible-label: root.data.scale;
+                    }
+
+                    if root.data.position-note != "": Text {
+                        text: root.data.position-note;
+                        color: Tokens.viewport-chip-warning-text;
+                        font-size: Tokens.small-size;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: root.data.position-note;
+                    }
+                }
+
+                if root.data.message == "": HorizontalLayout {
+                    x: 12px;
+                    y: parent.height - self.height - 10px;
+                    width: parent.width - 24px;
+                    height: 18px;
+                    alignment: start;
+                    spacing: 14px;
+                    accessible-role: list;
+                    accessible-label: "Legend";
+
+                    for entry in root.data.legend: LegendEntry {
+                        data: entry;
+                    }
+                }
+
+                if root.data.message != "": Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    text: root.data.message;
+                    color: Tokens.viewport-muted;
+                    font-size: Tokens.body-size;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: root.data.message;
+                }
+            }
+
+            // The side panel.
+            Rectangle {
+                width: 320px;
+                background: Tokens.panel;
+
+                Rectangle {
+                    x: 0;
+                    width: 1px;
+                    background: Tokens.line;
+                }
+
+                ScrollView {
+                    x: 1px;
+                    width: parent.width - 1px;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            spacing: 8px;
+                            accessible-role: groupbox;
+                            accessible-label: "Control point";
+
+                            SectionHeading {
+                                text: "CONTROL POINT";
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                accessible-role: text;
+                                accessible-label: root.data.point == "" ? "No control point" : "Control point " + root.data.point + " " + root.data.count;
+
+                                Text {
+                                    text: root.data.point == "" ? "—" : root.data.point;
+                                    color: Tokens.fg;
+                                    font-family: Tokens.mono-font;
+                                    font-size: 22px;
+                                    font-weight: 600;
+                                    vertical-alignment: bottom;
+                                    accessible-role: none;
+                                }
+
+                                VerticalLayout {
+                                    alignment: end;
+                                    padding-bottom: 3px;
+
+                                    Text {
+                                        text: root.data.count;
+                                        color: Tokens.muted;
+                                        font-size: Tokens.small-size;
+                                        accessible-role: none;
+                                    }
+                                }
+                            }
+
+                            PointSlider {
+                                index: root.data.index;
+                                last: root.data.last;
+                                enabled: root.data.stepper;
+                                moved(index) => {
+                                    root.slide(index);
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                StepButton {
+                                    text: "\u{2039}";
+                                    label: "Previous control point";
+                                    enabled: root.data.stepper && root.data.can-previous;
+                                    clicked => {
+                                        root.step(false);
+                                    }
+                                }
+
+                                StepButton {
+                                    text: "\u{203A}";
+                                    label: "Next control point";
+                                    enabled: root.data.stepper && root.data.can-next;
+                                    clicked => {
+                                        root.step(true);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                ReadoutRow {
+                                    label: "Cum. MU weight";
+                                    value: root.data.weight;
+                                }
+
+                                ReadoutRow {
+                                    label: "Jaw X";
+                                    value: root.data.jaw-x;
+                                }
+
+                                ReadoutRow {
+                                    label: "Jaw Y";
+                                    value: root.data.jaw-y;
+                                }
+
+                                ReadoutRow {
+                                    label: "Open leaves";
+                                    value: root.data.open-leaves;
+                                }
+                            }
+
+                            if root.data.tag-link != "": LinkText {
+                                text: root.data.tag-link;
+                                clicked => {
+                                    root.show-in-tags();
+                                }
+                            }
+                        }
+
+                        // The DRR (11.13, SE-79).
+                        VerticalLayout {
+                            padding-top: 10px;
+                            spacing: 8px;
+                            accessible-role: groupbox;
+                            accessible-label: "DRR";
+
+                            SectionHeading {
+                                text: "DRR";
+                            }
+
+                            Rectangle {
+                                height: 30px;
+                                border-width: 1px;
+                                border-color: Tokens.line;
+                                border-radius: 6px;
+                                clip: true;
+                                accessible-role: list;
+                                accessible-label: "DRR preset";
+
+                                HorizontalLayout {
+                                    for preset[index] in ["Bone", "Soft tissue", "Both"]: PresetSegment {
+                                        text: preset;
+                                        chosen: root.data.drr-preset == index;
+                                        clicked => {
+                                            root.drr-preset(index);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "Contrast";
+                                color: Tokens.fg;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            ValueSlider {
+                                label: "Contrast";
+                                value: root.data.drr-contrast;
+                                moved(value) => {
+                                    root.drr-contrast(value);
+                                }
+                            }
+
+                            Text {
+                                text: "Brightness";
+                                color: Tokens.fg;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            ValueSlider {
+                                label: "Brightness";
+                                value: root.data.drr-brightness;
+                                moved(value) => {
+                                    root.drr-brightness(value);
+                                }
+                            }
+
+                            Text {
+                                text: "HU range";
+                                color: Tokens.fg;
+                                font-size: Tokens.small-size;
+                                accessible-role: none;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                min-field := HuField {
+                                    label: "HU minimum";
+                                    value: root.data.drr-min;
+                                    invalid: root.data.drr-error != "";
+                                    committed => {
+                                        root.drr-range(min-field.text, max-field.text);
+                                    }
+                                }
+
+                                Text {
+                                    text: "to";
+                                    color: Tokens.muted;
+                                    font-size: Tokens.small-size;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+
+                                max-field := HuField {
+                                    label: "HU maximum";
+                                    value: root.data.drr-max;
+                                    invalid: root.data.drr-error != "";
+                                    committed => {
+                                        root.drr-range(min-field.text, max-field.text);
+                                    }
+                                }
+                            }
+
+                            if root.data.drr-error != "": Text {
+                                text: root.data.drr-error;
+                                color: Tokens.err;
+                                font-size: Tokens.small-size;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.data.drr-error;
+                            }
+
+                            Rectangle {
+                                height: 20px;
+                                opacity: root.data.drr-enabled ? 1 : 0.45;
+                                accessible-role: checkbox;
+                                accessible-label: "Show DRR background";
+                                accessible-checkable: true;
+                                accessible-checked: root.data.drr-show && root.data.drr-enabled;
+                                accessible-enabled: root.data.drr-enabled;
+                                accessible-action-default => {
+                                    if root.data.drr-enabled {
+                                        root.drr-show(!root.data.drr-show);
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    VerticalLayout {
+                                        alignment: center;
+
+                                        CheckBox {
+                                            checked: root.data.drr-show && root.data.drr-enabled;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Show DRR background";
+                                        color: Tokens.fg;
+                                        font-size: Tokens.small-size;
+                                        vertical-alignment: center;
+                                        accessible-role: none;
+                                    }
+                                }
+
+                                TouchArea {
+                                    enabled: root.data.drr-enabled;
+                                    clicked => {
+                                        root.drr-show(!root.data.drr-show);
+                                    }
+                                }
+                            }
+
+                            if root.data.drr-reason != "": Text {
+                                text: root.data.drr-reason;
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.data.drr-reason;
+                            }
+
+                            if root.data.drr-note != "": Text {
+                                text: root.data.drr-note;
+                                color: Tokens.muted;
+                                font-size: Tokens.small-size;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: root.data.drr-note;
+                            }
+                        }
+
+                        if root.data.pending != "": Rectangle {
+                            background: Tokens.warnbg2;
+                            border-width: 1px;
+                            border-color: Tokens.warnline;
+                            border-radius: 6px;
+                            accessible-role: groupbox;
+                            accessible-label: "Pending edit";
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: root.data.pending;
+                                    color: Tokens.warn;
+                                    font-size: Tokens.small-size;
+                                    wrap: word-wrap;
+                                    accessible-role: text;
+                                    accessible-label: root.data.pending;
+                                }
+
+                                LinkText {
+                                    text: "review in pending changes";
+                                    link-color: Tokens.warn;
+                                    clicked => {
+                                        root.open-pending();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

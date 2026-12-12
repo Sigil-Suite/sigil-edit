@@ -37,6 +37,11 @@ pub struct Launch {
     workspace: Rc<RefCell<Option<Session>>>,
     /// Paths to open once the workspace is open.
     waiting: Rc<RefCell<Vec<PathBuf>>>,
+    /// Told once the workspace's window has shown.
+    workspace_shown: Rc<RefCell<WorkspaceShown>>,
+    /// Why the workspace could not open after Accept and continue, if it
+    /// could not: the app then quits, and the start has failed.
+    failure: Rc<RefCell<Option<PlatformError>>>,
     // Reads the operating system's theme for the statement; it must live as
     // long as the statement does.
     _scheme: Option<SystemScheme>,
@@ -57,6 +62,14 @@ impl Launch {
             .map(|session| session.window().clone_strong())
     }
 
+    /// Why the workspace could not open after Accept and continue, which
+    /// ended the event loop, if it could not: taken, so asked once. A start
+    /// that ends so has failed, though its event loop ended without an
+    /// error.
+    pub fn take_failure(&self) -> Option<PlatformError> {
+        self.failure.borrow_mut().take()
+    }
+
     /// The workspace's session, once it is open.
     pub fn session(&self) -> std::cell::Ref<'_, Option<Session>> {
         self.workspace.borrow()
@@ -72,6 +85,24 @@ impl Launch {
         }
     }
 
+    /// Calls `then` once the workspace's window has shown: when [`show`]
+    /// shows it, or when the user accepts the statement; at once if it has
+    /// shown already. The windows' renderer makes its surface for each
+    /// window as it shows, so a start that shows the statement first has
+    /// not made the workspace's until then.
+    ///
+    /// [`show`]: Self::show
+    pub fn when_workspace_shows(&self, then: impl FnOnce() + 'static) {
+        let mut shown = self.workspace_shown.borrow_mut();
+        match &mut *shown {
+            WorkspaceShown::Waiting(waiting) => *waiting = Some(Box::new(then)),
+            WorkspaceShown::Shown => {
+                drop(shown);
+                then();
+            }
+        }
+    }
+
     /// Shows the workspace if it is open, and the statement otherwise. Once
     /// the workspace shows, it recovers a save that was interrupted, then
     /// offers any edits left in the recovery file.
@@ -81,11 +112,30 @@ impl Launch {
             if let Some(session) = self.workspace.borrow().as_ref() {
                 session.recover_at_launch();
             }
+            WorkspaceShown::tell(&self.workspace_shown);
             Ok(())
         } else if let Some(statement) = &self.statement {
             statement.show()
         } else {
             Ok(())
+        }
+    }
+}
+
+/// Whether the workspace's window has shown, and, until it has, what to
+/// call when it does.
+enum WorkspaceShown {
+    Waiting(Option<Box<dyn FnOnce()>>),
+    Shown,
+}
+
+impl WorkspaceShown {
+    /// Notes that the workspace has shown, and calls what was waiting for
+    /// it, the first time.
+    fn tell(shown: &RefCell<WorkspaceShown>) {
+        let waiting = std::mem::replace(&mut *shown.borrow_mut(), WorkspaceShown::Shown);
+        if let WorkspaceShown::Waiting(Some(then)) = waiting {
+            then();
         }
     }
 }
@@ -110,16 +160,27 @@ pub fn launch_with(
     opener: Opener,
     recovery: Option<RecoveryStore>,
 ) -> Result<Launch, PlatformError> {
-    let settings = SharedSettings::load(store);
-    let workspace = Rc::new(RefCell::new(None));
-    let waiting = Rc::new(RefCell::new(Vec::new()));
-    let build = move |settings: SharedSettings, opener: Opener| {
+    launch_building(store, opener, move |settings, opener| {
         let session = crate::build_session(settings, opener)?;
         if let Some(recovery) = &recovery {
             session.enable_recovery(recovery.clone());
         }
-        Ok::<_, PlatformError>(session)
-    };
+        Ok(session)
+    })
+}
+
+/// [`launch_with`], with `build` making the workspace's session: the tests
+/// give one that fails.
+fn launch_building(
+    store: Option<SettingsStore>,
+    opener: Opener,
+    build: impl Fn(SharedSettings, Opener) -> Result<Session, PlatformError> + 'static,
+) -> Result<Launch, PlatformError> {
+    let settings = SharedSettings::load(store);
+    let workspace = Rc::new(RefCell::new(None));
+    let waiting = Rc::new(RefCell::new(Vec::new()));
+    let workspace_shown = Rc::new(RefCell::new(WorkspaceShown::Waiting(None)));
+    let failure = Rc::new(RefCell::new(None));
 
     if !statement::needs_statement(settings.get().accepted_major, statement::current_major()) {
         *workspace.borrow_mut() = Some(build(settings, opener)?);
@@ -127,6 +188,8 @@ pub fn launch_with(
             statement: None,
             workspace,
             waiting,
+            workspace_shown,
+            failure,
             _scheme: None,
         });
     }
@@ -139,6 +202,8 @@ pub fn launch_with(
     let weak = window.as_weak();
     let opened = workspace.clone();
     let to_open = waiting.clone();
+    let told = workspace_shown.clone();
+    let failed = failure.clone();
     window.on_accept(move || {
         let Some(window) = weak.upgrade() else {
             return;
@@ -162,9 +227,11 @@ pub fn launch_with(
                 // Hidden only now that the workspace shows, so the event loop
                 // never runs out of windows.
                 let _ = window.hide();
+                WorkspaceShown::tell(&told);
             }
             Err(error) => {
                 eprintln!("SigilEdit could not open its workspace: {error}");
+                *failed.borrow_mut() = Some(error);
                 quit(&window);
             }
         }
@@ -187,6 +254,8 @@ pub fn launch_with(
         statement: Some(window),
         workspace,
         waiting,
+        workspace_shown,
+        failure,
         _scheme: Some(scheme),
     })
 }
@@ -303,6 +372,67 @@ mod tests {
         let window = statement(launch);
         checkbox(&window).invoke_accessible_default_action();
         accept_button(&window).invoke_accessible_default_action();
+    }
+
+    // Fourth review of PR 449: what waits for the workspace's window is
+    // called once it shows, not when the statement's does, as Skia's
+    // confirmation must count from the workspace's surface.
+    #[test]
+    fn what_waits_for_the_workspace_is_called_once_it_shows() {
+        let store = TempStore::new("workspace-shown");
+        if !BACKEND_READY.replace(true) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+        let launch = launch(Some(store.0.clone()), None).expect("the app launches");
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let counting = calls.clone();
+        launch.when_workspace_shows(move || counting.set(counting.get() + 1));
+        launch.show().expect("the statement shows");
+        assert_eq!(calls.get(), 0, "the statement only");
+        tick_and_accept(&launch);
+        assert!(launch.workspace().is_some());
+        assert_eq!(calls.get(), 1, "once the workspace shows");
+        // A later start, the statement accepted: at once, and once.
+        drop(launch);
+        let launch = super::launch(Some(store.0.clone()), None).expect("the app launches");
+        assert!(launch.statement().is_none());
+        let counting = calls.clone();
+        launch.when_workspace_shows(move || counting.set(counting.get() + 1));
+        assert_eq!(calls.get(), 1, "not before it shows");
+        launch.show().expect("the workspace shows");
+        launch.show().expect("again");
+        assert_eq!(calls.get(), 2);
+        let counting = calls.clone();
+        launch.when_workspace_shows(move || counting.set(counting.get() + 1));
+        assert_eq!(calls.get(), 3, "at once, once it has shown");
+    }
+
+    // Fifth review of PR 449: a workspace that cannot open after Accept
+    // and continue quits the app, and the start has failed: it keeps why,
+    // so the start does not end as a clean exit, which would confirm the
+    // renderer it chose.
+    #[test]
+    fn a_workspace_that_cannot_open_after_accepting_fails_the_start() {
+        let store = TempStore::new("workspace-fails");
+        if !BACKEND_READY.replace(true) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+        let launch = launch_building(Some(store.0.clone()), Opener::default(), |_, _| {
+            Err(PlatformError::Other("no surface".into()))
+        })
+        .expect("the app launches");
+        let shown = Rc::new(std::cell::Cell::new(false));
+        let told = shown.clone();
+        launch.when_workspace_shows(move || told.set(true));
+        launch.show().expect("the statement shows");
+        assert!(launch.take_failure().is_none(), "not before Accept");
+        tick_and_accept(&launch);
+        assert!(launch.workspace().is_none());
+        assert!(!shown.get(), "no workspace has shown");
+        assert!(!statement(&launch).window().is_visible(), "quit");
+        let failure = launch.take_failure().expect("the start failed");
+        assert!(failure.to_string().contains("no surface"), "{failure}");
+        assert!(launch.take_failure().is_none(), "taken");
     }
 
     #[test]

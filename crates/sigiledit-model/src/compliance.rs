@@ -20,9 +20,15 @@
 //! gives no place below it. At each place the attributes are the module
 //! rows the IOD defines there ([`sigiledit_standard::attributes_at`]), of
 //! the modules that count as for *Add missing attributes*: M modules, and C
-//! or U modules with an attribute in the file. Private tags, the File Meta
-//! Information, repeating tags and elements the IOD does not define at
-//! their place are not checked.
+//! or U modules with an attribute in the file. Private tags, repeating tags
+//! and elements the IOD does not define at their place are not checked.
+//!
+//! The File Meta Information (group 0002) is checked too, whatever the
+//! IOD: each of its elements with a text form gets the `vr` and `vm`
+//! checks, as defined by PS3.10 Table 7.1-1 (the table its rules' ids
+//! name, [`FILE_META_TABLE`]), in the default repertoire whatever the
+//! body's Specific Character Set. Its elements get no Type, enumerated or
+//! reference check.
 //!
 //! When several module rows define one tag at a place, the first row in IOD
 //! order with the strictest Type (1, then 2, then 1C or 2C, then 3)
@@ -37,6 +43,7 @@
 //! | `type1c`, `type2c` | as Type 1 or 2, where the coded condition holds | *Missing*, *Empty* |
 //! | `vr` | a value breaks its VR | *VR* |
 //! | `vm` | the number of values breaks the dictionary's VM | *VM* |
+//! | `vr`, `vm` in group 0002 | as `vr` and `vm`, for the File Meta Information | *VR*, *VM* |
 //! | `enumerated` | a value is not one of the enumerated values | *Not enumerated* |
 //! | `reference` | a reference of the reference map no open file resolves | *Broken reference* |
 //! | `charset` | Specific Character Set has an unknown term | *Unknown term* |
@@ -46,6 +53,24 @@
 //! are those Tools › Check References… follows ([`ReferenceIndex`]), so the
 //! two never disagree. Values are checked against their VR and VM only
 //! where they have a text form.
+//!
+//! # Messages
+//!
+//! Every finding's [`Finding::message`] says first what is wrong with this
+//! file's value, in plain words, then the rule it breaks, then the rule's
+//! source: *"1.2.840.010008" is a malformed UID: component 010008 starts
+//! with 0, and a component may start with 0 only if it is the single digit
+//! 0. Each value of SOP Instance UID in the SOP Common Module (PS3.3 Table
+//! C.12-1) must be a valid UI (Unique Identifier (UID)). DICOM PS3.5 2026c
+//! · 9.1.* A VR finding cites the section of PS3.5 that holds the rule
+//! broken ([`sigiledit_standard::vr::Reason::section`]): 9.1 for UI, 6.2.1
+//! for a person name's component groups, and Table 6.2-1 for the rest; the
+//! table that defines the attribute is named in the rule. A value that also
+//! holds a character the file's Specific Character Set cannot encode gets
+//! one VR finding naming both, citing the VR's section; one that only holds
+//! such a character cites 6.2. A *Not enumerated* finding names the values
+//! allowed. The compliance report's Section of a failed rule is its first
+//! finding's citation ([`report::ReportRow::section`]), so the two agree.
 //!
 //! # IHE-RO profiles
 //!
@@ -96,7 +121,8 @@ use crate::editing::has_text_form;
 use crate::missing::{counts, exact_tag};
 use crate::references::{ReferenceIndex, Resolved, TargetKind};
 use crate::tags::card::{
-    Link, Term, ValueState, element_state, iod_of, section_link, table_link, term_check, terms_at,
+    Link, Term, TermResult, ValueState, element_state, iod_of, ps10_table_link, ps35_link,
+    section_link, table_link, term_check, terms_at,
 };
 use crate::tags::path::{NodePath, Part};
 use crate::tags::rows::tag_text;
@@ -107,6 +133,14 @@ use tree::{Tree, element_text, split};
 
 /// (0008,0005) Specific Character Set.
 const SPECIFIC_CHARACTER_SET: u32 = 0x0008_0005;
+
+/// The PS3.10 table that defines the File Meta Information, and the table
+/// its rules' ids name.
+pub const FILE_META_TABLE: &str = "7.1-1";
+
+/// How many allowed values a *Not enumerated* finding names before it
+/// counts the rest.
+const NAMED_TERMS: usize = 8;
 
 /// The section of PS3.3 that lists the Specific Character Set terms.
 pub const CHARSET_SECTION: &str = "C.12.1.1.2";
@@ -272,11 +306,13 @@ pub struct Finding {
     /// *Not enumerated*, *Broken reference*, *Unknown term* or, for an
     /// IHE-RO profile rule, *Profile rule*.
     pub label: String,
-    /// The rule, its source and what is wrong: *DICOM PS3.3 Table C.7-5a:
-    /// Modality is Type 1 in the General Series Module: it must be present
-    /// with a value. It is missing.*
+    /// What is wrong, the rule broken and its source, in that order:
+    /// *Modality is missing. Modality is Type 1 in the General Series
+    /// Module: it must be present with a value. DICOM PS3.3 2026c · Table
+    /// C.7-5a.*
     pub message: String,
-    /// The rule's source: *PS3.3 2026c · Table C.7-5a*.
+    /// The source of the rule broken: *PS3.3 2026c · Table C.7-5a*, or for
+    /// a VR the section of PS3.5 that holds the rule, *PS3.5 2026c · 9.1*.
     pub citation: String,
     /// The source on dicom.nema.org.
     pub url: String,
@@ -626,6 +662,7 @@ impl Checker {
     fn file(&mut self, workspace: &Workspace, open: &OpenFile) -> Vec<RuleResult> {
         let mut out = Vec::new();
         self.charset(open, &mut out);
+        self.meta(open, &mut out);
         let file = &open.file;
         let Some((table, _)) = iod_of(file) else {
             return out;
@@ -685,9 +722,12 @@ impl Checker {
             Err(CharsetError::UnknownTerm(term)) => Outcome::Failed(vec![Finding {
                 rule: rule.id.clone(),
                 label: "Unknown term".to_owned(),
-                message: format!(
-                    "DICOM PS3.3 {CHARSET_SECTION}: {}. {term} is not one.",
-                    capitalized(&rule.text)
+                message: message(
+                    &format!(
+                        "Specific Character Set holds {term}, which is not one of its Defined Terms"
+                    ),
+                    &rule.text,
+                    &dicom_source(&rule.section),
                 ),
                 citation: rule.section.clone(),
                 url: rule.url.clone(),
@@ -751,10 +791,14 @@ impl Checker {
                     Outcome::Failed(vec![Finding {
                         rule: rule.id.clone(),
                         label: "Broken reference".to_owned(),
-                        message: format!(
-                            "{}. No open file has the {kind} {}.",
-                            message_start(&rule, &row.module),
-                            reference.uid
+                        message: message(
+                            &format!(
+                                "{} refers to the {kind} {}, which no open file has",
+                                attribute_name(attribute),
+                                reference.uid
+                            ),
+                            &rule.text,
+                            &dicom_source(&rule.section),
                         ),
                         citation: rule.section.clone(),
                         url: rule.url.clone(),
@@ -809,10 +853,232 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-/// *DICOM PS3.3 Table C.7-5a: Modality is Type 1 …*: the start of a
-/// finding's message, the rule's source and the rule.
-fn message_start(rule: &Rule, table: &str) -> String {
-    format!("DICOM PS3.3 Table {table}: {}", capitalized(&rule.text))
+/// `text` as a sentence of a message: capitalized, without its full stop.
+fn sentence(text: &str) -> String {
+    capitalized(text.trim().trim_end_matches('.'))
+}
+
+/// A finding's message, in the order a reader needs it: what is wrong with
+/// this file, the rule it breaks, and the rule's source. *Modality is
+/// missing. Modality is Type 1 in the RT Series Module: it must be present
+/// with a value. DICOM PS3.3 2026c · Table C.8-39.*
+fn message(problem: &str, rule: &str, source: &str) -> String {
+    format!(
+        "{}. {}. {}.",
+        sentence(problem),
+        sentence(rule),
+        source.trim().trim_end_matches('.')
+    )
+}
+
+/// A DICOM rule's source as a message ends with it: *DICOM PS3.3 2026c ·
+/// Table C.7-5a*.
+fn dicom_source(section: &str) -> String {
+    format!("DICOM {section}")
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The values allowed, as a *Not enumerated* finding names them: all of
+/// them, or the first [`NAMED_TERMS`] and how many more: *A, B and C*, or
+/// *A, B, C, D, E, F, G, H and 4 more (12 in all)*.
+fn allowed_text(allowed: &[String]) -> String {
+    if allowed.len() <= NAMED_TERMS {
+        return and_list(allowed);
+    }
+    format!(
+        "{} and {} more ({} in all)",
+        allowed[..NAMED_TERMS].join(", "),
+        allowed.len() - NAMED_TERMS,
+        allowed.len()
+    )
+}
+
+/// Where an attribute is defined, as its VR and VM rules name it.
+struct Defined<'a> {
+    /// The table its rules' ids name: the PS3.3 module table, or
+    /// [`FILE_META_TABLE`].
+    table: &'a str,
+    /// Where it is, as a rule's text names it: *the SOP Common Module*, *the
+    /// File Meta Information*.
+    within: String,
+    /// The table that defines it there, as a rule's text names it: *PS3.3
+    /// Table C.12-1*.
+    table_text: String,
+    /// The link to that table, the VM rule's source.
+    link: Link,
+}
+
+impl Checker {
+    /// The `vr` and `vm` rules of `text`, the value of the attribute `tag`
+    /// of VR `vr` at `path`, defined as `defined` says. The VR rule's source
+    /// is the section of PS3.5 that holds it; the VM rule's is the table
+    /// that defines the attribute. A value of the File Meta Information,
+    /// when `meta`, holds only the default repertoire, whatever `charset`.
+    /// Gives the dictionary's VM.
+    #[allow(clippy::too_many_arguments)]
+    fn vr_and_vm(
+        &mut self,
+        file: FileId,
+        defined: &Defined<'_>,
+        (tag, tags): (u32, &[u32]),
+        vr: &str,
+        text: &str,
+        path: &NodePath,
+        (meta, charset): (bool, &SpecificCharacterSet),
+        out: &mut Vec<RuleResult>,
+    ) -> Option<String> {
+        let pin = standard::pin();
+        let name = attribute_name(tag);
+        let failed = |rule: &Rule, label: &str, problem: &str, link: &Link| {
+            Outcome::Failed(vec![Finding {
+                rule: rule.id.clone(),
+                label: label.to_owned(),
+                message: message(problem, &rule.text, &dicom_source(&link.label)),
+                citation: link.label.clone(),
+                url: link.url.clone(),
+                place: Place::Element(path.clone()),
+            }])
+        };
+
+        // VR, each value; the count is the VM's.
+        let vr_name = standard::vr::rule(vr)
+            .map(|rule| format!(" ({})", rule.name))
+            .unwrap_or_default();
+        let vr_link = ps35_link(pin, if vr == "UI" { "9.1" } else { "6.2" });
+        let rule = self.rule(RuleId::new(CheckKind::Vr, defined.table, tags), |id| Rule {
+            id,
+            origin: Origin::Dicom,
+            check: CheckKind::Vr,
+            summary: format!("{name}, VR {vr}"),
+            text: format!(
+                "each value of {name} in {} ({}) must be a valid {vr}{vr_name}",
+                defined.within, defined.table_text
+            ),
+            section: vr_link.label.clone(),
+            url: vr_link.url.clone(),
+        });
+        let fault = match validate::vr_fault(vr, text) {
+            // The VR's fault, and a character the character set cannot hold
+            // beside it, in one finding citing the VR's section.
+            Some((problem, section)) => {
+                let problem = match validate::charset_fault(vr, charset, text, meta) {
+                    Some(reason) => format!("{problem}. {reason}"),
+                    None => problem,
+                };
+                Some((problem, ps35_link(pin, section)))
+            }
+            None => {
+                // A character the character set cannot hold.
+                let validity = if meta {
+                    validate::check_file_meta(vr, "1-n", text)
+                } else {
+                    validate::check(vr, "1-n", charset, text)
+                };
+                match validity {
+                    Validity::Valid(_) => None,
+                    Validity::Blocked(blocked) => Some((blocked.reason, vr_link.clone())),
+                }
+            }
+        };
+        let outcome = match fault {
+            None => Outcome::Passed,
+            Some((problem, link)) => failed(&rule, "VR", &problem, &link),
+        };
+        out.push(RuleResult {
+            file,
+            rule,
+            attribute: tag,
+            outcome,
+        });
+
+        // VM, when the dictionary gives one and there is a value.
+        let dictionary_vm = standard::element(tag).map(|entry| entry.vm.clone());
+        if let Some((vm_text, vm)) = dictionary_vm
+            .clone()
+            .and_then(|text| Vm::parse(&text).map(|vm| (text, vm)))
+        {
+            let rule = self.rule(RuleId::new(CheckKind::Vm, defined.table, tags), |id| Rule {
+                id,
+                origin: Origin::Dicom,
+                check: CheckKind::Vm,
+                summary: format!("{name}, VM {vm_text}"),
+                text: format!(
+                    "{name} in {} takes {} (VM {vm_text})",
+                    defined.within,
+                    vm_words(&vm)
+                ),
+                section: defined.link.label.clone(),
+                url: defined.link.url.clone(),
+            });
+            let count = split(vr, text).len();
+            let outcome = if count == 0 || vm.allows(count) {
+                Outcome::Passed
+            } else {
+                let values = if count == 1 { "value" } else { "values" };
+                failed(
+                    &rule,
+                    "VM",
+                    &format!("{name} has {count} {values}"),
+                    &defined.link,
+                )
+            };
+            out.push(RuleResult {
+                file,
+                rule,
+                attribute: tag,
+                outcome,
+            });
+        }
+        dictionary_vm
+    }
+
+    /// The `vr` and `vm` rules of each element of `open`'s File Meta
+    /// Information (group 0002) with a text form, defined by PS3.10 Table
+    /// 7.1-1, and in the default repertoire whatever the body's Specific
+    /// Character Set.
+    fn meta(&mut self, open: &OpenFile, out: &mut Vec<RuleResult>) {
+        let defined = Defined {
+            table: FILE_META_TABLE,
+            within: "the File Meta Information".to_owned(),
+            table_text: format!("PS3.10 Table {FILE_META_TABLE}"),
+            link: ps10_table_link(standard::pin(), FILE_META_TABLE),
+        };
+        let charset = SpecificCharacterSet::default();
+        for (index, element) in open.file.meta.elements.iter().enumerate() {
+            let tag = element.tag;
+            if tag >> 16 != 0x0002 {
+                continue;
+            }
+            let Some(vr) = element.vr.as_str() else {
+                continue;
+            };
+            if !has_text_form(vr) {
+                continue;
+            }
+            // The File Meta Information is always Explicit VR Little Endian.
+            let Some(text) = element_text(element, &charset, ByteOrder::Little) else {
+                continue;
+            };
+            self.vr_and_vm(
+                open.id,
+                &defined,
+                (tag, &[tag]),
+                vr,
+                &text,
+                &NodePath::top(Part::Meta, index, tag),
+                (true, &charset),
+                out,
+            );
+        }
+    }
 }
 
 /// Where an attribute was found at a place.
@@ -1028,10 +1294,15 @@ impl Walk<'_, '_> {
                 url: link.url,
             }
         });
+        let name = attribute_name(tag);
         let finding = |label: &str, state: &str, place: Place| Finding {
             rule: rule.id.clone(),
             label: label.to_owned(),
-            message: format!("{}. It is {state}.", message_start(&rule, table)),
+            message: message(
+                &format!("{name} is {state}"),
+                &rule.text,
+                &dicom_source(&rule.section),
+            ),
             citation: rule.section.clone(),
             url: rule.url.clone(),
             place,
@@ -1113,97 +1384,22 @@ impl Walk<'_, '_> {
         let values = split(vr, &text);
         let table = iod.module_table.as_str();
         let name = attribute_name(tag);
-        let module = module_name(iod);
-        let link = table_link(standard::pin(), table);
-        let make = |check: CheckKind, summary: String, text: String| {
-            let link = link.clone();
-            move |id| Rule {
-                id,
-                origin: Origin::Dicom,
-                check,
-                summary,
-                text,
-                section: link.label,
-                url: link.url,
-            }
+        let defined = Defined {
+            table,
+            within: format!("the {}", module_name(iod)),
+            table_text: format!("PS3.3 Table {table}"),
+            link: table_link(standard::pin(), table),
         };
-        let failed = |rule: &Rule, label: &str, detail: String, table: &str| {
-            Outcome::Failed(vec![Finding {
-                rule: rule.id.clone(),
-                label: label.to_owned(),
-                message: format!("{}. {}", message_start(rule, table), detail),
-                citation: rule.section.clone(),
-                url: rule.url.clone(),
-                place: Place::Element(path.clone()),
-            }])
-        };
-
-        // VR, each value; the count is the VM's.
-        let vr_name = standard::vr::rule(vr)
-            .map(|rule| format!(" ({})", rule.name))
-            .unwrap_or_default();
-        let rule = self.checker.rule(
-            RuleId::new(CheckKind::Vr, table, tags),
-            make(
-                CheckKind::Vr,
-                format!("{name}, VR {vr}"),
-                format!("each value of {name} in the {module} must be a valid {vr}{vr_name}"),
-            ),
+        let dictionary_vm = self.checker.vr_and_vm(
+            self.open.id,
+            &defined,
+            (tag, tags),
+            vr,
+            &text,
+            path,
+            (false, self.charset),
+            self.out,
         );
-        let outcome = match validate::check(vr, "1-n", self.charset, &text) {
-            Validity::Valid(_) => Outcome::Passed,
-            Validity::Blocked(blocked) => failed(
-                &rule,
-                "VR",
-                format!("{}.", blocked.reason.trim_end_matches('.')),
-                table,
-            ),
-        };
-        self.out.push(RuleResult {
-            file: self.open.id,
-            rule,
-            attribute: tag,
-            outcome,
-        });
-
-        // VM, when the dictionary gives one and there is a value.
-        let dictionary_vm = standard::element(tag).map(|entry| entry.vm.clone());
-        if let Some((vm_text, vm)) = dictionary_vm
-            .clone()
-            .and_then(|text| Vm::parse(&text).map(|vm| (text, vm)))
-        {
-            let rule = self.checker.rule(
-                RuleId::new(CheckKind::Vm, table, tags),
-                make(
-                    CheckKind::Vm,
-                    format!("{name}, VM {vm_text}"),
-                    format!(
-                        "{name} in the {module} takes {} (VM {vm_text})",
-                        vm_words(&vm)
-                    ),
-                ),
-            );
-            let count = values.len();
-            let outcome = if count == 0 || vm.allows(count) {
-                Outcome::Passed
-            } else {
-                failed(
-                    &rule,
-                    "VM",
-                    format!(
-                        "It has {count} {}.",
-                        if count == 1 { "value" } else { "values" }
-                    ),
-                    table,
-                )
-            };
-            self.out.push(RuleResult {
-                file: self.open.id,
-                rule,
-                attribute: tag,
-                outcome,
-            });
-        }
 
         // Enumerated values.
         if let Some((iod, location)) = enumerated {
@@ -1244,14 +1440,20 @@ impl Walk<'_, '_> {
                         .results
                         .iter()
                         .filter(|r| r.kind == ValueKind::Enumerated && !r.listed)
-                        .map(|r| r.text())
+                        .map(|r| not_enumerated(r, values.len(), &terms))
                         .collect();
-                    failed(
-                        &rule,
-                        "Not enumerated",
-                        format!("{}.", wrong.join("; ")),
-                        table,
-                    )
+                    Outcome::Failed(vec![Finding {
+                        rule: rule.id.clone(),
+                        label: "Not enumerated".to_owned(),
+                        message: message(
+                            &wrong.join("; "),
+                            &rule.text,
+                            &dicom_source(&rule.section),
+                        ),
+                        citation: rule.section.clone(),
+                        url: rule.url.clone(),
+                        place: Place::Element(path.clone()),
+                    }])
                 }
                 _ => Outcome::Passed,
             };
@@ -1262,6 +1464,35 @@ impl Walk<'_, '_> {
                 outcome,
             });
         }
+    }
+}
+
+/// What is wrong with one value that is not an Enumerated Value, among
+/// `count` values, and the values allowed in its place: *"X" is not an
+/// Enumerated Value; the values allowed are M, F and O*, or with several
+/// values *value 2 of 3, "X", is not …*.
+fn not_enumerated(result: &TermResult, count: usize, terms: &[Term]) -> String {
+    let allowed: Vec<String> = terms
+        .iter()
+        .filter(|t| t.kind == ValueKind::Enumerated)
+        .filter(|t| t.position == 0 || t.position == result.number)
+        .fold(Vec::new(), |mut allowed, t| {
+            if !allowed.contains(&t.value) {
+                allowed.push(t.value.clone());
+            }
+            allowed
+        });
+    let value = if count > 1 {
+        format!("value {} of {count}, \"{}\",", result.number, result.value)
+    } else {
+        format!("\"{}\"", result.value)
+    };
+    match allowed.as_slice() {
+        [only] => format!("{value} is not an Enumerated Value; the one value allowed is {only}"),
+        _ => format!(
+            "{value} is not an Enumerated Value; the values allowed are {}",
+            allowed_text(&allowed)
+        ),
     }
 }
 
@@ -1531,17 +1762,445 @@ mod tests {
                 "{}",
                 finding.message
             );
+            let part = if check == "vr" { "PS3.5" } else { "PS3.3" };
             assert!(
-                finding.message.starts_with("DICOM PS3.3 "),
-                "{}",
-                finding.message
-            );
-            assert!(
-                finding.citation.starts_with("PS3.3 2026c · "),
+                finding.citation.starts_with(&format!("{part} 2026c · ")),
                 "{}",
                 finding.citation
             );
         }
+    }
+
+    /// The rule of `finding` in `results`.
+    fn rule_of<'r>(results: &'r Results, finding: &Finding) -> &'r Rule {
+        &results
+            .all()
+            .find(|r| r.rule.id == finding.rule)
+            .expect("the finding's rule")
+            .rule
+    }
+
+    /// Asserts that `finding`'s message is `problem`, then its rule's text,
+    /// then the source it cites, in that order.
+    fn assert_problem_rule_source(results: &Results, finding: &Finding, problem: &str) {
+        let rule = rule_of(results, finding);
+        let expected = format!(
+            "{problem}. {}. DICOM {}.",
+            capitalized(&rule.text),
+            finding.citation
+        );
+        assert_eq!(finding.message, expected);
+    }
+
+    // @req-13.0 @unit: every DICOM finding's message says what is wrong,
+    // then the rule, then the source; a VR finding cites PS3.5 and names
+    // the PS3.3 table in its rule.
+    #[test]
+    fn each_finding_says_what_is_wrong_then_the_rule_then_the_source() {
+        type Change = Box<dyn FnOnce(&mut DicomFile)>;
+        let cases: Vec<(&str, Change, &str)> = vec![
+            (
+                "Missing",
+                Box::new(|f: &mut DicomFile| f.body.elements.retain(|e| e.tag != MODALITY)),
+                "Modality is missing",
+            ),
+            (
+                "Empty",
+                Box::new(|f: &mut DicomFile| set(f, MODALITY, b"")),
+                "Modality is empty",
+            ),
+            (
+                "Missing",
+                Box::new(|f: &mut DicomFile| {
+                    f.body.elements.retain(|e| e.tag != REFERRING_PHYSICIAN)
+                }),
+                "Referring Physician's Name is missing",
+            ),
+            (
+                "Missing",
+                Box::new(|f: &mut DicomFile| {
+                    beams(f)[0]
+                        .data_set
+                        .elements
+                        .retain(|e| e.tag != FINAL_WEIGHT)
+                }),
+                "Final Cumulative Meterset Weight is missing",
+            ),
+            (
+                "Empty",
+                Box::new(|f: &mut DicomFile| {
+                    let weight = beams(f)[0]
+                        .data_set
+                        .elements
+                        .iter_mut()
+                        .find(|e| e.tag == FINAL_WEIGHT)
+                        .unwrap();
+                    weight.value = Value::Bytes(Vec::new());
+                    weight.length = Length::Defined(0);
+                }),
+                "Final Cumulative Meterset Weight is empty",
+            ),
+            (
+                "VR",
+                Box::new(|f: &mut DicomFile| set(f, STUDY_DATE, b"20260431")),
+                "\"20260431\" is not a real date: day 31 of April is out of range, \
+                 as April has 30 days",
+            ),
+            (
+                "VM",
+                Box::new(|f: &mut DicomFile| set(f, STUDY_TIME, b"120000\\130000 ")),
+                "Study Time has 2 values",
+            ),
+            (
+                "Not enumerated",
+                Box::new(|f: &mut DicomFile| set(f, PATIENTS_SEX, b"X ")),
+                "\"X\" is not an Enumerated Value; the values allowed are M, F and O",
+            ),
+            (
+                "Unknown term",
+                Box::new(|f: &mut DicomFile| set(f, 0x0008_0005, b"ISO_IR 999")),
+                "Specific Character Set holds ISO_IR 999, which is not one of its Defined Terms",
+            ),
+        ];
+        for (label, change, problem) in cases {
+            let workspace = plan_with(change);
+            let results = check(&workspace, &CheckOptions::default());
+            let found = findings(&results, PLAN);
+            assert_eq!(found.len(), 1, "{label}: {found:#?}");
+            let finding = found[0];
+            assert_eq!(finding.label, label);
+            assert_problem_rule_source(&results, finding, problem);
+        }
+        // The plan's structure set is not open: a broken reference.
+        let workspace = workspace(vec![corpus_file("good/rtplan.dcm")]);
+        let results = check(&workspace, &CheckOptions::default());
+        let finding = findings(&results, PLAN)[0];
+        assert_eq!(finding.label, "Broken reference");
+        let uid = &ReferenceIndex::build(&workspace).broken(&workspace)[0].missing[0].uid;
+        assert_problem_rule_source(
+            &results,
+            finding,
+            &format!(
+                "Referenced SOP Instance UID refers to the SOP Instance UID {uid}, \
+                 which no open file has"
+            ),
+        );
+    }
+
+    /// The SOP Instance UID of the CT file the work item started from: four
+    /// components with a leading zero.
+    const LEADING_ZEROS: &str = "1.3.6.1.4.1.25111.0023.20160219.144712.00.1.00.0001";
+    const SOP_INSTANCE_UID: u32 = 0x0008_0018;
+    const MEDIA_STORAGE_SOP_INSTANCE_UID: u32 = 0x0002_0003;
+
+    // @req-13.0 @unit: a malformed SOP Instance UID names each component
+    // with a leading zero and cites PS3.5 9.1, with the SOP Common Module's
+    // table named in the rule.
+    #[test]
+    fn a_malformed_uid_names_its_components_and_cites_ps3_5() {
+        let workspace = plan_with(|f| set(f, SOP_INSTANCE_UID, LEADING_ZEROS.as_bytes()));
+        let results = check(&workspace, &CheckOptions::default());
+        let finding = *findings(&results, PLAN)
+            .iter()
+            .find(|f| f.label == "VR")
+            .expect("the VR finding");
+        assert_eq!(element_tag(&finding.place), SOP_INSTANCE_UID);
+        assert_problem_rule_source(
+            &results,
+            finding,
+            &format!(
+                "\"{LEADING_ZEROS}\" is a malformed UID: components 0023, 00, 00 and 0001 \
+                 start with 0, and a component may start with 0 only if it is the single digit 0"
+            ),
+        );
+        assert_eq!(finding.citation, "PS3.5 2026c · 9.1");
+        assert!(
+            finding.url.ends_with("/output/html/part05.html#sect_9.1"),
+            "{}",
+            finding.url
+        );
+        let rule = rule_of(&results, finding);
+        assert_eq!(
+            rule.text,
+            "each value of SOP Instance UID in the SOP Common Module (PS3.3 Table C.12-1) \
+             must be a valid UI (Unique Identifier (UID))"
+        );
+        assert_eq!(
+            (rule.section.as_str(), rule.url.as_str()),
+            (finding.citation.as_str(), finding.url.as_str())
+        );
+        assert_eq!(rule.id.as_str(), "dicom:vr:C.12-1|(0008,0018)");
+    }
+
+    // @req-13.0 @unit: a VR finding of any other VR cites Table 6.2-1,
+    // and a person name's component groups section 6.2.1.
+    #[test]
+    fn other_vr_findings_cite_table_6_2_1_or_section_6_2_1() {
+        let finding = one(&plan_with(|f| set(f, STUDY_DATE, b"2026-01-01")));
+        assert_eq!(finding.citation, "PS3.5 2026c · 6.2, Table 6.2-1");
+        assert!(
+            finding.url.ends_with("part05.html#table_6.2-1"),
+            "{}",
+            finding.url
+        );
+        assert!(
+            finding
+                .message
+                .ends_with(". DICOM PS3.5 2026c · 6.2, Table 6.2-1.")
+        );
+        let finding = one(&plan_with(|f| set(f, REFERRING_PHYSICIAN, b"A=B=C=D ")));
+        assert_eq!(finding.label, "VR");
+        assert_eq!(finding.citation, "PS3.5 2026c · 6.2.1");
+        assert!(
+            finding.url.ends_with("part05.html#sect_6.2.1"),
+            "{}",
+            finding.url
+        );
+    }
+
+    // @req-13.0 @unit: a value that breaks its VR and holds a character the
+    // file's Specific Character Set cannot encode gets one finding naming
+    // both, citing the VR's section; either alone gives one finding as
+    // before.
+    #[test]
+    fn a_vr_fault_keeps_the_character_set_reason_beside_it() {
+        // Without (0008,0005), the default repertoire, which cannot hold é.
+        let name = |text: &'static str| {
+            plan_with(move |f| {
+                f.body.elements.retain(|e| e.tag != SPECIFIC_CHARACTER_SET);
+                set(f, REFERRING_PHYSICIAN, text.as_bytes());
+            })
+        };
+        let charset = "This file's character set is the default repertoire (ASCII), \
+                       which can't store é";
+        let groups = "has 4 component groups, more than the three a name may have, \
+                      separated by \"=\"";
+
+        // Both: one finding, the VR's problem then the character set's,
+        // citing the VR's section.
+        let workspace = name("A=B=C=Dé ");
+        let results = check(&workspace, &CheckOptions::default());
+        let found = findings(&results, PLAN);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let both = found[0];
+        assert_eq!(both.label, "VR");
+        assert_eq!(element_tag(&both.place), REFERRING_PHYSICIAN);
+        assert_eq!(both.citation, "PS3.5 2026c · 6.2.1");
+        assert_problem_rule_source(&results, both, &format!("\"A=B=C=Dé\" {groups}. {charset}"));
+
+        // The VR's fault alone, as before.
+        let workspace = name("A=B=C=D ");
+        let results = check(&workspace, &CheckOptions::default());
+        let vr = one(&workspace);
+        assert_eq!(vr.citation, "PS3.5 2026c · 6.2.1");
+        assert_problem_rule_source(&results, &vr, &format!("\"A=B=C=D\" {groups}"));
+
+        // The character set's alone, as before: cited to 6.2.
+        let workspace = name("Dé^A ");
+        let results = check(&workspace, &CheckOptions::default());
+        let unencodable = one(&workspace);
+        assert_eq!(unencodable.label, "VR");
+        assert_eq!(unencodable.citation, "PS3.5 2026c · 6.2, Table 6.2-1");
+        assert_problem_rule_source(&results, &unencodable, charset);
+
+        // In the File Meta Information too, which holds only the default
+        // repertoire.
+        let workspace = plan_with(|f| {
+            set_meta(
+                f,
+                IMPLEMENTATION_VERSION_NAME,
+                "VERSION-NAME-ABCDé ".as_bytes(),
+            )
+        });
+        let results = check(&workspace, &CheckOptions::default());
+        let path = meta_path(&workspace, IMPLEMENTATION_VERSION_NAME);
+        let at = results.findings_at(PLAN, &path);
+        assert_eq!(at.len(), 1, "{at:#?}");
+        let problem = at[0].message.split(". ").take(2).collect::<Vec<_>>();
+        assert!(
+            problem[0].starts_with("\"VERSION-NAME-ABCDé\" is "),
+            "{problem:?}"
+        );
+        assert_eq!(
+            problem[1],
+            "File Meta Information holds only the default repertoire (ASCII), which can't store é"
+        );
+    }
+
+    const IMPLEMENTATION_VERSION_NAME: u32 = 0x0002_0013;
+
+    /// Sets the File Meta Information's `tag` to `text`.
+    fn set_meta(file: &mut DicomFile, tag: u32, text: &[u8]) {
+        let element = file
+            .meta
+            .elements
+            .iter_mut()
+            .find(|e| e.tag == tag)
+            .unwrap();
+        element.value = Value::Bytes(text.to_vec());
+        element.length = Length::Defined(text.len() as u32);
+    }
+
+    /// The path of the File Meta Information's `tag` in the plan.
+    fn meta_path(workspace: &Workspace, tag: u32) -> NodePath {
+        let meta = &workspace.get(PLAN).unwrap().file.meta;
+        let index = meta.elements.iter().position(|e| e.tag == tag).unwrap();
+        NodePath::top(Part::Meta, index, tag)
+    }
+
+    // @req-13.0 @unit: a malformed Media Storage SOP Instance UID gets the
+    // same VR warning as the SOP Instance UID beside it, at its File Meta
+    // Information element, defined by PS3.10 Table 7.1-1.
+    #[test]
+    fn a_malformed_media_storage_sop_instance_uid_is_found_in_the_file_meta_information() {
+        let workspace = plan_with(|f| {
+            set(f, SOP_INSTANCE_UID, LEADING_ZEROS.as_bytes());
+            set_meta(f, MEDIA_STORAGE_SOP_INSTANCE_UID, LEADING_ZEROS.as_bytes());
+        });
+        let results = check(&workspace, &CheckOptions::default());
+        let path = meta_path(&workspace, MEDIA_STORAGE_SOP_INSTANCE_UID);
+        let at = results.findings_at(PLAN, &path);
+        assert_eq!(at.len(), 1, "{at:#?}");
+        let meta = at[0];
+        assert_eq!(meta.label, "VR");
+        assert_eq!(meta.place, Place::Element(path.clone()));
+        assert_eq!(meta.citation, "PS3.5 2026c · 9.1");
+        let rule = rule_of(&results, meta);
+        assert_eq!(rule.id.as_str(), "dicom:vr:7.1-1|(0002,0003)");
+        assert_eq!(
+            rule.text,
+            "each value of Media Storage SOP Instance UID in the File Meta Information \
+             (PS3.10 Table 7.1-1) must be a valid UI (Unique Identifier (UID))"
+        );
+        // The same problem as the body's SOP Instance UID.
+        let body = *findings(&results, PLAN)
+            .iter()
+            .find(|f| element_tag(&f.place) == SOP_INSTANCE_UID)
+            .expect("the body's finding");
+        let problem = |f: &Finding| f.message.split(". ").next().unwrap().to_owned();
+        assert_eq!(problem(meta), problem(body));
+        assert!(problem(meta).contains("components 0023, 00, 00 and 0001 start with 0"));
+        // Counted with the body's, and in no sequence.
+        assert_eq!(results.file_issue_count(PLAN), 2);
+        // The VM rule cites PS3.10 Table 7.1-1.
+        let vm = results
+            .of_file(PLAN)
+            .find(|r| {
+                r.rule.check == CheckKind::Vm && r.attribute == MEDIA_STORAGE_SOP_INSTANCE_UID
+            })
+            .expect("the VM rule");
+        assert_eq!(vm.outcome, Outcome::Passed);
+        assert_eq!(vm.rule.section, "PS3.10 2026c · Table 7.1-1");
+        assert!(
+            vm.rule.url.ends_with("part10.html#table_7.1-1"),
+            "{}",
+            vm.rule.url
+        );
+        // Like the body's VR finding, it has no fix.
+        assert_eq!(fix_for(&workspace, PLAN, meta), None);
+        assert_eq!(fix_for(&workspace, PLAN, body), None);
+        // The report has its row, failed, and Go to tag lands on it.
+        let rows = report::rows(&results, &workspace, &[PLAN]);
+        let row = rows
+            .iter()
+            .find(|row| {
+                row.attribute == MEDIA_STORAGE_SOP_INSTANCE_UID && row.rule.check == CheckKind::Vr
+            })
+            .expect("the report row");
+        assert_eq!(row.verdict, Verdict::Failed);
+        assert_eq!(row.target(&workspace), Some(path.clone()));
+        // A rule it passes lands on its element too.
+        let vm = rows
+            .iter()
+            .find(|row| {
+                row.attribute == MEDIA_STORAGE_SOP_INSTANCE_UID && row.rule.check == CheckKind::Vm
+            })
+            .expect("the VM row");
+        assert_eq!(vm.verdict, Verdict::Passed);
+        assert_eq!(vm.target(&workspace), Some(path));
+    }
+
+    // @req-13.0 @unit: a valid File Meta Information passes its VR and VM
+    // rules, and gets no Type, enumerated or reference rule.
+    #[test]
+    fn a_valid_file_meta_information_passes_and_gets_only_vr_and_vm_rules() {
+        let workspace = plan_with(|_| {});
+        let results = check(&workspace, &CheckOptions::default());
+        let meta: Vec<&RuleResult> = results
+            .of_file(PLAN)
+            .filter(|r| r.attribute >> 16 == 0x0002)
+            .collect();
+        assert!(meta.iter().any(
+            |r| r.attribute == MEDIA_STORAGE_SOP_INSTANCE_UID && r.rule.check == CheckKind::Vr
+        ));
+        assert!(
+            meta.iter().all(|r| r.outcome == Outcome::Passed),
+            "{meta:#?}"
+        );
+        assert!(
+            meta.iter()
+                .all(|r| matches!(r.rule.check, CheckKind::Vr | CheckKind::Vm))
+        );
+        assert!(
+            meta.iter()
+                .all(|r| r.rule.id.as_str().contains(":7.1-1|(0002,"))
+        );
+        // A VM fault of the File Meta Information is found too.
+        let workspace = plan_with(|f| set_meta(f, 0x0002_0002, b"1.2.3\\1.2.4"));
+        let finding = one(&workspace);
+        assert_eq!(finding.label, "VM");
+        assert_eq!(
+            finding.place,
+            Place::Element(meta_path(&workspace, 0x0002_0002))
+        );
+        assert_eq!(finding.citation, "PS3.10 2026c · Table 7.1-1");
+        assert!(
+            finding
+                .message
+                .starts_with("Media Storage SOP Class UID has 2 values. "),
+            "{}",
+            finding.message
+        );
+    }
+
+    // @req-13.0 @unit: a value that is not an Enumerated Value names the
+    // values allowed for its position, all of them or the first several
+    // and a count.
+    #[test]
+    fn not_enumerated_names_the_values_allowed() {
+        let term = |value: &str, position: u32| Term {
+            value: value.to_owned(),
+            kind: ValueKind::Enumerated,
+            position,
+        };
+        let result = |value: &str, number: u32| TermResult {
+            value: value.to_owned(),
+            kind: ValueKind::Enumerated,
+            listed: false,
+            number,
+        };
+        let terms = [term("M", 0), term("F", 0), term("O", 0)];
+        assert_eq!(
+            not_enumerated(&result("X", 1), 1, &terms),
+            "\"X\" is not an Enumerated Value; the values allowed are M, F and O"
+        );
+        let placed = [term("A", 1), term("B", 2), term("C", 2)];
+        assert_eq!(
+            not_enumerated(&result("X", 2), 3, &placed),
+            "value 2 of 3, \"X\", is not an Enumerated Value; the values allowed are B and C"
+        );
+        assert_eq!(
+            not_enumerated(&result("X", 1), 3, &placed),
+            "value 1 of 3, \"X\", is not an Enumerated Value; the one value allowed is A"
+        );
+        let many: Vec<Term> = (1..=12).map(|n| term(&format!("T{n}"), 0)).collect();
+        assert_eq!(
+            not_enumerated(&result("X", 1), 1, &many),
+            "\"X\" is not an Enumerated Value; the values allowed are \
+             T1, T2, T3, T4, T5, T6, T7, T8 and 4 more (12 in all)"
+        );
+        let eight: Vec<String> = (1..=8).map(|n| format!("T{n}")).collect();
+        assert_eq!(allowed_text(&eight), "T1, T2, T3, T4, T5, T6, T7 and T8");
     }
 
     // @req-8.1 @unit: a missing Type 1 names the attribute and its module,
@@ -1567,7 +2226,11 @@ mod tests {
             "{}",
             modality.message
         );
-        assert!(modality.message.ends_with("It is missing."));
+        assert!(
+            modality.message.starts_with("Modality is missing. "),
+            "{}",
+            modality.message
+        );
         assert!(modality.rule.as_str().starts_with("dicom:type1:"));
         assert!(modality.rule.as_str().ends_with("|(0008,0060)"));
         for finding in missing {
@@ -1994,14 +2657,16 @@ mod tests {
         assert_eq!(finding.label, PROFILE_LABEL);
         assert_eq!(finding.citation, result.rule.section);
         assert!(
-            finding.message.starts_with("IHE-RO BRTO-II · RO TF-3 § "),
+            finding
+                .message
+                .starts_with("Not met: RT Plan Label is present with a value. "),
             "{}",
             finding.message
         );
         assert!(
             finding
                 .message
-                .ends_with("Not met: RT Plan Label is present with a value."),
+                .ends_with(&format!(". {}.", result.rule.section)),
             "{}",
             finding.message
         );

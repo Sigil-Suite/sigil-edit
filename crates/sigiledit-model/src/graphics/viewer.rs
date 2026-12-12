@@ -38,6 +38,17 @@
 //! the stack, and the other views follow. A series that is no stack (NM,
 //! slices with no position) has no reformats: views 1 and 2 hold their own
 //! zoom and pan and the shared window, with no image.
+//!
+//! One view of a stack at a time may be oblique (11.3, SE-75;
+//! [`Viewer::set_oblique`]): the active view, when it is turned on. Its
+//! plane is tilted from its orthogonal plane ([`super::oblique::Tilt`])
+//! and always passes through the crosshair; the other two views stay
+//! orthogonal and linked. Its tilt changes by dragging a handle on either
+//! crosshair line round the crosshair's centre (Shift: whole 5°), by
+//! Ctrl/⌘ + arrows, or by its angle fields, and R or a double-click on a
+//! handle puts it back level. A slice step there moves the crosshair along
+//! the tilted normal. Turned off, the view shows its orthogonal plane
+//! again. A tilt is view state only.
 
 use super::crosshair::Crosshair;
 use super::cursor::{CursorShape, cursor_shape};
@@ -45,6 +56,7 @@ use super::input::{
     Action, Axis, Button, Key, PointerKind, RawInput, Recognizer, Target, hit_zone_px,
 };
 use super::keymap::KeyCommand;
+use super::oblique::{SNAP_STEP, Tilt};
 use super::reformat::{StackFrame, ViewFrame};
 use super::view::{MAX_SCALE, Point, Size, ViewTransform, max_scale};
 use super::volume::{Vec3, add_scaled, dot};
@@ -55,6 +67,30 @@ pub const VIEWS: usize = 3;
 
 /// The view the native plane is drawn in: the Axial viewport.
 pub const NATIVE: usize = 0;
+
+/// How far an oblique view's tilt handles are from the crosshair's centre,
+/// along its lines, in screen pixels.
+pub const HANDLE_ARM_PX: f32 = 60.0;
+
+/// A tilt handle's radius, in screen pixels; a press within this and the
+/// input's hit zone ([`hit_zone_px`]) of its centre takes it: 12 px for a
+/// mouse, 26 for touch (a 52 px target). A double-click there, by the same
+/// measure, puts the plane back level.
+pub const HANDLE_RADIUS_PX: f32 = 6.0;
+
+/// Where an oblique view's plane is along its normal, for its position
+/// readout and slice slider.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObliquePlace {
+    /// The plane's signed distance from the stack's middle along its
+    /// normal, in mm.
+    pub offset: f64,
+    /// How many steps the slider has: one voxel along the normal apart,
+    /// across the stack's whole reach.
+    pub count: usize,
+    /// The step the plane is at, from 0.
+    pub index: usize,
+}
 
 /// What an input changed, or asks the UI to show, so the caller redraws
 /// only what it must.
@@ -144,6 +180,12 @@ pub struct Viewer {
     crosshair: Option<Crosshair>,
     /// What the pointer is over, or was pressed on, in each view.
     over: [Target; VIEWS],
+    /// What last pressed in each view, a mouse until something does: a
+    /// double-click, which says only where it was, is by the same pointer
+    /// as the presses that made it.
+    pressed_by: [PointerKind; VIEWS],
+    /// The oblique view and its tilt, if one is.
+    oblique: Option<(usize, Tilt)>,
 }
 
 /// What a press started from: what Cancel puts back.
@@ -153,6 +195,10 @@ struct Pressed {
     views: [ViewTransform; VIEWS],
     slice: usize,
     crosshair: Option<Crosshair>,
+    oblique: Option<(usize, Tilt)>,
+    /// Where the crosshair's centre was on screen in the view pressed: what
+    /// a tilt handle turns round.
+    centre: Option<Point>,
 }
 
 impl Viewer {
@@ -180,6 +226,8 @@ impl Viewer {
             stack: None,
             crosshair: None,
             over: [Target::Image; VIEWS],
+            pressed_by: [PointerKind::Mouse; VIEWS],
+            oblique: None,
         }
     }
 
@@ -223,11 +271,172 @@ impl Viewer {
     }
 
     /// The plane view `view` shows now, with a stack: the native slice
-    /// shown, or a reformat through the crosshair.
+    /// shown, or a reformat through the crosshair; for the oblique view,
+    /// its orthogonal plane tilted, through the crosshair.
     pub fn frame(&self, view: usize) -> Option<ViewFrame> {
         let stack = self.stack.as_ref()?;
         let through = self.crosshair.map_or([0.0; 3], |c| c.point);
+        if view >= VIEWS {
+            return None;
+        }
+        let base = stack.frame(view, self.slice, through);
+        Some(match self.oblique {
+            Some((oblique, tilt)) if oblique == view => tilt.plane(&base, stack, through),
+            _ => base,
+        })
+    }
+
+    /// The orthogonal plane of view `view`, through the crosshair, that its
+    /// tilt is from.
+    pub fn orthogonal_frame(&self, view: usize) -> Option<ViewFrame> {
+        let stack = self.stack.as_ref()?;
+        let through = self.crosshair.map_or([0.0; 3], |c| c.point);
         (view < VIEWS).then(|| stack.frame(view, self.slice, through))
+    }
+
+    /// The oblique view and its tilt, if one is.
+    pub fn oblique(&self) -> Option<(usize, Tilt)> {
+        self.oblique
+    }
+
+    /// The oblique view, if one is.
+    pub fn oblique_view(&self) -> Option<usize> {
+        self.oblique.map(|(view, _)| view)
+    }
+
+    /// Turns *Oblique (active view)* on, for the active view, level at
+    /// first; or off, so that view shows its orthogonal plane again. On
+    /// while another view is oblique, it moves to the active one. Only a
+    /// stack has oblique views.
+    pub fn set_oblique(&mut self, on: bool) -> Changes {
+        if self.stack.is_none() {
+            return Changes::default();
+        }
+        let was = self.oblique_view();
+        if on && was == Some(self.active) || !on && was.is_none() {
+            return Changes::default();
+        }
+        self.oblique = on.then_some((self.active, Tilt::default()));
+        self.oblique_moved(was);
+        Changes {
+            controls: true,
+            ..Changes::REDRAW
+        }
+    }
+
+    /// The active view made oblique at `tilt`, the crosshair at `point`
+    /// (kept within the stack): *Snap to beam*. Gives what changed.
+    pub fn snap(&mut self, tilt: Tilt, point: Vec3) -> Changes {
+        if self.stack.is_none() {
+            return Changes::default();
+        }
+        let was = self.oblique_view();
+        self.oblique = Some((self.active, Tilt::new(tilt.about_right, tilt.about_down)));
+        self.oblique_moved(was);
+        self.set_crosshair(point);
+        Changes {
+            controls: true,
+            ..Changes::REDRAW
+        }
+    }
+
+    /// The oblique view changed from `was`: each view whose plane changed
+    /// kind takes its new image size and fits it.
+    fn oblique_moved(&mut self, was: Option<usize>) {
+        let now = self.oblique_view();
+        if was == now {
+            return;
+        }
+        for view in [was, now].into_iter().flatten() {
+            let Some(stack) = &self.stack else {
+                return;
+            };
+            let [width, height] = match self.frame(view) {
+                Some(frame) if now == Some(view) => frame.size,
+                _ => stack.image_size(view),
+            };
+            let image = Size::new(width as f32, height as f32);
+            self.images[view] = Some(image);
+            self.views[view].fit(self.sizes[view], image);
+        }
+    }
+
+    /// Sets the oblique view's tilt to `tilt`. Gives whether it changed;
+    /// nothing without an oblique view.
+    fn set_tilt(&mut self, tilt: Tilt) -> bool {
+        match &mut self.oblique {
+            Some((_, now)) if *now != tilt => {
+                *now = tilt;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The oblique view's plane along its normal: see [`ObliquePlace`].
+    pub fn oblique_place(&self) -> Option<ObliquePlace> {
+        let (view, _) = self.oblique?;
+        let (stack, crosshair) = (self.stack.as_ref()?, self.crosshair?);
+        let normal = super::volume::normalize(self.frame(view)?.normal());
+        let (low, high) = stack.normal_range(normal);
+        let step = stack.voxel_along(normal).max(1e-6);
+        let at = dot(crosshair.point, normal);
+        let count = ((high - low) / step).floor() as usize + 1;
+        let index = ((at - low) / step).round().clamp(0.0, (count - 1) as f64) as usize;
+        Some(ObliquePlace {
+            offset: at - dot(stack.middle_point(), normal),
+            count,
+            index,
+        })
+    }
+
+    /// Moves the oblique view's plane to step `index` of its slider, the
+    /// crosshair with it, kept within the stack. Gives whether it moved.
+    pub fn go_along_normal(&mut self, index: usize) -> bool {
+        let Some((view, _)) = self.oblique else {
+            return false;
+        };
+        let (Some(stack), Some(crosshair), Some(frame)) =
+            (self.stack.as_ref(), self.crosshair, self.frame(view))
+        else {
+            return false;
+        };
+        let normal = super::volume::normalize(frame.normal());
+        let (low, _) = stack.normal_range(normal);
+        let step = stack.voxel_along(normal).max(1e-6);
+        let target = low + index as f64 * step;
+        let moved = add_scaled(
+            crosshair.point,
+            normal,
+            target - dot(crosshair.point, normal),
+        );
+        self.set_crosshair(moved)
+    }
+
+    /// Where view `view`'s tilt handles are on screen, while it is the
+    /// oblique view: one on each crosshair line, [`HANDLE_ARM_PX`] from its
+    /// centre (right of it on the horizontal line, above it on the
+    /// vertical, or the other side where the view ends first).
+    pub fn tilt_handles(&self, view: usize) -> Option<[(Axis, Point); 2]> {
+        if self.oblique_view() != Some(view) {
+            return None;
+        }
+        let centre = self.crosshair_on_screen(view)?;
+        let size = self.sizes[view];
+        let x = if centre.x + HANDLE_ARM_PX <= size.width - HANDLE_RADIUS_PX {
+            centre.x + HANDLE_ARM_PX
+        } else {
+            centre.x - HANDLE_ARM_PX
+        };
+        let y = if centre.y - HANDLE_ARM_PX >= HANDLE_RADIUS_PX {
+            centre.y - HANDLE_ARM_PX
+        } else {
+            centre.y + HANDLE_ARM_PX
+        };
+        Some([
+            (Axis::Horizontal, Point::new(x, centre.y)),
+            (Axis::Vertical, Point::new(centre.x, y)),
+        ])
     }
 
     /// Where the crosshair shows in view `view`, in the view's pixels.
@@ -237,15 +446,23 @@ impl Viewer {
         Some(self.views[view].to_screen(Point::new(u as f32, v as f32)))
     }
 
-    /// What lies under `at` in view `view`, for a press by `kind`: the
-    /// crosshair's centre where both its lines are within the hit zone
-    /// ([`hit_zone_px`]), one of its lines where that one is, else the
-    /// image.
+    /// What lies under `at` in view `view`, for a press by `kind`: an
+    /// oblique view's tilt handle where one is within its radius and the
+    /// hit zone ([`hit_zone_px`]); the crosshair's centre where both its
+    /// lines are within the hit zone, one of its lines where that one is,
+    /// else the image.
     pub fn hit_target(&self, view: usize, at: Point, kind: PointerKind) -> Target {
+        let zone = hit_zone_px(kind);
+        if let Some(handles) = self.tilt_handles(view)
+            && let Some((axis, _)) = handles
+                .iter()
+                .find(|(_, handle)| handle.distance(at) <= HANDLE_RADIUS_PX + zone)
+        {
+            return Target::TiltHandle(*axis);
+        }
         let Some(centre) = self.crosshair_on_screen(view) else {
             return Target::Image;
         };
-        let zone = hit_zone_px(kind);
         let on_vertical = (at.x - centre.x).abs() <= zone;
         let on_horizontal = (at.y - centre.y).abs() <= zone;
         match (on_vertical, on_horizontal) {
@@ -281,6 +498,18 @@ impl Viewer {
         changed
     }
 
+    /// Puts the crosshair at the patient point `point`, kept within the
+    /// stack, and the native slice with it: the 3D view's Ctrl/⌘ + click on
+    /// the voxel that gave a pixel (SE-76). Nothing for a series that is no
+    /// stack.
+    pub fn jump_crosshair_to(&mut self, point: Vec3) -> Changes {
+        if self.set_crosshair(point) {
+            Changes::REDRAW
+        } else {
+            Changes::default()
+        }
+    }
+
     /// Moves the crosshair by `du`, `dv` mm across and down view `view`.
     fn move_crosshair(&mut self, view: usize, du: f64, dv: f64) -> bool {
         let (Some(frame), Some(mut crosshair)) = (self.frame(view), self.crosshair) else {
@@ -307,12 +536,19 @@ impl Viewer {
 
     /// Steps `steps` slices in reformat view `view`: the crosshair moves one
     /// voxel along the view's plane normal per step, kept within the stack.
+    /// In the oblique view, along its tilted normal.
     fn step_reformat(&mut self, view: usize, steps: i32) -> bool {
         let (Some(stack), Some(crosshair)) = (self.stack.as_ref(), self.crosshair) else {
             return false;
         };
-        let normal = stack.plane_normal(view);
-        let moved = add_scaled(crosshair.point, normal, f64::from(steps) * stack.step(view));
+        let (normal, step) = match self.frame(view) {
+            Some(frame) if self.oblique_view() == Some(view) => {
+                let normal = super::volume::normalize(frame.normal());
+                (normal, stack.voxel_along(normal))
+            }
+            _ => (stack.plane_normal(view), stack.step(view)),
+        };
+        let moved = add_scaled(crosshair.point, normal, f64::from(steps) * step);
         self.set_crosshair(moved)
     }
 
@@ -405,6 +641,23 @@ impl Viewer {
             return Changes::default();
         }
         let mut changes = Changes::default();
+        if let RawInput::Down { kind, .. } = input {
+            self.pressed_by[view] = kind;
+        }
+        // A double-click on a tilt handle puts the plane back level, in
+        // place of fitting the view: on the handle's hit zone for what
+        // pressed, so a mouse must be on the handle itself, and a
+        // double-click beside it fits the view.
+        if let RawInput::DoubleClick { at } = input
+            && matches!(
+                self.hit_target(view, at, self.pressed_by[view]),
+                Target::TiltHandle(_)
+            )
+        {
+            changes.merge(self.activate(view));
+            changes.merge(self.apply(view, Action::ResetTilt));
+            return changes;
+        }
         let mut input = input;
         if let RawInput::Down {
             at,
@@ -421,16 +674,18 @@ impl Viewer {
                     views: self.views,
                     slice: self.slice,
                     crosshair: self.crosshair,
+                    oblique: self.oblique,
+                    centre: self.crosshair_on_screen(view),
                 });
                 // A plain left press on the crosshair drags it; with Shift,
-                // Ctrl, ⌘ or the W/L tool, the press is the image's.
-                if *target == Target::Image
-                    && *button == Button::Left
-                    && !modifiers.shift
-                    && !modifiers.command()
-                    && !self.wl_tool
-                {
-                    *target = self.hit_target(view, *at, *kind);
+                // Ctrl, ⌘ or the W/L tool, the press is the image's. A left
+                // press on a tilt handle drags it, with Shift too (whole
+                // 5° steps) and whatever the W/L tool.
+                if *target == Target::Image && *button == Button::Left && !modifiers.command() {
+                    let hit = self.hit_target(view, *at, *kind);
+                    if matches!(hit, Target::TiltHandle(_)) || !modifiers.shift && !self.wl_tool {
+                        *target = hit;
+                    }
                 }
                 if self.over[view] != *target {
                     self.over[view] = *target;
@@ -539,7 +794,7 @@ impl Viewer {
                 redraw
             }
             Action::Scroll { slices } => {
-                if view != NATIVE {
+                if view != NATIVE || self.oblique_view() == Some(view) {
                     return if self.step_reformat(view, slices) {
                         redraw
                     } else {
@@ -563,6 +818,7 @@ impl Viewer {
                     self.views = pressed.views;
                     self.slice = pressed.slice;
                     self.crosshair = pressed.crosshair;
+                    self.oblique = pressed.oblique;
                     redraw
                 }
                 None => none,
@@ -619,6 +875,77 @@ impl Viewer {
                 select: Some((view, at, radius)),
                 ..none
             },
+            Action::Tilt {
+                about_right,
+                about_down,
+            } => {
+                let turned = self
+                    .oblique
+                    .map(|(_, tilt)| tilt.turned(about_right, about_down));
+                if turned.is_some_and(|tilt| self.set_tilt(tilt)) {
+                    redraw
+                } else {
+                    none
+                }
+            }
+            Action::SetTilt {
+                about_right,
+                about_down,
+            } => {
+                if self.set_tilt(Tilt::new(about_right, about_down)) {
+                    redraw
+                } else {
+                    none
+                }
+            }
+            Action::ResetTilt => {
+                if self.set_tilt(Tilt::default()) {
+                    redraw
+                } else {
+                    none
+                }
+            }
+            Action::TiltDrag {
+                axis,
+                from,
+                to,
+                snap,
+            } => {
+                let Some(pressed) = self.pressed else {
+                    return none;
+                };
+                let (Some((oblique, start)), Some(centre)) = (pressed.oblique, pressed.centre)
+                else {
+                    return none;
+                };
+                if oblique != view || self.oblique_view() != Some(view) {
+                    return none;
+                }
+                // The angle the handle turned round the centre, clockwise
+                // on screen.
+                let (a, b) = (
+                    (from.x - centre.x, from.y - centre.y),
+                    (to.x - centre.x, to.y - centre.y),
+                );
+                let turn =
+                    f64::from((a.0 * b.1 - a.1 * b.0).atan2(a.0 * b.0 + a.1 * b.1)).to_degrees();
+                let snapped = |angle: f64| {
+                    if snap {
+                        (angle / SNAP_STEP).round() * SNAP_STEP
+                    } else {
+                        angle
+                    }
+                };
+                let tilt = match axis {
+                    Axis::Horizontal => {
+                        Tilt::new(start.about_right, snapped(start.about_down + turn))
+                    }
+                    Axis::Vertical => {
+                        Tilt::new(snapped(start.about_right + turn), start.about_down)
+                    }
+                };
+                if self.set_tilt(tilt) { redraw } else { none }
+            }
         }
     }
 
@@ -633,6 +960,7 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::super::input::Modifiers;
+    use super::super::oblique::Tilt;
     use super::super::series::Modality;
     use super::super::window_level::{WindowChoice, WindowLevel};
     use super::*;
@@ -995,6 +1323,24 @@ mod tests {
         (a - b).abs() < 1e-4
     }
 
+    // SE-76: Ctrl/⌘ + click in the 3D view puts the crosshair on the voxel
+    // that gave the pixel, and the native slice follows.
+    #[test]
+    fn the_crosshair_jumps_to_a_patient_point_and_the_slice_follows() {
+        let mut viewer = stacked();
+        let changes = viewer.jump_crosshair_to([3.0, 1.0, 6.2]);
+        assert!(changes.redraw);
+        assert_eq!(viewer.slice, 3, "the slice at z 6");
+        let at = viewer.crosshair().unwrap().point;
+        assert!(close(at[0], 3.0) && close(at[1], 1.0));
+        // The same point again changes nothing.
+        let point = at;
+        assert!(!viewer.jump_crosshair_to(point).redraw);
+        // Kept within the stack.
+        viewer.jump_crosshair_to([100.0, 0.0, 100.0]);
+        assert_eq!(viewer.slice, 5);
+    }
+
     // The owner's comment on SE-69: every view is drawn in millimetres.
     #[test]
     fn a_stack_is_shown_in_millimetres_with_the_zoom_limit_of_its_smallest_voxel() {
@@ -1258,6 +1604,337 @@ mod tests {
             },
         );
         assert_eq!(viewer.cursor_point(), None, "off the image");
+    }
+
+    /// The angle between two directions, in degrees, either way round.
+    fn between(a: Vec3, b: Vec3) -> f64 {
+        use super::super::volume::normalize;
+        dot(normalize(a), normalize(b))
+            .abs()
+            .min(1.0)
+            .acos()
+            .to_degrees()
+    }
+
+    // SE-75: *Oblique (active view)* tilts the active view's plane, the
+    // other two stay orthogonal and linked, and off puts it back.
+    #[test]
+    fn oblique_tilts_only_the_active_view_and_off_returns_its_orthogonal_plane() {
+        let mut viewer = stacked();
+        let orthogonal: Vec<ViewFrame> = (0..VIEWS).map(|v| viewer.frame(v).unwrap()).collect();
+        viewer.activate(1);
+        let changes = viewer.set_oblique(true);
+        assert!(changes.redraw && changes.controls);
+        assert_eq!(viewer.oblique(), Some((1, Tilt::default())));
+        assert!(viewer.set_oblique(true).is_empty(), "already on");
+        // Level, it is the coronal plane, on a square image covering the
+        // whole stack.
+        let level = viewer.frame(1).unwrap();
+        assert!(between(level.normal(), orthogonal[1].normal()) < 1e-9);
+        let image = viewer.image(1).unwrap();
+        assert_eq!(image.width, image.height);
+        assert!(viewer.views[1].fitted);
+        // Ctrl + ↑ tilts it 1° a press; nothing else moves.
+        for _ in 0..30 {
+            viewer.key(
+                1,
+                KeyCommand::Action(Action::Tilt {
+                    about_right: 1.0,
+                    about_down: 0.0,
+                }),
+            );
+        }
+        let tilted = viewer.frame(1).unwrap();
+        assert!((between(tilted.normal(), orthogonal[1].normal()) - 30.0).abs() < 1e-6);
+        assert_eq!(viewer.frame(NATIVE), Some(orthogonal[0]));
+        assert_eq!(viewer.frame(2), Some(orthogonal[2]));
+        // The fields set it; R puts it back level.
+        assert!(
+            viewer
+                .apply(
+                    1,
+                    Action::SetTilt {
+                        about_right: -10.0,
+                        about_down: 20.0
+                    }
+                )
+                .redraw
+        );
+        assert_eq!(viewer.oblique(), Some((1, Tilt::new(-10.0, 20.0))));
+        assert!(viewer.apply(1, Action::ResetTilt).redraw);
+        assert_eq!(viewer.oblique(), Some((1, Tilt::default())));
+        assert!(
+            viewer.apply(1, Action::ResetTilt).is_empty(),
+            "already level"
+        );
+        // The crosshair stays linked: jumped in the sagittal view, the
+        // tilted plane passes through the new point.
+        viewer.apply(
+            1,
+            Action::SetTilt {
+                about_right: 25.0,
+                about_down: -15.0,
+            },
+        );
+        let at = viewer.views[2].to_screen(Point::new(1.5, 4.0));
+        viewer.apply(2, Action::JumpCrosshair { at });
+        let point = viewer.crosshair().unwrap().point;
+        let frame = viewer.frame(1).unwrap();
+        let (u, v) = frame.to_view(point);
+        let on_plane = frame.point(u, v);
+        assert!((0..3).all(|i| close(on_plane[i], point[i])));
+        // Off: the coronal plane again, and tilting does nothing.
+        assert!(viewer.set_oblique(false).redraw);
+        assert_eq!(viewer.oblique(), None);
+        assert_eq!(viewer.frame(1), viewer.orthogonal_frame(1));
+        assert_eq!(viewer.image(1), Some(Size::new(10.0, 12.0)));
+        assert!(
+            viewer
+                .apply(
+                    1,
+                    Action::Tilt {
+                        about_right: 5.0,
+                        about_down: 0.0
+                    }
+                )
+                .is_empty()
+        );
+        assert!(viewer.apply(1, Action::ResetTilt).is_empty());
+        assert!(viewer.set_oblique(false).is_empty());
+        // A viewer with no stack has no oblique view.
+        assert!(viewer_without_stack().set_oblique(true).is_empty());
+    }
+
+    #[test]
+    fn a_step_in_the_oblique_view_moves_along_its_tilted_normal() {
+        let mut viewer = stacked();
+        viewer.set_oblique(true);
+        assert_eq!(viewer.oblique_view(), Some(NATIVE));
+        // Scrolling the level native view while oblique: along z, a slice
+        // (2 mm) a step.
+        viewer.apply(NATIVE, Action::Scroll { slices: 4 });
+        assert!(close(viewer.crosshair().unwrap().point[2], 8.0));
+        let start = viewer.crosshair().unwrap().point;
+        viewer.apply(
+            NATIVE,
+            Action::SetTilt {
+                about_right: 30.0,
+                about_down: 0.0,
+            },
+        );
+        let normal = super::super::volume::normalize(viewer.frame(NATIVE).unwrap().normal());
+        assert!(viewer.apply(NATIVE, Action::Scroll { slices: 1 }).redraw);
+        let moved = viewer.crosshair().unwrap().point;
+        let step = viewer.stack().unwrap().voxel_along(normal);
+        let off = [
+            moved[0] - start[0],
+            moved[1] - start[1],
+            moved[2] - start[2],
+        ];
+        assert!(close(dot(off, normal), step), "{off:?}");
+        assert!(close(between(off, normal), 0.0), "along the normal");
+        // Kept within the stack.
+        viewer.apply(NATIVE, Action::Scroll { slices: i32::MAX });
+        let end = viewer.crosshair().unwrap().point;
+        assert_eq!(viewer.stack().unwrap().clamp(end), end);
+        // Its place and slider follow the plane.
+        let place = viewer.oblique_place().unwrap();
+        assert!(place.count > 1 && place.index < place.count);
+        assert!(viewer.go_along_normal(0));
+        let first = viewer.oblique_place().unwrap();
+        assert!(first.index < place.index && first.offset < place.offset);
+        let end = viewer.crosshair().unwrap().point;
+        assert_eq!(viewer.stack().unwrap().clamp(end), end, "within the stack");
+    }
+
+    #[test]
+    fn dragging_a_tilt_handle_tilts_shift_snaps_to_5_and_esc_puts_it_back() {
+        let mut viewer = stacked();
+        viewer.activate(2);
+        viewer.set_oblique(true);
+        let [(axis, handle), (other, above)] = viewer.tilt_handles(2).unwrap();
+        assert_eq!((axis, other), (Axis::Horizontal, Axis::Vertical));
+        let centre = viewer.crosshair_on_screen(2).unwrap();
+        assert!(close(
+            f64::from(handle.distance(centre)),
+            f64::from(HANDLE_ARM_PX)
+        ));
+        assert!(close(
+            f64::from(above.distance(centre)),
+            f64::from(HANDLE_ARM_PX)
+        ));
+        assert_eq!(
+            viewer.hit_target(2, handle, PointerKind::Mouse),
+            Target::TiltHandle(Axis::Horizontal)
+        );
+        assert_eq!(
+            viewer.hit_target(2, Point::new(above.x + 20.0, above.y), PointerKind::Touch),
+            Target::TiltHandle(Axis::Vertical),
+            "a larger zone for touch"
+        );
+        assert_eq!(
+            viewer.hit_target(
+                2,
+                Point::new(above.x + 3.0, above.y + 20.0),
+                PointerKind::Mouse
+            ),
+            Target::CrosshairLine(Axis::Vertical),
+            "the line, away from the handle"
+        );
+        assert!(viewer.tilt_handles(1).is_none(), "not oblique");
+        // Turned 45° clockwise round the centre: 45° about the vertical
+        // axis; the crosshair stays where it was.
+        let crosshair = viewer.crosshair();
+        let arm = handle.x - centre.x;
+        let turned = Point::new(centre.x + arm, centre.y + arm);
+        viewer.input(2, down(handle, Button::Left, Modifiers::default()));
+        let changes = viewer.input(
+            2,
+            RawInput::Move {
+                at: turned,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(changes.redraw);
+        let (_, tilt) = viewer.oblique().unwrap();
+        assert!(
+            close(tilt.about_down, 45.0) && close(tilt.about_right, 0.0),
+            "{tilt:?}"
+        );
+        assert_eq!(viewer.crosshair(), crosshair);
+        assert_eq!(viewer.cursor_shape(2), CursorShape::Move);
+        // With Shift: whole 5° steps.
+        let a_bit = Point::new(centre.x + arm, centre.y + arm * 0.3);
+        viewer.input(
+            2,
+            RawInput::Move {
+                at: a_bit,
+                modifiers: Modifiers::SHIFT,
+            },
+        );
+        let (_, tilt) = viewer.oblique().unwrap();
+        let exact = f64::from(0.3f32).atan().to_degrees();
+        assert!(
+            close(tilt.about_down, (exact / 5.0).round() * 5.0),
+            "{tilt:?}"
+        );
+        // Esc puts back the tilt of before the press.
+        viewer.input(2, RawInput::Key { key: Key::Escape });
+        assert_eq!(viewer.oblique(), Some((2, Tilt::default())));
+        viewer.input(
+            2,
+            RawInput::Up {
+                at: a_bit,
+                button: Button::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        // A Shift press on a handle still drags it.
+        drag_from(&mut viewer, 2, above, Modifiers::SHIFT, 40.0, 0.0);
+        let (_, tilt) = viewer.oblique().unwrap();
+        assert!(
+            tilt.about_right > 0.0 && tilt.about_right % 5.0 == 0.0,
+            "{tilt:?}"
+        );
+        assert_eq!(viewer.window.label(), stacked().window.label(), "not W/L");
+        // A double-click on a handle puts it back level, and does not fit.
+        let handles = viewer.tilt_handles(2).unwrap();
+        viewer.views[2].pan(5.0, 0.0);
+        viewer.input(2, RawInput::DoubleClick { at: handles[1].1 });
+        assert_eq!(viewer.oblique(), Some((2, Tilt::default())));
+        assert!(!viewer.views[2].fitted);
+    }
+
+    /// A press and release at `at` in view `view` by `kind`, then the
+    /// double-click they make there.
+    fn double_click(viewer: &mut Viewer, view: usize, at: Point, kind: PointerKind) {
+        viewer.input(
+            view,
+            RawInput::Down {
+                at,
+                kind,
+                button: Button::Left,
+                modifiers: Modifiers::default(),
+                target: Target::Image,
+            },
+        );
+        viewer.input(
+            view,
+            RawInput::Up {
+                at,
+                button: Button::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        viewer.input(view, RawInput::DoubleClick { at });
+    }
+
+    // Story 845: a double-click resets the tilt only on the handle's hit
+    // zone for what pressed: 20 px from a handle is off it for a mouse,
+    // whose double-click there fits the view, and on it for a finger.
+    #[test]
+    fn a_double_click_beside_a_tilt_handle_fits_for_a_mouse_and_resets_for_touch() {
+        let tilted = || {
+            let mut viewer = stacked();
+            viewer.activate(2);
+            viewer.set_oblique(true);
+            let [_, (_, above)] = viewer.tilt_handles(2).unwrap();
+            drag_from(&mut viewer, 2, above, Modifiers::SHIFT, 40.0, 0.0);
+            let (_, tilt) = viewer.oblique().unwrap();
+            assert_ne!(tilt, Tilt::default(), "tilted");
+            viewer.views[2].pan(5.0, 0.0);
+            assert!(!viewer.views[2].fitted);
+            viewer
+        };
+        let beside = |viewer: &Viewer| {
+            let [_, (_, above)] = viewer.tilt_handles(2).unwrap();
+            Point::new(above.x + 20.0, above.y)
+        };
+
+        let mut viewer = tilted();
+        let (_, tilt) = viewer.oblique().unwrap();
+        let at = beside(&viewer);
+        double_click(&mut viewer, 2, at, PointerKind::Mouse);
+        assert_eq!(viewer.oblique(), Some((2, tilt)), "the tilt is kept");
+        assert!(viewer.views[2].fitted, "the view is fitted");
+
+        let mut viewer = tilted();
+        let at = beside(&viewer);
+        double_click(&mut viewer, 2, at, PointerKind::Touch);
+        assert_eq!(viewer.oblique(), Some((2, Tilt::default())), "level again");
+        assert!(!viewer.views[2].fitted, "and the view is not fitted");
+
+        // On the handle itself, a mouse resets the tilt too.
+        let mut viewer = tilted();
+        let [_, (_, above)] = viewer.tilt_handles(2).unwrap();
+        double_click(&mut viewer, 2, above, PointerKind::Mouse);
+        assert_eq!(viewer.oblique(), Some((2, Tilt::default())));
+        // What pressed is each view's own: a finger in another view does
+        // not widen this one's zone for the mouse.
+        let mut viewer = tilted();
+        let at = beside(&viewer);
+        viewer.input(
+            1,
+            RawInput::Down {
+                at: Point::new(100.0, 100.0),
+                kind: PointerKind::Touch,
+                button: Button::Left,
+                modifiers: Modifiers::default(),
+                target: Target::Image,
+            },
+        );
+        viewer.input(
+            1,
+            RawInput::Up {
+                at: Point::new(100.0, 100.0),
+                button: Button::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        viewer.activate(2);
+        let (_, tilt) = viewer.oblique().unwrap();
+        viewer.input(2, RawInput::DoubleClick { at });
+        assert_eq!(viewer.oblique(), Some((2, tilt)));
     }
 
     fn viewer_without_stack() -> Viewer {

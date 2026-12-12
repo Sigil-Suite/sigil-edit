@@ -1,25 +1,9 @@
 # Signs the .exe files in one folder through Azure Artifact Signing, as the
-# service connection `sigil-signing`. Used only inside the
+# service connection `sigil-signing`, with the `TrustedSigning@0` task,
+# signed in by ci/templates/artifact-signing-session.yml (see there why the
+# task signs in with a token file). Used only inside the
 # `${{ if parameters.sign }}` blocks of ci/templates/windows-installer.yml,
 # so a build that does not sign never references the service connection.
-#
-# `TrustedSigning@0` takes no service connection: it signs in with
-# DefaultAzureCredential. It cannot use an Azure CLI login made by an earlier
-# step: `AzureCLI@2` keeps its login in a configuration folder of its own and
-# clears it when the step ends, so the signing step found no login (build
-# 20261209.1: "AzureCliCredential authentication failed: Please run 'az
-# login'"). So the first step here only takes the connection's federated
-# token (`idToken`, which `addSpnToEnvironment` gives a connection that uses
-# workload identity federation) and writes it to a file in the agent's temp
-# folder. It sets AZURE_CLIENT_ID, AZURE_TENANT_ID and
-# AZURE_FEDERATED_TOKEN_FILE, which DefaultAzureCredential's
-# WorkloadIdentityCredential reads, and the signing step is allowed that
-# credential and no other. The last step deletes the token file, whatever
-# happened before it.
-#
-# The token is short-lived, so the template is used once for each signing
-# step rather than once per job. No step prints it: it goes from the
-# environment to the file, and only the file's path is set as a variable.
 
 parameters:
   # The signing step's display name.
@@ -30,57 +14,34 @@ parameters:
     type: string
 
 steps:
-  - task: AzureCLI@2
-    displayName: Get a sign-in token for sigil-signing
-    inputs:
-      azureSubscription: sigil-signing
-      scriptType: pscore
-      scriptLocation: inlineScript
-      addSpnToEnvironment: true
-      inlineScript: |
-        $ErrorActionPreference = 'Stop'
-        if (-not $env:idToken) {
-          throw 'The service connection sigil-signing gave no federated token: it must use workload identity federation.'
-        }
-        $dir = Join-Path $env:AGENT_TEMPDIRECTORY 'artifact-signing'
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $file = Join-Path $dir 'token'
-        Set-Content -LiteralPath $file -Value $env:idToken -NoNewline
-        Write-Host "##vso[task.setvariable variable=AZURE_CLIENT_ID]$env:servicePrincipalId"
-        Write-Host "##vso[task.setvariable variable=AZURE_TENANT_ID]$env:tenantId"
-        Write-Host "##vso[task.setvariable variable=AZURE_FEDERATED_TOKEN_FILE]$file"
-
-  # The input names are those of the task's Marketplace listing
-  # (VisualStudioClient.TrustedSigning, 0.5.13).
-  # Signing and timestamping are calls to Azure and to the timestamp server,
-  # which fail with the network for a moment. Signing again replaces the
-  # signature, so a failed step is simply run again, twice at most, well
-  # within the token's lifetime.
-  - task: TrustedSigning@0
-    displayName: ${{ parameters.displayName }}
-    retryCountOnTaskFailure: 2
-    inputs:
-      Endpoint: $(ARTIFACT_SIGNING_ENDPOINT)
-      TrustedSigningAccountName: $(ARTIFACT_SIGNING_ACCOUNT)
-      CertificateProfileName: $(ARTIFACT_SIGNING_PROFILE)
-      FilesFolder: ${{ parameters.filesFolder }}
-      FilesFolderFilter: exe
-      FileDigest: SHA256
-      TimestampRfc3161: http://timestamp.acs.microsoft.com
-      TimestampDigest: SHA256
-      ExcludeEnvironmentCredential: true
-      ExcludeWorkloadIdentityCredential: false
-      ExcludeManagedIdentityCredential: true
-      ExcludeSharedTokenCacheCredential: true
-      ExcludeVisualStudioCredential: true
-      ExcludeVisualStudioCodeCredential: true
-      ExcludeAzureCliCredential: true
-      ExcludeAzurePowershellCredential: true
-      ExcludeAzureDeveloperCliCredential: true
-      ExcludeInteractiveBrowserCredential: true
-
-  - pwsh: |
-      Remove-Item -LiteralPath (Join-Path $env:AGENT_TEMPDIRECTORY 'artifact-signing') -Recurse -Force -ErrorAction SilentlyContinue
-      Write-Host "##vso[task.setvariable variable=AZURE_FEDERATED_TOKEN_FILE]"
-    displayName: Delete the sign-in token
-    condition: always()
+  - template: artifact-signing-session.yml
+    parameters:
+      steps:
+        # The input names are those of the task's Marketplace listing
+        # (VisualStudioClient.TrustedSigning, 0.5.13).
+        # Signing and timestamping are calls to Azure and to the timestamp
+        # server, which fail with the network for a moment. Signing again
+        # replaces the signature, so a failed step is simply run again,
+        # twice at most, well within the token's lifetime.
+        - task: TrustedSigning@0
+          displayName: ${{ parameters.displayName }}
+          retryCountOnTaskFailure: 2
+          inputs:
+            Endpoint: $(ARTIFACT_SIGNING_ENDPOINT)
+            TrustedSigningAccountName: $(ARTIFACT_SIGNING_ACCOUNT)
+            CertificateProfileName: $(ARTIFACT_SIGNING_PROFILE)
+            FilesFolder: ${{ parameters.filesFolder }}
+            FilesFolderFilter: exe
+            FileDigest: SHA256
+            TimestampRfc3161: http://timestamp.acs.microsoft.com
+            TimestampDigest: SHA256
+            ExcludeEnvironmentCredential: true
+            ExcludeWorkloadIdentityCredential: false
+            ExcludeManagedIdentityCredential: true
+            ExcludeSharedTokenCacheCredential: true
+            ExcludeVisualStudioCredential: true
+            ExcludeVisualStudioCodeCredential: true
+            ExcludeAzureCliCredential: true
+            ExcludeAzurePowershellCredential: true
+            ExcludeAzureDeveloperCliCredential: true
+            ExcludeInteractiveBrowserCredential: true

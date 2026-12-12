@@ -10,6 +10,8 @@
 //! Slint's event loop, which a process can start only once
 //! (`i_slint_backend_testing::init_integration_test_with_system_time`), and
 //! whose proxy would carry other tests' background work to its thread.
+//! `integration_renderer_selection.rs` does too: it sets Slint's platform,
+//! which a process can set only once.
 
 // Agent access (12.1-12.9), which the web build does not have.
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,7 +23,14 @@ mod agent_read_tools;
 mod angle_edit;
 mod deidentify;
 mod dose_views;
+// The DRR (11.13) on the desktop's software adapter, which the web build
+// does not start.
+#[cfg(not(target_arch = "wasm32"))]
+mod drr_background;
 mod frame_check;
+// The Windows build's note of whether a GPU offers Direct3D 12 (story 892).
+#[cfg(windows)]
+mod gpu_note;
 mod graphics_speed;
 // Headless mode (12.9), part of agent access.
 #[cfg(not(target_arch = "wasm32"))]

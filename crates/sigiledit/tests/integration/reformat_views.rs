@@ -511,7 +511,13 @@ fn a_magnified_view_draws_between_voxels_the_value_the_readout_gives() {
     let image = window
         .get_graphics_coronal_image()
         .to_rgba8()
-        .expect("the coronal view is drawn");
+        .unwrap_or_else(|| {
+            panic!(
+                "the coronal view is drawn, on {:?}: {:?}",
+                session.graphics_adapter(),
+                session.graphics_draw_error(1)
+            )
+        });
     // A pixel is a logical pixel here.
     assert_eq!(image.width(), (right - left).round() as u32);
     // The grey the window draws a value in: 0 HU black, 80 white.

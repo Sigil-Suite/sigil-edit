@@ -256,19 +256,21 @@ mod tests {
         warned.compliance = Some(vec![
             sigiledit_model::tags::ComplianceEntry {
                 label: "Not enumerated".into(),
-                rule: "DICOM PS3.3 Table C.8-50: Each value of Beam Type …".into(),
+                rule: "\"ARC\" is not an Enumerated Value; … DICOM PS3.3 2026c · Table C.8-50."
+                    .into(),
                 citation: "PS3.3 2026c · Table C.8-50".into(),
             },
             sigiledit_model::tags::ComplianceEntry {
                 label: "VM".into(),
-                rule: "DICOM PS3.3 Table C.8-50: Beam Type takes 1 value …".into(),
+                rule: "Beam Type has 2 values. … DICOM PS3.3 2026c · Table C.8-50.".into(),
                 citation: "PS3.3 2026c · Table C.8-50".into(),
             },
         ]);
         let data = ui_card(&warned, &[]);
         assert_eq!(
             data.compliance,
-            "DICOM PS3.3 Table C.8-50: Each value of Beam Type …\nDICOM PS3.3 Table C.8-50: Beam Type takes 1 value …"
+            "\"ARC\" is not an Enumerated Value; … DICOM PS3.3 2026c · Table C.8-50.\n\
+             Beam Type has 2 values. … DICOM PS3.3 2026c · Table C.8-50."
         );
         assert!(data.compliance_warn);
     }

@@ -252,17 +252,18 @@ fn unpadded<'a>(rule: &VrRule, value: &'a str) -> &'a str {
     }
 }
 
-/// `reason` as what a quoted value is or has: `is not a real date`.
+/// `reason` as what a quoted value is or has: `is not a real date: month
+/// 13 is out of range, …`.
 fn predicate(reason: &Reason) -> String {
     match reason {
-        Reason::GroupTooLong { max } => {
-            format!("has a component group longer than {max} characters")
+        Reason::GroupTooLong { max, found } => {
+            format!("has a component group longer than {max} characters: it has {found}")
         }
-        Reason::MalformedUid => "is a malformed UID".to_owned(),
+        Reason::MalformedUid(_) => format!("is a {reason}"),
         Reason::Character { .. } => reason.to_string(),
-        Reason::OnlySpaces => "is only spaces".to_owned(),
-        Reason::TooManyGroups => "has more than three component groups".to_owned(),
-        Reason::TooManyComponents => "has more than five components in a group".to_owned(),
+        Reason::TooManyGroups { .. } | Reason::TooManyComponents { .. } => {
+            format!("has {reason}")
+        }
         other => format!("is {other}"),
     }
 }
@@ -278,6 +279,54 @@ fn problem_text(problem: &Problem, value: &str) -> String {
         )
     } else {
         format!("\"{value}\" {predicate}")
+    }
+}
+
+/// The failing values of `text`, a value of the VR `rule` with
+/// `problems`, each quoted with its reason, `; ` between: `value 3 of 3,
+/// "4,0", is not a decimal string: …`. Padding is not quoted.
+fn problems_text(rule: &VrRule, text: &str, problems: &[Problem]) -> String {
+    let all: Vec<&str> = if rule.multi_valued {
+        text.split('\\').collect()
+    } else {
+        vec![text]
+    };
+    problems
+        .iter()
+        .map(|problem| {
+            let value = all.get(problem.value - 1).copied().unwrap_or(text);
+            problem_text(problem, unpadded(rule, value))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Why `text`, a value of `vr` as a file holds it, breaks the VR, as a
+/// compliance finding says it: each failing value quoted with what is
+/// wrong, and the section of PS3.5 holding the rule its first problem
+/// breaks (see [`Reason::section`]). `None` when it follows the VR.
+pub(crate) fn vr_fault(vr: &str, text: &str) -> Option<(String, &'static str)> {
+    let rule = vr::rule(vr)?;
+    let problems = vr::check_text(vr, text).err()?;
+    let section = problems.first()?.reason.section(vr);
+    Some((problems_text(rule, text, &problems), section))
+}
+
+/// Why the file cannot hold `text`, a value of `vr`, in `charset`, as a
+/// compliance finding says it after the VR's fault: `This file's character
+/// set is …, which can't store é.` In the File Meta Information (`meta`),
+/// whatever `charset`, the default repertoire's. `None` when it can, or
+/// `vr` is not one of the [`CHARSET_VRS`].
+pub(crate) fn charset_fault(
+    vr: &str,
+    charset: &SpecificCharacterSet,
+    text: &str,
+    meta: bool,
+) -> Option<String> {
+    if meta {
+        charset_reason(vr, &SpecificCharacterSet::default(), text, true)
+    } else {
+        charset_reason(vr, charset, text, false)
     }
 }
 
@@ -335,19 +384,8 @@ fn check_in(
     let vr_problems = vr::check_text(vr, text).err().unwrap_or_default();
     let breaks_vr = !vr_problems.is_empty();
     if breaks_vr {
-        let all: Vec<&str> = if rule.multi_valued {
-            text.split('\\').collect()
-        } else {
-            vec![text]
-        };
-        let named: Vec<String> = vr_problems
-            .iter()
-            .map(|problem| {
-                let value = all.get(problem.value - 1).copied().unwrap_or(text);
-                problem_text(problem, unpadded(rule, value))
-            })
-            .collect();
-        let mut reason = format!("Can't be stored as {vr}: {}.", named.join("; "));
+        let named = problems_text(rule, text, &vr_problems);
+        let mut reason = format!("Can't be stored as {vr}: {named}.");
         if rule.format == Format::DecimalString {
             reason.push_str(" Use digits, sign, \".\" and \"E\"");
             match vm.and_then(|vm| vm.fixed()).filter(|&n| n > 1) {
@@ -734,7 +772,8 @@ mod tests {
         }
         assert_eq!(
             blocked("SH", "1", "a value longer than sixteen").reason,
-            "Can't be stored as SH: \"a value longer than sixteen\" is longer than 16 characters."
+            "Can't be stored as SH: \"a value longer than sixteen\" is longer than 16 characters: \
+             it has 27."
         );
     }
 
@@ -757,7 +796,8 @@ mod tests {
         let blocked = blocked("DS", "3", "0.0\\-12.5\\4,0");
         assert_eq!(
             blocked.reason,
-            "Can't be stored as DS: value 3 of 3, \"4,0\", is not a decimal string. \
+            "Can't be stored as DS: value 3 of 3, \"4,0\", is not a decimal string: \
+             a fixed or floating point number such as 12.5 or -1.5E-3. \
              Use digits, sign, \".\" and \"E\", with \"\\\" between the 3 values."
         );
         // Without a fixed count, no count in the guidance.
@@ -769,6 +809,40 @@ mod tests {
         );
     }
 
+    // @unit: the edit field names what is wrong with a UID, a date and a
+    // person name, as the compliance finding does.
+    #[test]
+    fn the_reason_names_the_failing_part() {
+        assert_eq!(
+            blocked_reason("UI", "1", "1.2.840.010008"),
+            "Can't be stored as UI: \"1.2.840.010008\" is a malformed UID: component 010008 \
+             starts with 0, and a component may start with 0 only if it is the single digit 0."
+        );
+        assert!(
+            blocked_reason("DA", "1", "20260431")
+                .contains("\"20260431\" is not a real date: day 31 of April is out of range")
+        );
+        assert_eq!(
+            blocked_reason("PN", "1", "A=B=C=D"),
+            "Can't be stored as PN: \"A=B=C=D\" has 4 component groups, more than the three \
+             a name may have, separated by \"=\"."
+        );
+        assert_eq!(
+            vr_fault("DS", "1\\x\\3"),
+            Some((
+                "value 2 of 3, \"x\", is not a decimal string: a fixed or floating point number \
+                 such as 12.5 or -1.5E-3"
+                    .to_owned(),
+                "6.2"
+            ))
+        );
+        assert_eq!(
+            vr_fault("UI", "1.02").map(|(_, section)| section),
+            Some("9.1")
+        );
+        assert_eq!(vr_fault("UI", "1.2"), None);
+    }
+
     fn blocked_reason(vr: &str, vm: &str, text: &str) -> String {
         blocked(vr, vm, text).reason
     }
@@ -777,7 +851,8 @@ mod tests {
     fn both_the_vr_and_the_vm_reason_show_when_both_fail() {
         assert_eq!(
             blocked_reason("DA", "1", "20261340\\20261203"),
-            "Can't be stored as DA: value 1 of 2, \"20261340\", is not a real date. \
+            "Can't be stored as DA: value 1 of 2, \"20261340\", is not a real date: \
+             month 13 is out of range, as months run from 01 to 12. \
              1 value is required; this has 2."
         );
         let range = blocked_reason("CS", "1-3", "A\\B\\C\\D");
@@ -862,7 +937,7 @@ mod tests {
         assert!(!us.overridable);
         assert_eq!(
             us.reason,
-            "Can't be stored as US: \"abc\" is not a whole number."
+            "Can't be stored as US: \"abc\" is not a whole number such as 42."
         );
         // In the wrong count, numbers can be.
         assert!(blocked("US", "1", "1\\2").overridable);

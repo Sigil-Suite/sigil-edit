@@ -34,11 +34,25 @@
 # ones. So a pull request, and a push to `main`, builds, lints and tests the
 # tree the public copy of the repository holds, with default features; no
 # feature is on by default, so every build, the release builds included,
-# leaves the text out. The nightly and manual runs keep the folder, and also
-# lint (where `clippy` is set) and unit-test (where `standardText` is set)
-# with the `standard-text` feature, which compiles the text in. The text does
-# not depend on the platform, so one job's unit tests of the four crates that
-# read it are enough.
+# leaves the text out. The nightly and manual runs keep the folder, and lint
+# (where `clippy` is set) and unit-test (where `standardText` is set) with
+# the `standard-text` feature, which compiles the text in. The text does not
+# depend on the platform, so one job's runs with it are enough.
+#
+# Where `standardText` is set (the Windows job), a nightly or manual run does
+# not repeat what the pull request that merged the code already did on the
+# same platform: its clippy and its library unit tests run with the
+# `standard-text` feature only, not also without it, so the app crate's test
+# build is compiled once rather than twice. Both cover the whole workspace,
+# so every crate is still linted and unit-tested on that run; only the few
+# tests and lines written for a build without the text (`#[cfg(not(feature =
+# "standard-text"))]`, `has_text()` false) are left to the pull requests on
+# Windows and to the macOS job, which runs every unit test without the
+# feature on every nightly and manual run. The binaries' and doc tests run
+# without the feature as on a pull request (their build of the app's library
+# is the one the integration and end-to-end tests use), and
+# `standard-extract`'s binary, the one binary with tests that read the text,
+# runs with it too.
 #
 # `condition`, when set, is the job's condition: the macOS job passes one that
 # runs it on nightly and manual runs only, never on a pull request. Such a
@@ -58,8 +72,9 @@
 # binary per file linked the app once per file. The `--test` patterns select
 # both kinds of binary.
 #
-# `linker`, when set, links the clippy and test steps' binaries with that
-# linker instead of the platform's default, through cargo's
+# `linker`, when set, links the clippy and test steps' binaries (but not the
+# pilot gate's, which is built as the release build is) with that linker
+# instead of the platform's default, through cargo's
 # `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`: the Windows job passes
 # `rust-lld.exe`, the LLVM linker that ships with the Rust toolchain, as
 # `link.exe` took much of its test steps' time. The installer's steps that
@@ -121,10 +136,11 @@ jobs:
     # A nightly or manual run on main has 180 minutes; a pull request has 90.
     # A signed macOS run waits on two notarization submissions, each for up
     # to an hour (ci/macos/sign-and-notarize.sh), on top of the tests and
-    # the release builds. A Windows one compiles three times (the tests, the
-    # standard-text tests and the release build for the pilot gate and the
-    # installer): run 20261211.10 passed every test but ran out of its 90
-    # minutes before the installer, as the build cache had missed.
+    # the release builds. A Windows one compiles the tests, and in release
+    # the pilot gate and then the installer's build: run 20261211.10, when it
+    # also compiled the unit tests a second time, passed every test but ran
+    # out of its 90 minutes before the installer, as the build cache had
+    # missed.
     # SIGNING SWITCH (see the top of this file).
     ${{ if and(in(variables['Build.Reason'], 'Schedule', 'Manual'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}:
       timeoutInMinutes: 180
@@ -151,13 +167,22 @@ jobs:
           linker: ${{ parameters.linker }}
 
       - ${{ if parameters.clippy }}:
+          # Every run but the nightly and manual ones: those lint the same
+          # workspace with the `standard-text` feature instead (the next
+          # step), and the pull request that merged the code linted it
+          # without. A new Rust release's lints still fail the nightly run, in
+          # the next step.
           - bash: cargo clippy --workspace --all-targets --locked -- -D warnings
             displayName: cargo clippy -D warnings
+            condition: and(succeeded(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))
             ${{ if ne(parameters.linker, '') }}:
               env:
                 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
-          # Nightly and manual runs only, which keep the text folder.
+          # Nightly and manual runs only, which keep the text folder. The
+          # third-party crates it checks are the ones the step above checks,
+          # so the build cache a nightly run saves holds them for the pull
+          # requests.
           - bash: cargo clippy --workspace --all-targets --locked --features sigiledit/standard-text,standard-extract/standard-text -- -D warnings
             displayName: cargo clippy -D warnings (standard-text)
             condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
@@ -188,22 +213,37 @@ jobs:
           cargo test --workspace --locked --no-fail-fast --doc || status=1
           exit $status
         displayName: Unit tests
+        # Where `standardText` is set, the step below takes this one's place
+        # on nightly and manual runs.
+        ${{ if parameters.standardText }}:
+          condition: and(succeeded(), notIn(variables['Build.Reason'], 'Schedule', 'Manual'))
         ${{ if ne(parameters.linker, '') }}:
           env:
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
-      # The unit tests again with the `standard-text` feature, which compiles
-      # in the text quoted from the Standard: nightly and manual runs only,
-      # which keep the text folder, and only the crates that read it. The
-      # library tests and the binaries' tests run apart, as in the step above.
+      # The unit tests on nightly and manual runs, which keep the text folder,
+      # in place of the step above (see the top of this file). The library
+      # tests of the whole workspace run with the `standard-text` feature,
+      # which compiles in the text quoted from the Standard; the step above
+      # compiled the app crate's library test harness once more without it.
+      # The binaries' and doc tests run as in the step above, so the app's
+      # library built for them is the one the later test steps reuse.
+      # `standard-extract`'s binary is tested once more with the feature, as
+      # its tests read the text. The other runs cover the whole workspace, as
+      # the step above does, so the third-party crates they build are the
+      # ones a pull request restores from the cache a nightly run saves (the
+      # feature changes none of them). A step of its own, not a condition in
+      # the script, so the timeline shows which ran; it runs after a failed
+      # clippy too, as it did when it ran after the step above.
       - ${{ if parameters.standardText }}:
           - bash: |
               set -uo pipefail
-              packages=(-p sigiledit-standard -p sigiledit-model -p sigiledit -p standard-extract)
               features=sigiledit/standard-text,standard-extract/standard-text
               status=0
-              cargo test --locked --no-fail-fast --lib "${packages[@]}" --features "$features" || status=1
-              cargo test --locked --no-fail-fast --bins "${packages[@]}" --features "$features" || status=1
+              cargo test --workspace --locked --no-fail-fast --lib --features "$features" || status=1
+              cargo test --workspace --locked --no-fail-fast --bins || status=1
+              cargo test -p standard-extract --locked --no-fail-fast --bins --features standard-extract/standard-text || status=1
+              cargo test --workspace --locked --no-fail-fast --doc || status=1
               exit $status
             displayName: Unit tests (standard-text)
             condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
@@ -272,13 +312,27 @@ jobs:
       # It runs after an earlier step failed too (an unrelated end-to-end
       # test, say), so that failure does not hide the gate's figures; if the
       # build itself failed, this step fails fast.
-      - bash: 'cargo test -p sigiledit --release --locked --test e2e -- --include-ignored --test-threads=1 pilot_gate::'
+      #
+      # The gate measures the app built as it ships, and its build is the
+      # release build's: the agent's own target given with `--target`, as
+      # the release build below gives it, so both use `target/<triple>`;
+      # `--workspace`, so cargo unifies the third-party crates' features
+      # across the workspace as the release build's `--workspace` does (with
+      # `-p sigiledit` alone, `image` lacked the `bmp` and `ico` features
+      # that `icon-gen` turns on, and the app and Slint were compiled twice);
+      # and the default linker, `link.exe` on Windows, not `linker`. So the
+      # release build of the agent's own target after it compiles only the
+      # tools the gate does not build (in WSL, 9 small crates against 345).
+      # `--workspace --test e2e` also builds and runs the other crates' `e2e`
+      # binaries, whose tests the `pilot_gate::` filter leaves out.
+      - bash: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          cargo test --workspace --release --locked --target "$host" --test e2e -- --include-ignored --test-threads=1 pilot_gate::
         displayName: Pilot gate (release)
         condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
         env:
           SIGILEDIT_GATE_REPORT: $(Agent.TempDirectory)/pilot-gate
-          ${{ if ne(parameters.linker, '') }}:
-            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
       # The gate's report, each measurement with its value, limit and PASS,
       # FAIL or NOT RUN, attached to the run: also after a failed

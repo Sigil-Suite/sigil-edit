@@ -36,17 +36,57 @@ steps:
       # change (PR 348's opt-level for third-party crates) also rebuilds every
       # crate, so output built under the old profile is never restored.
       awk '/^\[/ { p = ($0 ~ /^\[profile/) } p' Cargo.toml > .ci-cargo-profile
+      # Cargo.lock without the workspace's own crates, for the key in place of
+      # Cargo.lock itself: their `[[package]]` entries, the ones with no
+      # `source` line, are left out whole, and every third-party entry is
+      # kept as it is. A version bump rewrites the `version` line of each of
+      # the workspace's crates, so keyed on Cargo.lock, the release run after
+      # it missed and started from an older entry (run 717, after version
+      # 0.2.0). The cache holds the third-party crates only
+      # (ci/templates/trim-cache.yml), so the workspace's own entries change
+      # nothing in it; a third-party crate added, removed or moved to another
+      # version still changes the key.
+      awk '
+        function flush() {
+          if (keep) printf "%s", entry
+          entry = ""
+          keep = 0
+          inside = 0
+        }
+        { sub(/\r$/, "") }
+        /^\[/ { flush() }
+        /^\[\[package\]\]$/ { inside = 1 }
+        inside {
+          entry = entry $0 "\n"
+          if ($0 ~ /^source = /) keep = 1
+          next
+        }
+        { print }
+        END { flush() }
+      ' Cargo.lock > .ci-cargo-lock-deps
     displayName: Install Rust
 
   # cargo's build output from an earlier run with the same OS, job, compiler,
-  # profile settings and Cargo.lock, so that only the repo's own crates are
-  # compiled again. Pull requests restore what runs on main saved. A key that
-  # missed is saved at the end of a successful job, after the job's last step has
-  # removed the repo's own crates from it (ci/templates/trim-cache.yml): the cache
-  # holds the third-party crates only, as the repo's own are compiled again
-  # anyway. The key names the debug-info setting the pipeline's variables give
-  # (`line-tables-only`), so that output built with full debug info is never
-  # restored to be saved again beside the new output.
+  # profile settings and third-party crates (Cargo.lock without the
+  # workspace's own crates, `.ci-cargo-lock-deps` above), so that only the
+  # repo's own crates are compiled again. A key that missed is saved at the end
+  # of a successful job, after the job's last step has removed the repo's own
+  # crates from it (ci/templates/trim-cache.yml): the cache holds the
+  # third-party crates only, as the repo's own are compiled again anyway. A
+  # failed job saves nothing. The key names the debug-info setting the
+  # pipeline's variables give (`line-tables-only`), so that output built with
+  # full debug info is never restored to be saved again beside the new output.
+  #
+  # Who saves what: `main` is built only by the nightly and manual runs, so
+  # theirs are the entries every later run restores; a pull request restores
+  # them, and what a pull request saves is seen only by that pull request's
+  # later builds. So what a nightly or manual run saves must hold every
+  # third-party crate a pull request builds, not only the ones the nightly
+  # itself needs: a step a pull request runs and the nightly skips is run
+  # anyway when the cache missed (the Web job's clippy, in
+  # azure-pipelines.yml). `CARGO_CACHE_HIT` tells it: `true` after an exact
+  # hit, which is never saved again, and `inexact` or `false` when the key
+  # missed and the job will save it.
   #
   # When the job links with another linker (`linker`, the Windows job's
   # `rust-lld.exe`), the key names it too. The cached `target` holds what was
@@ -62,11 +102,12 @@ steps:
         displayName: Restore cargo build output
         inputs:
           ${{ if eq(parameters.linker, '') }}:
-            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
+            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile | .ci-cargo-lock-deps'
             restoreKeys: |
               cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | .ci-rustc-version | .ci-cargo-profile
           ${{ if ne(parameters.linker, '') }}:
-            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | tools-linked-too | .ci-rustc-version | .ci-cargo-profile | Cargo.lock'
+            key: 'cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | tools-linked-too | .ci-rustc-version | .ci-cargo-profile | .ci-cargo-lock-deps'
             restoreKeys: |
               cargo-target | "$(Agent.OS)" | ${{ parameters.cache }} | debug-line-tables | "linker=${{ parameters.linker }}" | tools-linked-too | .ci-rustc-version | .ci-cargo-profile
           path: $(Build.SourcesDirectory)/target
+          cacheHitVar: CARGO_CACHE_HIT

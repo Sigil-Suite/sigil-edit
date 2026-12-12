@@ -1,0 +1,389 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The Graphics tab's 3D viewport (Graphics page, 3D viewport; SE-76;
+// 11.4, 11.5, 11.7, 11.9, 11.10): what Rust drew (`src/graphics.rs`, with
+// `sigiledit-render`'s slab and compositor) on #06070A, in both themes, the
+// title *3D* at the top left, and *Slice plane n / N* at the top right
+// under the toolbar, in the fixed viewport colours (1.12). The orientation
+// labels R, L, A, P, H and F sit where Rust projected them, beside the
+// volume's box; the orientation figure, its ring and everything else are
+// in the image.
+//
+// The toolbar is always shown while a series is loaded, so nothing needs
+// hover: the slab's thickness (*Full*, 5, 10, 20, 50 mm; a click steps it),
+// the mode (MIP, MinIP, Average), Fit, ⋯ (a menu with orbit, roll, zoom,
+// the next standard view, reset and *Show volume*, which stays open while
+// its rows are clicked) and ?. The window/level readout is at the bottom
+// left, with the value of the pixel under the pointer and its voxel above
+// it. Raw pointer, wheel, pinch and key input goes to Rust, which turns it
+// into the 3D view's actions (`sigiledit_model::graphics::input`); the
+// view does nothing with it itself.
+
+import { Tokens } from "tokens.slint";
+import { MenuCard, MenuRow } from "compliance-view.slint";
+import { ToolButton, Readout } from "viewport.slint";
+
+// An orientation label where Rust projected it, in the view's own
+// coordinates: its centre.
+export struct Label3d {
+    text: string,
+    x: length,
+    y: length,
+}
+
+// The 3D view as Rust shows it.
+export struct Scene3dView {
+    // Whether a series is loaded: the view takes input and shows its
+    // toolbar and readouts.
+    shown: bool,
+    image: image,
+    // Its lines, isocentres and orientation figure, when a coarse draw of
+    // a resize draws them apart, at full size, over `image` (story 937);
+    // else empty.
+    marks: image,
+    // *Slice plane 88 / 180*.
+    readout: string,
+    // The 3D view's own window/level, *W 400 L 40*.
+    window-text: string,
+    // The pixel under the pointer: its value and its voxel; empty when the
+    // pointer is not over the volume.
+    value-text: string,
+    // The toolbar's slab thickness and mode.
+    slab: string,
+    mode: string,
+    // Whether the volume's slab is drawn.
+    volume: bool,
+    labels: [Label3d],
+}
+
+export component Viewport3d inherits Rectangle {
+    in property <Scene3dView> data;
+    // Whether it is dimmed, as the 2D views are (11.15).
+    in property <bool> dimmed;
+    // Whether the image was drawn at an older size, while the window is
+    // resized: it is fitted, its aspect ratio kept, until Rust draws it at
+    // this size (story 867).
+    in property <bool> resizing;
+
+    // Raw input, as `Viewport`'s.
+    callback pointer(kind: int, button: int, x: length, y: length, shift: bool, control: bool, alt: bool, meta: bool, touch: bool);
+    callback scrolled(x: length, y: length, dx: length, dy: length, shift: bool, control: bool, meta: bool);
+    callback double-clicked(x: length, y: length);
+    callback pinched(x: length, y: length, factor: float);
+    callback left();
+    callback key(text: string, shift: bool, control: bool, alt: bool, meta: bool) -> bool;
+    // A toolbar button or menu row: 0 the next slab thickness, 1 the next
+    // mode, 2 Fit, 3 zoom in, 4 zoom out, 5 orbit left, 6 right, 7 up, 8
+    // down, 9 roll left, 10 right, 11 the next standard view, 12 reset, 13
+    // show or hide the volume.
+    callback command(int);
+    // The ? button, clicked by a finger when `touch`.
+    callback help-clicked(touch: bool);
+
+    // Its toolbar and readouts sit over it and never widen the grid's
+    // column: the 2D views set the columns' widths.
+    min-width: 0px;
+    preferred-width: 0px;
+    background: Tokens.viewport-3d;
+    clip: true;
+    accessible-role: image;
+    accessible-label: "3D view";
+
+    // The image and the marks drawn apart over it, dimmed together; see
+    // `viewport.slint`.
+    pictures := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        opacity: root.dimmed ? 0.45 : 1;
+        // Where the marks lie when fitted at their own aspect: the image,
+        // a little off that aspect as its pixels are rounded, is stretched
+        // into the same place.
+        property <bool> apart: root.data.marks.width > 0 && root.data.marks.height > 0;
+        property <length> fit: min(self.width / max(root.data.marks.width, 1), self.height / max(root.data.marks.height, 1));
+        property <length> fitted-width: !root.resizing || !self.apart ? self.width : root.data.marks.width * self.fit;
+        property <length> fitted-height: !root.resizing || !self.apart ? self.height : root.data.marks.height * self.fit;
+
+        picture := Image {
+            x: (parent.width - parent.fitted-width) / 2;
+            y: (parent.height - parent.fitted-height) / 2;
+            width: parent.fitted-width;
+            height: parent.fitted-height;
+            source: root.data.image;
+            image-fit: !root.resizing || parent.apart ? ImageFit.fill : ImageFit.contain;
+            accessible-role: none;
+        }
+
+        drawn-apart := Image {
+            x: (parent.width - parent.fitted-width) / 2;
+            y: (parent.height - parent.fitted-height) / 2;
+            width: parent.fitted-width;
+            height: parent.fitted-height;
+            source: root.data.marks;
+            image-fit: ImageFit.fill;
+            accessible-role: none;
+        }
+    }
+
+    focus := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.data.shown;
+        key-pressed(event) => {
+            if (root.key(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt, event.modifiers.meta)) {
+                return accept;
+            }
+            reject
+        }
+
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.data.shown;
+            mouse-cursor: root.data.shown ? MouseCursor.move : MouseCursor.default;
+            property <float> pinch-scale: 1;
+            changed has-hover => {
+                if (!self.has-hover) {
+                    root.left();
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    focus.focus();
+                }
+                root.pointer(
+                    event.kind == PointerEventKind.down ? 0 : event.kind == PointerEventKind.up ? 1 : event.kind == PointerEventKind.move ? 2 : 3,
+                    event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.middle ? 1 : event.button == PointerEventButton.right ? 2 : 3,
+                    self.mouse-x,
+                    self.mouse-y,
+                    event.modifiers.shift,
+                    event.modifiers.control,
+                    event.modifiers.alt,
+                    event.modifiers.meta,
+                    event.touch-finger-id != 0);
+            }
+            scroll-event(event) => {
+                if (!root.data.shown) {
+                    return reject;
+                }
+                root.scrolled(self.mouse-x, self.mouse-y, event.delta-x, event.delta-y, event.modifiers.shift, event.modifiers.control, event.modifiers.meta);
+                accept
+            }
+            double-clicked => {
+                root.double-clicked(self.mouse-x, self.mouse-y);
+            }
+
+            ScaleRotateGestureHandler {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.data.shown;
+                started => {
+                    parent.pinch-scale = 1;
+                }
+                updated => {
+                    if (parent.pinch-scale > 0) {
+                        root.pinched(self.center.x, self.center.y, self.scale / parent.pinch-scale);
+                    }
+                    parent.pinch-scale = self.scale;
+                }
+            }
+        }
+    }
+
+    for label in root.data.labels: Text {
+        x: label.x - self.width / 2;
+        y: label.y - self.height / 2;
+        text: label.text;
+        color: Tokens.viewport-text;
+        font-size: 12px;
+        font-weight: 600;
+        accessible-role: text;
+        accessible-label: "Orientation " + label.text;
+    }
+
+    Text {
+        x: 10px;
+        y: 8px;
+        text: "3D";
+        color: Tokens.viewport-text;
+        font-size: 12px;
+        font-weight: 600;
+        accessible-role: text;
+        accessible-label: "3D";
+    }
+
+    if root.data.shown && root.data.readout != "": Readout {
+        x: parent.width - self.width - 10px;
+        y: 40px;
+        text: root.data.readout;
+    }
+
+    if root.data.shown: VerticalLayout {
+        x: 10px;
+        y: parent.height - self.height - 8px;
+        width: max(0px, parent.width - 120px);
+        height: self.preferred-height;
+        spacing: 2px;
+        alignment: end;
+
+        if root.data.value-text != "": Readout {
+            text: root.data.value-text;
+            overflow: elide;
+        }
+
+        if root.data.window-text != "": Readout {
+            text: root.data.window-text;
+        }
+    }
+
+    // The toolbar, at the top right, always shown with a series.
+    if root.data.shown: HorizontalLayout {
+        x: parent.width - self.width - 8px;
+        y: 6px;
+        // Two 46 px buttons, three of 28 px, 2 px apart.
+        width: 2 * 46px + 3 * 28px + 4 * 2px;
+        height: 28px;
+        spacing: 2px;
+
+        ToolButton {
+            width: 46px;
+            text: root.data.slab;
+            label: "Slab thickness, " + root.data.slab;
+            clicked => {
+                focus.focus();
+                root.command(0);
+            }
+        }
+
+        ToolButton {
+            width: 46px;
+            text: root.data.mode == "Average" ? "Avg" : root.data.mode;
+            label: "Projection, " + root.data.mode;
+            clicked => {
+                focus.focus();
+                root.command(1);
+            }
+        }
+
+        ToolButton {
+            text: "Fit";
+            label: "Fit 3D view";
+            clicked => {
+                focus.focus();
+                root.command(2);
+            }
+        }
+
+        ToolButton {
+            text: "\u{22EF}";
+            label: "3D view menu";
+            clicked => {
+                focus.focus();
+                menu.show();
+            }
+        }
+
+        ToolButton {
+            text: "?";
+            label: "3D shortcuts";
+            clicked(touch) => {
+                focus.focus();
+                root.help-clicked(touch);
+            }
+        }
+    }
+
+    // Orbit, roll, zoom and the views, for those with no keyboard or
+    // modifier key: it stays open while its rows are clicked.
+    menu := PopupWindow {
+        x: max(0px, root.width - 208px);
+        y: 38px;
+        width: 200px;
+        close-policy: close-on-click-outside;
+
+        MenuCard { }
+
+        VerticalLayout {
+            padding: 4px;
+
+            MenuRow {
+                text: "Orbit left";
+                activated => {
+                    root.command(5);
+                }
+            }
+
+            MenuRow {
+                text: "Orbit right";
+                activated => {
+                    root.command(6);
+                }
+            }
+
+            MenuRow {
+                text: "Orbit up";
+                activated => {
+                    root.command(7);
+                }
+            }
+
+            MenuRow {
+                text: "Orbit down";
+                activated => {
+                    root.command(8);
+                }
+            }
+
+            MenuRow {
+                text: "Roll left";
+                activated => {
+                    root.command(9);
+                }
+            }
+
+            MenuRow {
+                text: "Roll right";
+                activated => {
+                    root.command(10);
+                }
+            }
+
+            MenuRow {
+                text: "Zoom in";
+                activated => {
+                    root.command(3);
+                }
+            }
+
+            MenuRow {
+                text: "Zoom out";
+                activated => {
+                    root.command(4);
+                }
+            }
+
+            MenuRow {
+                text: "Next standard view";
+                activated => {
+                    root.command(11);
+                }
+            }
+
+            MenuRow {
+                text: "Reset to anterior";
+                activated => {
+                    root.command(12);
+                }
+            }
+
+            MenuRow {
+                text: "Show volume";
+                checked: root.data.volume;
+                activated => {
+                    root.command(13);
+                }
+            }
+        }
+    }
+}

@@ -1082,6 +1082,7 @@ impl Session {
         self.connect_compare();
         self.connect_compliance(picker.clone());
         self.connect_graphics();
+        self.connect_beams_eye();
         self.connect_edits();
         self.connect_value_editing();
         self.connect_adding();
@@ -1320,6 +1321,7 @@ impl Session {
         window.set_graphics_structures(self.inner.graphics.borrow().structure_rows_model());
         window.set_graphics_dose_levels(self.inner.graphics.borrow().dose_rows_model());
         window.set_graphics_linked_rows(self.inner.graphics.borrow().linked_rows_model());
+        window.set_graphics_beams(self.inner.graphics.borrow().beam_rows_model());
         let inner = self.inner.clone();
         window.on_graphics_linked_edit(move |index, text| {
             if let Ok(index) = usize::try_from(index) {
@@ -1539,6 +1541,53 @@ impl Session {
             }
         });
         let inner = self.inner.clone();
+        window.on_graphics_beams_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::toggle_beams(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_beam_toggled(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::toggle_beam(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_beam_chosen(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::choose_beam(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_control_point_step(move |next| {
+            inner.step_control_point(next);
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_oblique_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::toggle_oblique(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_snap_to_beam(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::snap_to_beam(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_tilt_set(move |axis, text| {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::set_tilt_field(&inner.graphics, &window, axis == 0, &text);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_oblique_slice_moved(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::oblique_slice_moved(&inner.graphics, &window, index);
+            }
+        });
+        self.connect_graphics_3d();
+        let inner = self.inner.clone();
         window.on_graphics_structure_toggled(move |index| {
             if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
                 crate::graphics::toggle_structure(&inner.graphics, &window, index);
@@ -1594,6 +1643,235 @@ impl Session {
         });
     }
 
+    /// Connects the 3D view and the Layers panel's 3D choices (SE-76;
+    /// [`crate::graphics::three_d`]): its raw input, keys, toolbar and menu,
+    /// ? button, *Surfaces*, *3D surface level*, *Beams & isocenter* and
+    /// *Field outlines*.
+    fn connect_graphics_3d(&self) {
+        use crate::graphics::three_d;
+        use crate::graphics::{pointer_input, wheel_input};
+        use sigiledit_model::graphics::input::{Modifiers, RawInput};
+        use sigiledit_model::graphics::view::Point;
+
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_pointer(
+            move |kind, button, x, y, shift, control, alt, meta, touch| {
+                let modifiers = Modifiers {
+                    shift,
+                    control,
+                    alt,
+                    meta,
+                };
+                if let (Some(window), Some(input)) = (
+                    inner.window.upgrade(),
+                    pointer_input(kind, button, x, y, modifiers, touch),
+                ) {
+                    three_d::three_d_input(&inner.graphics, &window, input);
+                }
+            },
+        );
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_scrolled(move |x, y, dx, dy, shift, control, meta| {
+            let modifiers = Modifiers {
+                shift,
+                control,
+                alt: false,
+                meta,
+            };
+            if let Some(window) = inner.window.upgrade() {
+                three_d::three_d_input(
+                    &inner.graphics,
+                    &window,
+                    wheel_input(x, y, dx, dy, modifiers),
+                );
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_double_clicked(move |x, y| {
+            if let Some(window) = inner.window.upgrade() {
+                let at = Point::new(x, y);
+                three_d::three_d_input(&inner.graphics, &window, RawInput::DoubleClick { at });
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_pinched(move |x, y, factor| {
+            if let Some(window) = inner.window.upgrade() {
+                let at = Point::new(x, y);
+                three_d::three_d_input(&inner.graphics, &window, RawInput::Pinch { at, factor });
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_left(move || {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::three_d_input(&inner.graphics, &window, RawInput::Leave);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_key(move |text, shift, control, alt, meta| {
+            let modifiers = Modifiers {
+                shift,
+                control,
+                alt,
+                meta,
+            };
+            inner.window.upgrade().is_some_and(|window| {
+                three_d::three_d_key(&inner.graphics, &window, &text, modifiers)
+            })
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_command(move |command| {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::three_d_command(&inner.graphics, &window, command);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_three_d_help(move |touch| {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::three_d_help(&inner.graphics, &window, touch);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_surfaces_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::toggle_surfaces(&inner.graphics, &window);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_surface_level(move |index| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                three_d::choose_surface_level(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_plan_beams_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::toggle_plan_layer(&inner.graphics, &window, false);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_plan_outlines_toggled(move || {
+            if let Some(window) = inner.window.upgrade() {
+                three_d::toggle_plan_layer(&inner.graphics, &window, true);
+            }
+        });
+    }
+
+    /// Connects the beam's-eye view (11.12, SE-78; [`crate::graphics::bev`]):
+    /// View › Beam's-Eye View (Ctrl+3) and its view tabs, its beam
+    /// selector, step buttons, slider and tag-tree link, its DRR's controls
+    /// (SE-79; [`crate::graphics::drr`]), and the entry
+    /// points that open it on a beam: the tag table's row context menu, the
+    /// RTPLAN view's *BEV* buttons and the 3D view's Plan section.
+    fn connect_beams_eye(&self) {
+        use crate::graphics::{bev, drr, three_d};
+
+        let window = &self.window;
+        let inner = self.inner.clone();
+        window.on_open_beams_eye(move || inner.open_beams_eye());
+        let inner = self.inner.clone();
+        window.on_bev_choose_beam(move |index| {
+            let (Ok(index), Some(window)) = (usize::try_from(index), inner.window.upgrade()) else {
+                return;
+            };
+            if bev::choose_beam(&inner.graphics, &window, index) {
+                inner.reveal_beam_row();
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_step(move |next| inner.step_control_point(next));
+        let inner = self.inner.clone();
+        window.on_bev_slide(move |index| {
+            let (Ok(index), Some(window)) = (usize::try_from(index), inner.window.upgrade()) else {
+                return;
+            };
+            if bev::slide(&inner.graphics, &window, index) {
+                inner.reveal_beam_row();
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_show_in_tags(move || {
+            let row = inner.graphics.borrow().selected_beam_row();
+            if let Some((file, path)) = row {
+                if let Some(window) = inner.window.upgrade() {
+                    window.set_graph_active(false);
+                }
+                inner.reveal(BTreeSet::from([file]), file, &path);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_resized(move || {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::bev_resized(&inner.graphics, &window);
+            }
+        });
+        // The DRR's controls (SE-79): view settings only, no tag is edited.
+        let inner = self.inner.clone();
+        window.on_bev_drr_preset(move |index| {
+            if let (Ok(index), Some(window)) = (usize::try_from(index), inner.window.upgrade()) {
+                drr::choose_preset(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_drr_contrast(move |value| {
+            if let Some(window) = inner.window.upgrade() {
+                drr::set_contrast(&inner.graphics, &window, value);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_drr_brightness(move |value| {
+            if let Some(window) = inner.window.upgrade() {
+                drr::set_brightness(&inner.graphics, &window, value);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_drr_range(move |min, max| {
+            if let Some(window) = inner.window.upgrade() {
+                drr::set_range(&inner.graphics, &window, &min, &max);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_bev_drr_show(move |on| {
+            if let Some(window) = inner.window.upgrade() {
+                drr::set_show(&inner.graphics, &window, on);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_tag_row_context_beams_eye(move |index| {
+            if let Ok(index) = usize::try_from(index)
+                && inner.select_row(index)
+                && let Some((file, node)) = inner.selected_row()
+            {
+                inner.open_beams_eye_at(file, &node);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_plan_row_beams_eye(move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let (file, path) = {
+                let plan = inner.plan_view.borrow();
+                (plan.shown(), plan.first_path(index))
+            };
+            if let (Some(file), Some(path)) = (file, path) {
+                inner.open_beams_eye_at(file, &path);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_plan_beams_eye(move || {
+            let Some(window) = inner.window.upgrade() else {
+                return;
+            };
+            let Some(selection) = inner.graphics.borrow().beam_layers().selection() else {
+                return;
+            };
+            three_d::open_beam_in_3d(&inner.graphics, &window, selection);
+            bev::open_beam(&inner.graphics, &window, Some(selection));
+            inner.reveal_beam_row();
+        });
+    }
+
     /// Connects the Compliance view (13.3): View › Compliance and its tab,
     /// Tools › Check Compliance…, the Scope menu, the *Failed only* / *All
     /// rules* switch, *Re-check*, each row's *Go to tag*, Fix and source
@@ -1644,7 +1922,7 @@ impl Session {
         window.on_compliance_open_link(move |index| {
             let url = usize::try_from(index).ok().and_then(|index| {
                 let view = inner.compliance_view.borrow();
-                view.row(index).map(|row| row.rule.url.clone())
+                view.row(index).map(|row| row.url().to_owned())
             });
             if let Some(url) = url.filter(|url| !url.is_empty())
                 && crate::links::CAN_OPEN_LINKS
@@ -2803,11 +3081,24 @@ impl Session {
         self.inner.graphics.borrow().counts()
     }
 
+    /// Times the beam's-eye view's DRR was rendered since the session
+    /// started, a reuse of its last image not counted (SE-79): what the
+    /// pilot gate measures and the tests of its redraws count.
+    pub fn drr_renders(&self) -> u64 {
+        self.inner.graphics.borrow().drr_renders()
+    }
+
     /// Reads `clock` for the reformats' once-a-frame gate from now on, in
     /// place of the app's clock: for tests that must say when a frame has
-    /// passed.
+    /// passed. The DRR's redraw rate reads it too.
     pub fn set_graphics_clock(&self, clock: crate::graphics::FrameClock) {
         self.inner.graphics.borrow_mut().set_clock(clock);
+    }
+
+    /// Why 2D view `view`'s last draw failed, if it did: 0 is the Axial
+    /// viewport's, 1 Coronal's, 2 Sagittal's.
+    pub fn graphics_draw_error(&self, view: usize) -> Option<String> {
+        self.inner.graphics.borrow().draw_error(view)
     }
 
     /// The adapter the Graphics tab renders on, once its renderer started.
@@ -2856,6 +3147,43 @@ impl Session {
     /// adapter. None before a series is loaded.
     pub fn graphics_lines(&self) -> Vec<crate::graphics::DrawnLine> {
         crate::graphics::drawn_lines(&self.inner.graphics, &self.window)
+    }
+
+    /// The plane 2D view `view` (0 Axial, 1 Coronal, 2 Sagittal) shows now,
+    /// in patient space, once a stack is loaded: tilted while it is the
+    /// oblique view (11.3). For tests that check the plane, with or without
+    /// a graphics adapter.
+    pub fn graphics_plane(
+        &self,
+        view: usize,
+    ) -> Option<sigiledit_model::graphics::reformat::ViewFrame> {
+        self.inner
+            .graphics
+            .borrow()
+            .native()
+            .and_then(|native| native.viewer.frame(view))
+    }
+
+    /// The oblique view (11.3), the crosshair's centre in it and its two
+    /// tilt handles (on the horizontal line, then the vertical), in that
+    /// view's logical pixels from its top-left corner; `None` while no
+    /// view is oblique. For tests that drag a handle as the user does.
+    pub fn graphics_tilt_handles(
+        &self,
+    ) -> Option<(
+        usize,
+        sigiledit_model::graphics::view::Point,
+        [sigiledit_model::graphics::view::Point; 2],
+    )> {
+        let state = self.inner.graphics.borrow();
+        let viewer = &state.native()?.viewer;
+        let view = viewer.oblique_view()?;
+        let [(_, horizontal), (_, vertical)] = viewer.tilt_handles(view)?;
+        Some((
+            view,
+            viewer.crosshair_on_screen(view)?,
+            [horizontal, vertical],
+        ))
     }
 
     /// What is selected in the Graphics tab's views (11.14), if anything.
@@ -5952,10 +6280,12 @@ impl Inner {
     /// shown on it. While the tab is closed the overlays are not read
     /// again: opening it does that.
     fn sync_graphics_series(&self) {
-        let shown = self
-            .window
-            .upgrade()
-            .is_some_and(|window| window.get_main_view() == MainView::Graphics);
+        let shown = self.window.upgrade().is_some_and(|window| {
+            matches!(
+                window.get_main_view(),
+                MainView::Graphics | MainView::BeamsEye
+            )
+        });
         self.sync_graphics_series_and(shown);
     }
 
@@ -5970,6 +6300,7 @@ impl Inner {
             .borrow_mut()
             .set_series(self.tree.borrow().tree());
         window.set_graphics_series_index(i32::try_from(index).unwrap_or(0));
+        window.set_beams_eye_available(self.beams_eye_available());
         crate::graphics::show_load(&self.graphics.borrow(), &window);
         crate::graphics::show_native(&self.graphics.borrow(), &window);
         if overlays {
@@ -6028,9 +6359,11 @@ impl Inner {
     /// ([`crate::graphics::structures_for`], [`crate::graphics::dose_for`]),
     /// and checks them and the patient's RT Plan against the series' Frame
     /// of Reference ([`crate::graphics::frame_check`], 11.15): each is
-    /// drawn only when it shares that frame, whatever the others do. Then
-    /// shows the Structures and Dose
-    /// sections, the check, and the Linked tags panel, and redraws the
+    /// drawn only when it shares that frame, whatever the others do. The
+    /// plan's beams are read again with it ([`crate::graphics::plan_for`]),
+    /// so an edited angle or isocentre moves its beam (SE-75a). Then
+    /// shows the Structures and Dose sections, the beam list, the check,
+    /// and the Linked tags panel, and redraws the
     /// views when what they draw changed, as after a new ROI Display Color
     /// or Dose Grid Scaling. A dose shown for the first time has its pixels
     /// loaded, as the series' are. Reads only; nothing is edited or
@@ -6078,7 +6411,7 @@ impl Inner {
             }
         };
         let mut keep_contours = false;
-        let (shown, dose, check, cbct) = match chosen {
+        let (shown, dose, plan, check, cbct) = match chosen {
             Some(key) => {
                 let workspace = self.workspace.borrow();
                 let tree = self.tree.borrow();
@@ -6132,9 +6465,9 @@ impl Inner {
                     dose.enabled &= check.draws(sigiledit_model::graphics::frames::Shown::Dose);
                 }
                 let cbct = crate::graphics::is_cbct(tree.tree(), &key);
-                (shown, dose, check, cbct)
+                (shown, dose, plan, check, cbct)
             }
-            None => (None, None, Default::default(), false),
+            None => (None, None, None, Default::default(), false),
         };
         let mut changed = self.graphics.borrow_mut().set_check(check, cbct);
         changed |= match shown {
@@ -6143,11 +6476,16 @@ impl Inner {
         };
         let (dose_changed, load) = self.graphics.borrow_mut().set_dose(dose);
         changed |= dose_changed;
+        // After the check: the plan's beams are drawn only when it draws it.
+        changed |= self.graphics.borrow_mut().set_plan(plan);
+        let pending = self.plan_pending();
+        changed |= self.graphics.borrow_mut().set_plan_pending(pending);
         self.graphics
             .borrow_mut()
             .refresh_linked(&self.workspace.borrow());
         crate::graphics::show_structures(&self.graphics.borrow(), &window);
         crate::graphics::show_dose(&self.graphics.borrow(), &window);
+        crate::graphics::show_beams(&self.graphics.borrow(), &window);
         crate::graphics::show_frame(&self.graphics.borrow(), &window);
         crate::graphics::show_linked(&self.graphics.borrow(), &window);
         if changed {
@@ -6170,6 +6508,199 @@ impl Inner {
         }
     }
 
+    /// Whether View › Beam's-Eye View has a plan to show: an open photon or
+    /// electron RT Plan has beams (SE-78).
+    fn beams_eye_available(&self) -> bool {
+        self.workspace.borrow().files().iter().any(|open| {
+            sigiledit_model::rt::plan::is_editable(&open.file)
+                && !sigiledit_model::rt::plan::beams(&open.file)
+                    .beams
+                    .is_empty()
+        })
+    }
+
+    /// The pending marks of the plan the Graphics tab shows, for the
+    /// beam's-eye view (SE-78): each beam with a pending edit anywhere in
+    /// its item, and at each control point, each angle in force there whose
+    /// element, where it is held, has one.
+    fn plan_pending(&self) -> crate::graphics::bev::PlanPending {
+        use sigiledit_model::rt::plan::{COLLIMATOR_ANGLE, COUCH_ANGLE, GANTRY_ANGLE};
+
+        let graphics = self.graphics.borrow();
+        let workspace = self.workspace.borrow();
+        let Some((file, open)) = graphics
+            .beam_layers()
+            .plan()
+            .and_then(|file| Some((file, workspace.get(file)?)))
+        else {
+            return Default::default();
+        };
+        let mut pending = crate::graphics::bev::PlanPending::default();
+        for beam in graphics.beams() {
+            let steps = beam.path.item_steps(&open.file);
+            pending.beams.push(
+                steps
+                    .as_ref()
+                    .is_some_and(|steps| workspace.has_pending_under(file, steps)),
+            );
+            let mut holders: [Option<bool>; 3] = [None; 3];
+            let mut points = Vec::with_capacity(beam.points.len());
+            for point in &beam.points {
+                let item = point.path.item(&open.file);
+                let steps = point.path.item_steps(&open.file);
+                for (holder, tag) in
+                    holders
+                        .iter_mut()
+                        .zip([GANTRY_ANGLE, COLLIMATOR_ANGLE, COUCH_ANGLE])
+                {
+                    if let (Some(item), Some(steps)) = (item, steps.as_ref())
+                        && item.data_set.get(tag).is_some()
+                    {
+                        let path = sigiledit_dicom::ElementPath::nested(steps.clone(), tag);
+                        *holder = Some(workspace.is_pending(file, &path));
+                    }
+                }
+                points.push(holders.map(|held| held.unwrap_or(false)));
+            }
+            pending.angles.push(points);
+        }
+        pending
+    }
+
+    /// View › Beam's-Eye View, Ctrl+3, or its view tab: the beam's-eye
+    /// view on the beam selected, else on the first beam of the plan the
+    /// Graphics tab shows, else on the first beam of the first open plan
+    /// with beams; with none, the view says so.
+    fn open_beams_eye(&self) {
+        use crate::graphics::bev;
+        use sigiledit_model::graphics::beams::BeamSelection;
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let (shown, selection) = {
+            let graphics = self.graphics.borrow();
+            (
+                !graphics.beams().is_empty(),
+                graphics.beam_layers().selection(),
+            )
+        };
+        if shown {
+            let first = BeamSelection {
+                beam: 0,
+                control_point: 0,
+            };
+            bev::open_beam(&self.graphics, &window, Some(selection.unwrap_or(first)));
+            if selection.is_none() {
+                self.reveal_beam_row();
+            }
+            return;
+        }
+        let first = {
+            let workspace = self.workspace.borrow();
+            let tree = self.tree.borrow();
+            tree.tree()
+                .series()
+                .flat_map(|series| &series.instances)
+                .filter_map(|instance| workspace.get(instance.id))
+                .find_map(|open| {
+                    let beams = sigiledit_model::graphics::beam_geometry::plan_beams(&open.file);
+                    Some((open.id, beams.first()?.path.clone()))
+                })
+        };
+        match first {
+            Some((file, path)) => self.open_beams_eye_at(file, &path),
+            None => {
+                bev::open_beam(&self.graphics, &window, None);
+            }
+        }
+    }
+
+    /// Opens the beam's-eye view on the beam that row `node` of the RT Plan
+    /// `file` lies in, at its control point when it lies in one (SE-78):
+    /// the Graphics tab first shows a series of the plan's patient that
+    /// shows the plan, one that shares its Frame of Reference if there is
+    /// one, when it does not show it yet. The beam's item, or its control
+    /// point's, is then selected in the tag tree. Nothing for a row in no
+    /// beam. View only: no tag is written.
+    fn open_beams_eye_at(&self, file: FileId, node: &NodePath) {
+        use crate::graphics::bev;
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let beams = self
+            .workspace
+            .borrow()
+            .get(file)
+            .map(|open| sigiledit_model::graphics::beam_geometry::plan_beams(&open.file))
+            .unwrap_or_default();
+        let Some(selection) = sigiledit_model::graphics::link::beam_selected_by(&beams, node)
+        else {
+            return;
+        };
+        if self.graphics.borrow().beam_layers().plan() != Some(file) {
+            self.show_series_for_plan(file);
+        }
+        if self.graphics.borrow().beam_layers().plan() != Some(file) {
+            bev::open_with_note(&self.graphics, &window, bev::NO_SERIES_TEXT);
+            return;
+        }
+        bev::open_beam(&self.graphics, &window, Some(selection));
+        self.reveal_beam_row();
+    }
+
+    /// Chooses in the Graphics tab an image series that shows the RT Plan
+    /// `file` ([`crate::graphics::plan_for`]): the plan's CT, the series
+    /// its structure set was drawn on, when it is open, so the beam's-eye
+    /// view and its DRR open on it; else the first that shares the plan's
+    /// Frame of Reference, else the first; none when no series shows it.
+    /// Its pixels load as when the user chooses it.
+    fn show_series_for_plan(&self, file: FileId) {
+        let choice = {
+            let workspace = self.workspace.borrow();
+            let tree = self.tree.borrow();
+            let index = ReferenceIndex::build(&workspace);
+            let graphics = self.graphics.borrow();
+            let candidates: Vec<(usize, bool, bool)> = graphics
+                .series_keys()
+                .iter()
+                .enumerate()
+                .filter_map(|(at, key)| {
+                    let plan = crate::graphics::plan_for(&workspace, &index, tree.tree(), key)?;
+                    (plan.file == file).then(|| {
+                        let series =
+                            crate::graphics::series_frame(&workspace, &index, tree.tree(), key);
+                        let same = sigiledit_model::graphics::overlay::frame_of_reference_matches(
+                            series.as_deref(),
+                            Some(&plan.frame),
+                        );
+                        let referenced = !key.series_uid.is_empty()
+                            && plan.series.as_deref() == Some(key.series_uid.as_str());
+                        (at, same, referenced)
+                    })
+                })
+                .collect();
+            crate::graphics::series_for_plan(&candidates)
+        };
+        if let Some(index) = choice {
+            self.choose_graphics_series(index);
+        }
+    }
+
+    /// Chooses series `index` of the Graphics tab's select, as the user
+    /// does: its overlays read and its pixels loaded.
+    fn choose_graphics_series(&self, index: usize) {
+        if let Some(window) = self.window.upgrade() {
+            window.set_graphics_series_index(i32::try_from(index).unwrap_or(0));
+        }
+        let request = self.graphics.borrow_mut().choose(index);
+        self.refresh_graphics_overlays();
+        if let Some(request) = request {
+            self.load_graphics_pixels(request);
+        }
+    }
+
     /// A click in a view changed what is selected there (11.14): selects
     /// its file in the patient tree, so the tag tree shows it, and its
     /// element or item in the tag tree, opening what is above it and
@@ -6181,6 +6712,47 @@ impl Inner {
             .graphics
             .borrow()
             .selected_row(&self.workspace.borrow());
+        if let Some((file, path)) = row {
+            self.graphics_revealing.set(true);
+            self.tree
+                .borrow_mut()
+                .select(Selection::Instances(vec![file]));
+            self.show_selected();
+            if self.tags.borrow().shown() == Some(file) {
+                self.reveal_row(&path);
+            }
+            self.graphics_revealing.set(false);
+        }
+        self.show_graphics_selection();
+    }
+
+    /// The stepper's *Next* (`next`) or *Previous* was clicked (11.11,
+    /// SE-77): the beam selected steps one control point, stopping at its
+    /// first and last, and every view draws it there. The control point's
+    /// item is then selected in the tag tree, its plan shown there, as a
+    /// click in a view does, and the Linked tags panel lists it; the
+    /// Graphics tab stays shown. View only: no tag is written.
+    fn step_control_point(&self, next: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let direction = if next {
+            sigiledit_model::graphics::stepping::Direction::Next
+        } else {
+            sigiledit_model::graphics::stepping::Direction::Previous
+        };
+        if !crate::graphics::step_control_point(&self.graphics, &window, direction) {
+            return;
+        }
+        self.reveal_beam_row();
+    }
+
+    /// Selects the item of the beam and control point selected in the
+    /// views in the tag tree, its plan shown there, as a click in a view
+    /// does, and the Linked tags panel lists it; the view shown stays. View
+    /// only: no tag is written.
+    fn reveal_beam_row(&self) {
+        let row = self.graphics.borrow().selected_beam_row();
         if let Some((file, path)) = row {
             self.graphics_revealing.set(true);
             self.tree
@@ -6212,20 +6784,36 @@ impl Inner {
     /// The tag tree's selection changed (11.14): what its selected row is
     /// in, a structure or contour of the structure set shown on the chosen
     /// series or its dose, is selected in the views and highlighted there;
-    /// a row in nothing drawn there selects nothing. Not while the views'
-    /// own selection is being shown in the tag tree, and only once a
-    /// series is chosen in the Graphics tab.
+    /// a row in nothing drawn there selects nothing. A row of the plan
+    /// shown selects the beam and control point it is in, or no beam
+    /// (SE-75a); a row of another file leaves the beam selected as it is.
+    /// Not while the views' own selection is being shown in the tag tree,
+    /// and only once a series is chosen in the Graphics tab.
     fn link_tag_selection(&self) {
         if self.graphics_revealing.get() || self.graphics.borrow().chosen().is_none() {
             return;
         }
-        let selected = {
+        let (selected, beam) = {
             let tags = self.tags.borrow();
             let graphics = self.graphics.borrow();
-            tags.shown()
-                .and_then(|file| graphics.selected_by(file, tags.selected()))
+            let shown = tags.shown();
+            (
+                shown.and_then(|file| graphics.selected_by(file, tags.selected())),
+                shown.and_then(|file| graphics.beam_selected_by(file, tags.selected())),
+            )
         };
-        if self.graphics.borrow_mut().select(selected) {
+        let focus = self.graphics.borrow().panel_focus();
+        let beam_changed = beam.is_some_and(|beam| self.graphics.borrow_mut().select_beam(beam));
+        if let Some(window) = self.window.upgrade()
+            && beam_changed
+        {
+            // The stepper follows the control point selected (SE-77).
+            crate::graphics::show_beams(&self.graphics.borrow(), &window);
+        }
+        let changed = self.graphics.borrow_mut().select(selected) || beam_changed;
+        // A row of what is already selected still puts it in the Linked
+        // tags panel.
+        if changed || self.graphics.borrow().panel_focus() != focus {
             self.show_graphics_selection();
         }
     }
@@ -6269,12 +6857,13 @@ impl Inner {
     }
 
     /// The Linked tags panel's *Open in Tags*: shows the Tags tab with the
-    /// selection's file shown and its element or item selected.
+    /// file of what it lists shown and its element or item selected: the
+    /// selection's, or the control point's item (SE-77).
     fn open_linked_in_tags(&self) {
         let row = self
             .graphics
             .borrow()
-            .selected_row(&self.workspace.borrow());
+            .linked_target(&self.workspace.borrow());
         if let Some((file, path)) = row {
             if let Some(window) = self.window.upgrade() {
                 window.set_graph_active(false);
@@ -11968,7 +12557,9 @@ mod tests {
 
     // @req-5.2 @req-5.5: the plan view's only controls are the angles a
     // control point holds itself (SE-59), and *Scale MU…* (SE-61) and
-    // *Shift isocenter…* (SE-60) in a photon plan's footer: nothing else in its rows takes text or is a button,
+    // *Shift isocenter…* (SE-60) in a photon plan's footer, and each beam
+    // and control-point row's *BEV*, which opens the beam's-eye view and
+    // edits nothing (SE-78): nothing else in its rows takes text or is a button,
     // checkbox, switch, slider or combo box, so MLC positions, jaws and
     // control-point weights are read-only. An ion or brachytherapy plan has
     // no control (5.10).
@@ -12002,6 +12593,10 @@ mod tests {
                 .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
                 .filter_map(|e| e.accessible_label().map(|label| label.to_string()))
                 .collect();
+            let (views, buttons): (Vec<String>, Vec<String>) = buttons
+                .into_iter()
+                .partition(|label| label == "Beam's-eye view");
+            assert_eq!(views.is_empty(), name != "photon.dcm", "{name}: {views:?}");
             let (angles, footer): (Vec<String>, Vec<String>) =
                 buttons.into_iter().partition(|label| is_angle(label));
             let expected: &[&str] = if name == "photon.dcm" {
@@ -12019,7 +12614,10 @@ mod tests {
                 .iter()
                 .filter(|e| {
                     let label = e.accessible_label().unwrap_or_default();
-                    label != "Scale MU…" && label != "Shift isocenter…" && !is_angle(&label)
+                    label != "Scale MU…"
+                        && label != "Shift isocenter…"
+                        && label != "Beam's-eye view"
+                        && !is_angle(&label)
                 })
                 .filter_map(ElementHandle::accessible_role)
                 .collect();

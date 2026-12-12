@@ -759,6 +759,194 @@ pub fn structure_session(seed: u64) -> Vec<CorpusFile> {
         .collect()
 }
 
+/// The small session's RT Plan, to which [`oblique_session`] adds a beam.
+pub const OBLIQUE_PLAN: &str = "rt/rtplan-01.dcm";
+
+/// The name of the beam [`oblique_session`] adds.
+pub const OBLIQUE_BEAM: &str = "G40";
+
+/// Its Gantry Angle (300A,011E), in degrees.
+pub const OBLIQUE_GANTRY: f64 = 40.0;
+
+/// Its Isocenter Position (300A,012C), in mm: the planning CT's middle
+/// slice, at the centre of its 16 mm square (its pixel centres run from
+/// −8 to 7 mm).
+pub const OBLIQUE_ISOCENTRE: [f64; 3] = [0.0, 0.0, 2.0];
+
+/// The small session, its RT Plan ([`OBLIQUE_PLAN`]) given a third static
+/// photon beam, [`OBLIQUE_BEAM`], for oblique reformats (11.3): Gantry
+/// Angle [`OBLIQUE_GANTRY`], collimator and couch at 0 and its Isocenter
+/// Position [`OBLIQUE_ISOCENTRE`] at its first control point, of two. The
+/// plan's other beams are as they are.
+pub fn oblique_session(seed: u64) -> Vec<CorpusFile> {
+    let [x, y, z] = OBLIQUE_ISOCENTRE;
+    let beam = vec![
+        t(0x300A_00C0, "IS", "3"),
+        t(0x300A_00C2, "LO", OBLIQUE_BEAM),
+        t(0x300A_00C4, "CS", "STATIC"),
+        t(0x300A_00C6, "CS", "PHOTON"),
+        t(0x300A_0110, "IS", "2"),
+        seq(
+            0x300A_0111,
+            vec![
+                vec![
+                    t(0x300A_0112, "IS", "0"),
+                    t(0x300A_011E, "DS", &OBLIQUE_GANTRY.to_string()),
+                    t(0x300A_0120, "DS", "0"),
+                    t(0x300A_0122, "DS", "0"),
+                    t(0x300A_012C, "DS", &format!("{x}\\{y}\\{z}")),
+                    t(0x300A_0134, "DS", "0"),
+                ],
+                vec![t(0x300A_0112, "IS", "1"), t(0x300A_0134, "DS", "1")],
+            ],
+        ),
+    ];
+    with_beam_added(seed, &SessionSpec::SMALL, OBLIQUE_PLAN, beam)
+}
+
+/// The small session from `seed`, its plan `plan` given `beam` after its
+/// own beams; every other file as it is.
+fn with_beam_added(
+    seed: u64,
+    spec: &SessionSpec,
+    plan: &str,
+    beam: Vec<Element>,
+) -> Vec<CorpusFile> {
+    let Value::Sequence { items: added, .. } = seq(0x300A_00B0, vec![beam]).value else {
+        unreachable!("a sequence");
+    };
+    session_objects(seed, spec)
+        .map(|(name, mut object)| {
+            if name == plan {
+                for element in &mut object.elements {
+                    if element.tag != 0x300A_00B0 {
+                        continue;
+                    }
+                    if let Value::Sequence { items, .. } = &mut element.value {
+                        items.extend(added.iter().cloned());
+                    }
+                }
+            }
+            CorpusFile {
+                bytes: encode(&object, &EXPLICIT_LE),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// The small session's RT Plan, to which [`stepping_session`] adds an arc.
+pub const STEPPING_PLAN: &str = "rt/rtplan-01.dcm";
+
+/// The name of the arc [`stepping_session`] adds.
+pub const STEPPING_BEAM: &str = "ARC";
+
+/// The Gantry Angle (300A,011E) each of its control points holds, in
+/// degrees, one per control point.
+pub const STEPPING_GANTRY: [f64; 5] = [180.0, 225.0, 270.0, 315.0, 0.0];
+
+/// The small session, its RT Plan ([`STEPPING_PLAN`]) given a third beam,
+/// [`STEPPING_BEAM`], a photon arc of one control point per
+/// [`STEPPING_GANTRY`], for control-point stepping (11.11). Each control
+/// point holds its Gantry Angle and Cumulative Meterset Weight. The first
+/// also holds collimator 30 and couch 0, its Isocenter Position
+/// [`OBLIQUE_ISOCENTRE`] in the planning CT, ASYMX jaws −50 / 50, ASYMY
+/// −60 / 60 and an MLCX of four leaf pairs, all open, 20, 10, 10 and 20 mm
+/// wide; the third holds ASYMY −40 / 40 and the MLCX with its two middle
+/// pairs closed. Every value a control point does not hold is inherited.
+/// The plan's other beams are as they are.
+pub fn stepping_session(seed: u64) -> Vec<CorpusFile> {
+    with_beam_added(
+        seed,
+        &SessionSpec::SMALL,
+        STEPPING_PLAN,
+        stepping_beam(Vec::new()),
+    )
+}
+
+/// The Leaf Position Boundaries (300A,00BE) of [`bev_session`]'s MLCX, in
+/// mm: four pairs, 10 mm wide.
+pub const BEV_LEAF_BOUNDARIES: [f64; 5] = [-20.0, -10.0, 0.0, 10.0, 20.0];
+
+/// [`stepping_session`], its arc given a Beam Limiting Device Sequence
+/// (300A,00B6) of ASYMX, ASYMY and an MLCX of four leaf pairs with
+/// [`BEV_LEAF_BOUNDARIES`], so the beam's-eye view (11.12) can draw its
+/// leaves: at the first control point every pair is open, at the third the
+/// two middle pairs are closed.
+pub fn bev_session(seed: u64) -> Vec<CorpusFile> {
+    bev_session_of(seed, &SessionSpec::SMALL)
+}
+
+/// [`bev_session`] made from the session `spec` in place of the small one:
+/// the pilot gate's DRR frame rate (11.13) draws the arc over the pilot CT
+/// ([`SessionSpec::PILOT_CT`]).
+pub fn bev_session_of(seed: u64, spec: &SessionSpec) -> Vec<CorpusFile> {
+    let device =
+        |kind: &str, pairs: &str| vec![t(0x300A_00B8, "CS", kind), t(0x300A_00BC, "IS", pairs)];
+    let mut mlc = device("MLCX", &(BEV_LEAF_BOUNDARIES.len() - 1).to_string());
+    let bounds: Vec<String> = BEV_LEAF_BOUNDARIES.iter().map(|b| ds(*b)).collect();
+    mlc.push(t(0x300A_00BE, "DS", &bounds.join("\\")));
+    let layout = seq(
+        0x300A_00B6,
+        vec![device("ASYMX", "1"), device("ASYMY", "1"), mlc],
+    );
+    with_beam_added(seed, spec, STEPPING_PLAN, stepping_beam(vec![layout]))
+}
+
+/// [`stepping_session`]'s arc, with `extra` after its Beam Number.
+fn stepping_beam(extra: Vec<Element>) -> Vec<Element> {
+    let [x, y, z] = OBLIQUE_ISOCENTRE;
+    let device = |kind: &str, positions: &str| {
+        vec![t(0x300A_00B8, "CS", kind), t(0x300A_011C, "DS", positions)]
+    };
+    let last = (STEPPING_GANTRY.len() - 1) as f64;
+    let points = STEPPING_GANTRY
+        .iter()
+        .enumerate()
+        .map(|(i, gantry)| {
+            let mut point = vec![t(0x300A_0112, "IS", &i.to_string())];
+            match i {
+                0 => point.push(seq(
+                    0x300A_011A,
+                    vec![
+                        device("ASYMX", "-50\\50"),
+                        device("ASYMY", "-60\\60"),
+                        device("MLCX", "-10\\-5\\-5\\-10\\10\\5\\5\\10"),
+                    ],
+                )),
+                2 => point.push(seq(
+                    0x300A_011A,
+                    vec![
+                        device("ASYMY", "-40\\40"),
+                        device("MLCX", "-10\\0\\0\\-10\\10\\0\\0\\10"),
+                    ],
+                )),
+                _ => {}
+            }
+            point.push(t(0x300A_011E, "DS", &ds(*gantry)));
+            if i == 0 {
+                point.extend([
+                    t(0x300A_0120, "DS", "30"),
+                    t(0x300A_0122, "DS", "0"),
+                    t(0x300A_012C, "DS", &format!("{x}\\{y}\\{z}")),
+                ]);
+            }
+            point.push(t(0x300A_0134, "DS", &ds(i as f64 / last)));
+            point
+        })
+        .collect();
+    let mut beam = extra;
+    beam.extend([
+        t(0x300A_00C0, "IS", "3"),
+        t(0x300A_00C2, "LO", STEPPING_BEAM),
+        t(0x300A_00C4, "CS", "DYNAMIC"),
+        t(0x300A_00C6, "CS", "PHOTON"),
+        t(0x300A_0110, "IS", &STEPPING_GANTRY.len().to_string()),
+        seq(0x300A_0111, points),
+    ]);
+    beam
+}
+
 /// The known answers of `beams`: each value in force at each control
 /// point, worked out by the rule the module documentation gives.
 fn known(beams: Vec<BeamSpec>) -> Vec<KnownBeam> {
@@ -891,6 +1079,80 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_oblique_session_adds_a_gantry_40_beam_and_changes_nothing_else() {
+        let plain = crate::session(DEFAULT_SEED, &SessionSpec::SMALL);
+        let oblique = oblique_session(DEFAULT_SEED);
+        assert_eq!(oblique.len(), plain.len());
+        for (file, before) in oblique.iter().zip(&plain) {
+            assert_eq!(file.name, before.name);
+            if file.name != OBLIQUE_PLAN {
+                assert_eq!(file.bytes, before.bytes, "{}", file.name);
+            }
+        }
+        let plan = parsed(&oblique, OBLIQUE_PLAN);
+        let beams = items(&plan.body, 0x300A_00B0);
+        assert_eq!(beams.len(), 3);
+        let old = items(&parsed(&plain, OBLIQUE_PLAN).body, 0x300A_00B0);
+        assert_eq!(beams[..2], old[..], "the other beams as they were");
+        assert_eq!(text(&beams[2], 0x300A_00C2).as_deref(), Some(OBLIQUE_BEAM));
+        let first = &items(&beams[2], 0x300A_0111)[0];
+        assert_eq!(number(first, 0x300A_011E), Some(OBLIQUE_GANTRY));
+        assert_eq!(number(first, 0x300A_0120), Some(0.0));
+        assert_eq!(number(first, 0x300A_0122), Some(0.0));
+        assert_eq!(numbers(first, 0x300A_012C), OBLIQUE_ISOCENTRE);
+    }
+
+    #[test]
+    fn the_stepping_session_adds_an_arc_and_changes_nothing_else() {
+        let plain = crate::session(DEFAULT_SEED, &SessionSpec::SMALL);
+        let stepping = stepping_session(DEFAULT_SEED);
+        assert_eq!(stepping.len(), plain.len());
+        for (file, before) in stepping.iter().zip(&plain) {
+            assert_eq!(file.name, before.name);
+            if file.name != STEPPING_PLAN {
+                assert_eq!(file.bytes, before.bytes, "{}", file.name);
+            }
+        }
+        let plan = parsed(&stepping, STEPPING_PLAN);
+        let beams = items(&plan.body, 0x300A_00B0);
+        assert_eq!(beams.len(), 3);
+        let old = items(&parsed(&plain, STEPPING_PLAN).body, 0x300A_00B0);
+        assert_eq!(beams[..2], old[..], "the other beams as they were");
+        assert_eq!(text(&beams[2], 0x300A_00C2).as_deref(), Some(STEPPING_BEAM));
+        let points = items(&beams[2], 0x300A_0111);
+        assert_eq!(points.len(), STEPPING_GANTRY.len());
+        for (point, gantry) in points.iter().zip(STEPPING_GANTRY) {
+            assert_eq!(number(point, 0x300A_011E), Some(gantry));
+        }
+        assert_eq!(numbers(&points[0], 0x300A_012C), OBLIQUE_ISOCENTRE);
+        assert_eq!(items(&points[0], 0x300A_011A).len(), 3);
+        assert_eq!(items(&points[1], 0x300A_011A).len(), 0, "inherited");
+        assert_eq!(items(&points[2], 0x300A_011A).len(), 2);
+    }
+
+    // The pilot gate's DRR frame rate: the arc over another session's CT,
+    // here the pilot CT's spec built with small images, so the test stays
+    // quick.
+    #[test]
+    fn the_bev_session_of_another_spec_adds_the_arc_to_its_plan() {
+        let spec = SessionSpec {
+            image_size: 4,
+            ..SessionSpec::PILOT_CT
+        };
+        let files = bev_session_of(DEFAULT_SEED, &spec);
+        assert_eq!(files.len(), spec.file_count());
+        let plan = parsed(&files, STEPPING_PLAN);
+        let beams = items(&plan.body, 0x300A_00B0);
+        assert_eq!(beams.len(), 3);
+        assert_eq!(text(&beams[2], 0x300A_00C2).as_deref(), Some(STEPPING_BEAM));
+        assert_eq!(items(&beams[2], 0x300A_00B6).len(), 3, "jaws and MLC");
+        assert_eq!(
+            bev_session(DEFAULT_SEED),
+            bev_session_of(DEFAULT_SEED, &SessionSpec::SMALL)
+        );
     }
 
     /// Checks `answers` against the beams of `file`, reading each control

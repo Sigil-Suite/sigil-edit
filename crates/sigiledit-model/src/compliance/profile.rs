@@ -170,25 +170,26 @@ fn requirement(rule: &ProfileRule) -> String {
     standard::profile_text(rule).map_or_else(|| rule.summary.clone(), str::to_owned)
 }
 
-/// *IHE-RO TPPC · RO TF-3 § 7.4.4.1.2: RT Plan Label (300A,0002) R+: ….
-/// Not met: RT Plan Label is present with a value.*: the rule's source, the
-/// requirement as the document writes it, and what is not met. Without the
-/// Technical Framework's text (the `standard-text` feature), the source and
-/// what is not met, in the rule's own words: *IHE-RO TPPC · RO TF-3 §
-/// 7.4.4.1.2: Not met: RT Plan Label is present with a value.*
+/// *Not met: RT Plan Label is present with a value. RT Plan Label
+/// (300A,0002) R+: …. IHE-RO TPPC · RO TF-3 § 7.4.4.1.2.*: what is not met,
+/// in the rule's own words, the requirement as the document writes it, and
+/// the rule's source, as a DICOM finding's message orders them. Without the
+/// Technical Framework's text (the `standard-text` feature), what is not
+/// met and the source: *Not met: RT Plan Label is present with a value.
+/// IHE-RO TPPC · RO TF-3 § 7.4.4.1.2.*
 fn message(rule: &ProfileRule) -> String {
     message_with(rule, standard::profile_text(rule))
 }
 
 fn message_with(rule: &ProfileRule, text: Option<&str>) -> String {
-    let summary = rule.summary.trim_end_matches('.');
+    let summary = rule.summary.trim().trim_end_matches('.');
+    let citation = rule.citation();
     match text {
         Some(text) => format!(
-            "{}: {}. Not met: {summary}.",
-            rule.citation(),
-            text.trim_end_matches('.')
+            "Not met: {summary}. {}. {citation}.",
+            text.trim().trim_end_matches('.')
         ),
-        None => format!("{}: Not met: {summary}.", rule.citation()),
+        None => format!("Not met: {summary}. {citation}."),
     }
 }
 
@@ -253,12 +254,16 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "{}: Not met: {}.",
-                rule.citation(),
-                rule.summary.trim_end_matches('.')
+                "Not met: {}. {}.",
+                rule.summary.trim_end_matches('.'),
+                rule.citation()
             )
         );
-        assert!(message.starts_with("IHE-RO TPPC · RO TF-3 § "), "{message}");
+        assert!(message.starts_with("Not met: "), "{message}");
+        assert!(
+            message.contains(". IHE-RO TPPC · RO TF-3 § "),
+            "the source comes last: {message}"
+        );
         assert!(rule.source_url().starts_with("https://"));
         if !standard::has_text() {
             assert_eq!(standard::profile_text(rule), None);
@@ -267,15 +272,17 @@ mod tests {
         }
     }
 
+    // @unit: what is not met comes first, then the requirement, then its
+    // source.
     #[test]
-    fn with_a_text_the_message_quotes_it_before_what_is_not_met() {
+    fn with_a_text_the_message_quotes_it_after_what_is_not_met() {
         let rule = tppc_042();
         assert_eq!(
             message_with(rule, Some("A requirement.")),
             format!(
-                "{}: A requirement. Not met: {}.",
-                rule.citation(),
-                rule.summary.trim_end_matches('.')
+                "Not met: {}. A requirement. {}.",
+                rule.summary.trim_end_matches('.'),
+                rule.citation()
             )
         );
     }

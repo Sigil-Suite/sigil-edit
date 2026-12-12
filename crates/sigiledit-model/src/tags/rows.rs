@@ -1215,7 +1215,9 @@ mod tests {
         let issue = date.issue.as_ref().unwrap();
         assert_eq!(issue.label, "VR");
         assert!(
-            issue.tooltip.starts_with("DICOM PS3.3 Table "),
+            issue
+                .tooltip
+                .starts_with("\"2026-01-01\" is not a date in the form YYYYMMDD. "),
             "{}",
             issue.tooltip
         );
@@ -1238,6 +1240,42 @@ mod tests {
                 .path
                 .element(&crate::tags::path::tests::file())
                 .is_none()
+        );
+    }
+
+    // @req-13.2 @unit: a File Meta Information row whose value breaks its
+    // VR carries its warning, as a body row does.
+    #[test]
+    fn mark_issues_marks_a_file_meta_information_row() {
+        let uid = b"1.3.6.1.4.1.25111.0023.20160219.144712.00.1.00.0001";
+        let (mut rows, results) = checked_plan(
+            |file| {
+                let element = file
+                    .meta
+                    .elements
+                    .iter_mut()
+                    .find(|e| e.tag == 0x0002_0003)
+                    .unwrap();
+                element.value = Value::Bytes(uid.to_vec());
+            },
+            |_, _| {},
+        );
+        mark_issues(&mut rows, FileId(0), &results);
+        let meta = row(&rows, "(0002,0003)");
+        assert_eq!(meta.path.part, Part::Meta);
+        let issue = meta.issue.as_ref().expect("the meta row's warning");
+        assert_eq!(issue.label, "VR");
+        assert!(
+            issue
+                .tooltip
+                .contains("components 0023, 00, 00 and 0001 start with 0"),
+            "{}",
+            issue.tooltip
+        );
+        assert!(
+            issue.tooltip.ends_with(". DICOM PS3.5 2026c · 9.1."),
+            "{}",
+            issue.tooltip
         );
     }
 

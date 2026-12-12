@@ -24,6 +24,7 @@ mod agent_review_save;
 mod agent_rt_tools;
 mod app_shell;
 mod arc_edit;
+mod bev;
 mod bulk_edit;
 mod compare_files;
 mod compliance;

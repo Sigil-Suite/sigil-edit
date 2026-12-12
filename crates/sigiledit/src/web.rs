@@ -811,6 +811,14 @@ mod test_hook {
         with_session(|session| session.window().invoke_open_graphics())
     }
 
+    /// View › Beam's-Eye View: shows the beam's-eye view (SE-78), on the
+    /// first beam of the first open plan with beams, or saying there is
+    /// none.
+    #[wasm_bindgen(js_name = testOpenBeamsEye)]
+    pub fn open_beams_eye() -> Result<(), JsValue> {
+        with_session(|session| session.window().invoke_open_beams_eye())
+    }
+
     /// View › Find in All Files, then a search for `text`, as the user
     /// types it in the search box.
     #[wasm_bindgen(js_name = testSearch)]

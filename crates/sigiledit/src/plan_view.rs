@@ -729,6 +729,11 @@ impl PlanViewState {
         self.rebuild();
     }
 
+    /// The file shown, if any.
+    pub fn shown(&self) -> Option<FileId> {
+        self.shown
+    }
+
     /// The tag-tree row that selecting row `index` selects: the beam's Beam
     /// Sequence item, or the control point's Control Point Sequence item. A
     /// leaf row has none.
@@ -848,6 +853,7 @@ mod tests {
             },
             couch: Held::Absent,
             cumulative_mu: (p > 0).then_some(125.0),
+            cumulative_weight: Some(if p > 0 { 0.5 } else { 0.0 }),
             jaws: [
                 Held::Own(-50.0),
                 Held::Own(50.0),
@@ -870,12 +876,14 @@ mod tests {
                     beam_type: Some("DYNAMIC".to_owned()),
                     radiation_type: Some("PHOTON".to_owned()),
                     meterset: Some(250.0),
+                    sad: Some(1000.0),
                     rotation: Some("CW".to_owned()),
                     control_points: vec![
                         point(0, 0, Held::Own(mlc.clone())),
                         point(0, 1, Held::Inherited(mlc)),
                     ],
                     path: beam_path(0),
+                    mlc: None,
                 },
                 Beam {
                     number: Some("2".to_owned()),
@@ -883,9 +891,11 @@ mod tests {
                     beam_type: None,
                     radiation_type: Some("ELECTRON".to_owned()),
                     meterset: None,
+                    sad: None,
                     rotation: None,
                     control_points: vec![point(1, 0, Held::Absent)],
                     path: beam_path(1),
+                    mlc: None,
                 },
             ],
         }

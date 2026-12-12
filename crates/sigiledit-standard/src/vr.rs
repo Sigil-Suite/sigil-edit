@@ -8,7 +8,10 @@
 //! VR, each citing its cell in the table.
 //!
 //! [`check_text`] checks a value as a person types it, and gives a reason a
-//! person can read for each value that fails, such as `not a real date`.
+//! person can read for each value that fails, naming the failing part and
+//! the form expected, such as `not a real date: month 13 is out of range,
+//! as months run from 01 to 12`. [`Reason::section`] gives the section of
+//! PS3.5 that holds the rule broken.
 //! [`check_length`] checks the byte length of a binary value.
 //!
 //! - A value with several values separated by `\` is checked value by value,
@@ -55,7 +58,183 @@ pub fn rule(vr: &str) -> Option<&'static VrRule> {
     rules().iter().find(|r| r.vr == vr)
 }
 
-/// Why a value does not follow its VR.
+/// A part of a date that is not on the calendar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatePart {
+    /// A month outside 01 to 12.
+    Month(u32),
+    /// A day outside the days of its month.
+    Day {
+        /// The day.
+        day: u32,
+        /// The month, 1 to 12.
+        month: u32,
+        /// The year, which decides February's days.
+        year: u32,
+    },
+}
+
+/// The English name of `month`, 1 to 12.
+fn month_name(month: u32) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    NAMES
+        .get(month.wrapping_sub(1) as usize)
+        .copied()
+        .unwrap_or("the month")
+}
+
+/// *month 13 is out of range, as months run from 01 to 12*, or *day 31 of
+/// April is out of range, as April has 30 days*; February with its year.
+impl fmt::Display for DatePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            DatePart::Month(month) => write!(
+                f,
+                "month {month:02} is out of range, as months run from 01 to 12"
+            ),
+            DatePart::Day { day, month, year } => {
+                let name = if month == 2 {
+                    format!("{} {year:04}", month_name(month))
+                } else {
+                    month_name(month).to_owned()
+                };
+                write!(
+                    f,
+                    "day {day:02} of {name} is out of range, as {name} has {} days",
+                    days_in_month(year, month)
+                )
+            }
+        }
+    }
+}
+
+/// A part of a time that is not a time of day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimePart {
+    /// An hour above 23.
+    Hour(u32),
+    /// A minute above 59.
+    Minute(u32),
+    /// A second above 60 (60 is a leap second).
+    Second(u32),
+}
+
+/// *hour 24 is out of range, as hours run from 00 to 23*.
+impl fmt::Display for TimePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, value, most) = match *self {
+            TimePart::Hour(value) => ("hour", value, 23),
+            TimePart::Minute(value) => ("minute", value, 59),
+            TimePart::Second(value) => ("second", value, 60),
+        };
+        write!(
+            f,
+            "{name} {value:02} is out of range, as {name}s run from 00 to {most}"
+        )
+    }
+}
+
+/// What is wrong with a UID's components (PS3.5 9.1): each component that
+/// starts with 0 but is not the single digit 0, each empty component, and
+/// each character that is not a digit or a dot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UidFaults {
+    /// The components with a leading zero, as written, in order.
+    pub leading_zeros: Vec<String>,
+    /// The positions, from 1, of the empty components.
+    pub empty: Vec<usize>,
+    /// The characters that are not a digit or a dot, each once, in order.
+    pub characters: Vec<char>,
+}
+
+impl UidFaults {
+    fn is_empty(&self) -> bool {
+        self.leading_zeros.is_empty() && self.empty.is_empty() && self.characters.is_empty()
+    }
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// A character as a reason names it: `'a'`, or `U+0009` for a control
+/// character.
+fn character_text(character: char) -> String {
+    if character.is_control() {
+        format!("U+{:04X}", u32::from(character))
+    } else {
+        format!("'{character}'")
+    }
+}
+
+/// *components 0023 and 00 start with 0, and a component may start with 0
+/// only if it is the single digit 0*, with a clause for each kind of fault,
+/// `; ` between.
+impl fmt::Display for UidFaults {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut clauses = Vec::new();
+        match self.leading_zeros.as_slice() {
+            [] => {}
+            [only] => clauses.push(format!("component {only} starts with 0")),
+            many => clauses.push(format!("components {} start with 0", list(many))),
+        }
+        if let Some(last) = clauses.last_mut() {
+            last.push_str(", and a component may start with 0 only if it is the single digit 0");
+        }
+        if !self.empty.is_empty() {
+            let positions: Vec<String> = self.empty.iter().map(ToString::to_string).collect();
+            let (noun, verb) = if positions.len() == 1 {
+                ("component", "is")
+            } else {
+                ("components", "are")
+            };
+            clauses.push(format!(
+                "{noun} {} {verb} empty, and each component must have at least one digit, \
+                 with one dot between components and none at the start or end",
+                list(&positions)
+            ));
+        }
+        if !self.characters.is_empty() {
+            let characters: Vec<String> = self
+                .characters
+                .iter()
+                .copied()
+                .map(character_text)
+                .collect();
+            let noun = if characters.len() == 1 {
+                "the character"
+            } else {
+                "the characters"
+            };
+            clauses.push(format!(
+                "it holds {noun} {}, and a UID holds only the digits 0 to 9 and dots",
+                list(&characters)
+            ));
+        }
+        f.write_str(&clauses.join("; "))
+    }
+}
+
+/// Why a value does not follow its VR. Each reason names the failing part
+/// and the form or range the VR expects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
     /// Longer than the VR allows, in its unit.
@@ -64,28 +243,37 @@ pub enum Reason {
         max: u64,
         /// What the maximum counts.
         unit: LengthUnit,
+        /// The length found, in the same unit.
+        found: u64,
     },
     /// PN: a component group longer than the VR allows, in characters.
     GroupTooLong {
         /// The most a component group may hold.
         max: u64,
+        /// The length of the longest group, in characters.
+        found: u64,
     },
-    /// DA, DT: eight digits, but not a date of the calendar.
-    NotARealDate,
+    /// DA, DT: the digits of a date, but not a date of the calendar.
+    NotARealDate(DatePart),
     /// DA: not eight digits.
     NotADate,
-    /// TM: not `HH[MM[SS[.F]]]`, or not a time of day.
+    /// TM: not `HH[MM[SS[.F]]]`.
     NotATime,
+    /// TM, DT: the digits of a time, but not a time of day.
+    NotARealTime(TimePart),
     /// DT: not `YYYY[MM[DD[HH[MM[SS[.F]]]]]][&ZZXX]`.
     NotADateTime,
+    /// DT: an offset from UTC outside -1200 to +1400, as written.
+    OffsetOutOfRange(String),
     /// AS: not `nnnD`, `nnnW`, `nnnM` or `nnnY`.
     NotAnAge,
     /// DS: not a fixed or floating point number.
     NotADecimalString,
     /// IS: not an integer.
     NotAnIntegerString,
-    /// UI: not dot-separated numbers without leading zeros.
-    MalformedUid,
+    /// UI: not dot-separated numbers without leading zeros, and what is
+    /// wrong.
+    MalformedUid(UidFaults),
     /// A character the VR does not allow.
     Character {
         /// The first such character.
@@ -96,9 +284,15 @@ pub enum Reason {
     /// AE: only spaces.
     OnlySpaces,
     /// PN: more than three component groups.
-    TooManyGroups,
+    TooManyGroups {
+        /// How many there are.
+        found: usize,
+    },
     /// PN: more than five components in a group.
-    TooManyComponents,
+    TooManyComponents {
+        /// How many the group has.
+        found: usize,
+    },
     /// A binary integer typed as something other than a whole number.
     NotAWholeNumber,
     /// A number outside the range the VR can hold.
@@ -125,43 +319,118 @@ pub enum Reason {
     UnknownVr(String),
 }
 
+impl Reason {
+    /// The section of PS3.5 that holds the rule a value of `vr` breaks for
+    /// this reason: `9.1` for UI, `6.2.1` for PN's component groups and
+    /// components, and `6.2` (Table 6.2-1) for the rest.
+    pub fn section(&self, vr: &str) -> &'static str {
+        match self {
+            Self::GroupTooLong { .. }
+            | Self::TooManyGroups { .. }
+            | Self::TooManyComponents { .. } => "6.2.1",
+            _ if vr == "UI" => "9.1",
+            _ => "6.2",
+        }
+    }
+}
+
+/// The characters `vr` holds, for a reason that names one it does not:
+/// `CS holds only upper-case letters, digits, spaces and underscores`.
+fn repertoire_text(vr: &str) -> Option<String> {
+    let text = match rule(vr)?.repertoire {
+        Repertoire::ApplicationEntity => {
+            "holds the default repertoire without the backslash and the control characters"
+        }
+        Repertoire::CodeString => "holds only upper-case letters, digits, spaces and underscores",
+        Repertoire::Uri => "holds only the characters RFC 3986 allows in a URI",
+        Repertoire::String => "holds no backslash and no control characters",
+        Repertoire::Text => {
+            "holds no control characters other than tab, line feed, form feed and carriage return"
+        }
+        _ => return None,
+    };
+    Some(format!("{vr} {text}"))
+}
+
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLong { max, unit } => {
+            Self::TooLong { max, unit, found } => {
                 let unit = match unit {
                     LengthUnit::Characters => "characters",
                     LengthUnit::Bytes => "bytes",
                 };
-                write!(f, "longer than {max} {unit}")
+                write!(f, "longer than {max} {unit}: it has {found}")
             }
-            Self::GroupTooLong { max } => {
-                write!(f, "a component group is longer than {max} characters")
-            }
-            Self::NotARealDate => f.write_str("not a real date"),
+            Self::GroupTooLong { max, found } => write!(
+                f,
+                "a component group is longer than {max} characters: it has {found}"
+            ),
+            Self::NotARealDate(part) => write!(f, "not a real date: {part}"),
             Self::NotADate => f.write_str("not a date in the form YYYYMMDD"),
-            Self::NotATime => f.write_str("not a time"),
-            Self::NotADateTime => f.write_str("not a date and time"),
-            Self::NotAnAge => f.write_str("not an age such as 045Y"),
-            Self::NotADecimalString => f.write_str("not a decimal string"),
-            Self::NotAnIntegerString => f.write_str("not an integer string"),
-            Self::MalformedUid => f.write_str("malformed UID"),
-            Self::Character { character, vr } if character.is_control() => write!(
-                f,
-                "contains the control character U+{:04X}, which {vr} does not allow",
-                u32::from(*character)
+            Self::NotATime => f.write_str(
+                "not a time in the form HH, HHMM, HHMMSS or HHMMSS.FFFFFF, \
+                 with 1 to 6 digits after the point",
             ),
-            Self::Character { character, vr } => write!(
-                f,
-                "contains the character '{character}', which {vr} does not allow"
+            Self::NotARealTime(part) => write!(f, "not a real time: {part}"),
+            Self::NotADateTime => f.write_str(
+                "not a date and time in the form YYYYMMDDHHMMSS.FFFFFF&ZZXX, \
+                 where the parts after YYYY may be left off from the right \
+                 and the offset &ZZXX, such as +0100, is optional",
             ),
-            Self::OnlySpaces => f.write_str("only spaces"),
-            Self::TooManyGroups => f.write_str("more than three component groups"),
-            Self::TooManyComponents => f.write_str("more than five components"),
-            Self::NotAWholeNumber => f.write_str("not a whole number"),
+            Self::OffsetOutOfRange(offset) => write!(
+                f,
+                "not a date and time: the offset {offset} is out of range, \
+                 as offsets run from -1200 to +1400 with minutes 00 to 59"
+            ),
+            Self::NotAnAge => {
+                f.write_str("not an age in the form nnnD, nnnW, nnnM or nnnY, such as 045Y")
+            }
+            Self::NotADecimalString => f.write_str(
+                "not a decimal string: a fixed or floating point number such as 12.5 or -1.5E-3",
+            ),
+            Self::NotAnIntegerString => {
+                f.write_str("not an integer string: a whole number such as 42 or -7")
+            }
+            Self::MalformedUid(faults) if faults.is_empty() => f.write_str("malformed UID"),
+            Self::MalformedUid(faults) => write!(f, "malformed UID: {faults}"),
+            Self::Character { character, vr } => {
+                if character.is_control() {
+                    write!(
+                        f,
+                        "contains the control character {}, which {vr} does not allow",
+                        character_text(*character)
+                    )?;
+                } else {
+                    write!(
+                        f,
+                        "contains the character {}, which {vr} does not allow",
+                        character_text(*character)
+                    )?;
+                }
+                match repertoire_text(vr) {
+                    Some(text) => write!(f, ": {text}"),
+                    None => Ok(()),
+                }
+            }
+            Self::OnlySpaces => {
+                f.write_str("only spaces, and AE needs a character other than a space")
+            }
+            Self::TooManyGroups { found } => write!(
+                f,
+                "{found} component groups, more than the three a name may have, separated by \"=\""
+            ),
+            Self::TooManyComponents { found } => write!(
+                f,
+                "{found} components in a group, more than the five a group may have, \
+                 separated by \"^\""
+            ),
+            Self::NotAWholeNumber => f.write_str("not a whole number such as 42"),
             Self::OutOfRange { vr, range } => write!(f, "out of range for {vr} ({range})"),
-            Self::NotANumber => f.write_str("not a number"),
-            Self::NotATag => f.write_str("not a tag"),
+            Self::NotANumber => f.write_str("not a number such as 12.5 or -1.5E-3"),
+            Self::NotATag => f.write_str(
+                "not a tag in the form (gggg,eeee), gggg,eeee or ggggeeee, in hexadecimal",
+            ),
             Self::NoTextForm => f.write_str("has no text form"),
             Self::NotAMultiple { length, unit } => {
                 write!(f, "length {length} is not a multiple of {unit} bytes")
@@ -265,6 +534,7 @@ pub fn check_length(vr: &str, byte_len: u64) -> Result<(), Problem> {
         return Err(Problem::single(Reason::TooLong {
             max,
             unit: LengthUnit::Bytes,
+            found: byte_len,
         }));
     }
     Ok(())
@@ -287,11 +557,31 @@ fn is_code_string_char(c: char) -> bool {
 }
 
 fn uid_form(text: &str) -> bool {
-    text.split('.').all(|component| {
-        !component.is_empty()
-            && component.bytes().all(|b| b.is_ascii_digit())
-            && (component == "0" || !component.starts_with('0'))
-    })
+    uid_faults(text).is_none()
+}
+
+/// What is wrong with the components of the UID `text` (PS3.5 9.1), or
+/// `None` when nothing is. A component with a character that is not a
+/// digit is named by the character, not by a leading zero.
+fn uid_faults(text: &str) -> Option<UidFaults> {
+    let mut faults = UidFaults::default();
+    for (index, component) in text.split('.').enumerate() {
+        if component.is_empty() {
+            faults.empty.push(index + 1);
+            continue;
+        }
+        let mut stray = false;
+        for c in component.chars().filter(|c| !c.is_ascii_digit()) {
+            stray = true;
+            if !faults.characters.contains(&c) {
+                faults.characters.push(c);
+            }
+        }
+        if !stray && component != "0" && component.starts_with('0') {
+            faults.leading_zeros.push(component.to_owned());
+        }
+    }
+    (!faults.is_empty()).then_some(faults)
 }
 
 /// Whether RFC 3986 Section 2 allows `c` in a URI: the unreserved and
@@ -348,7 +638,8 @@ fn allows(repertoire: Repertoire, c: char) -> bool {
 
 /// The reason a VR with a form of its own gives for any value that does not
 /// have that form, a stray character included: `abc` is not a decimal
-/// string. `None` for the VRs whose stray characters are named.
+/// string. `None` for the VRs whose stray characters are named, UI among
+/// them, whose reason names each fault of its components.
 fn form_reason(format: Format) -> Option<Reason> {
     match format {
         Format::Age => Some(Reason::NotAnAge),
@@ -357,7 +648,6 @@ fn form_reason(format: Format) -> Option<Reason> {
         Format::DecimalString => Some(Reason::NotADecimalString),
         Format::IntegerString => Some(Reason::NotAnIntegerString),
         Format::Time => Some(Reason::NotATime),
-        Format::Uid => Some(Reason::MalformedUid),
         _ => None,
     }
 }
@@ -378,7 +668,10 @@ fn check_value(rule: &VrRule, raw: &str) -> Result<(), Reason> {
     if value.is_empty() {
         return Ok(());
     }
-    if let Some(character) = value.chars().find(|&c| !allows(rule.repertoire, c)) {
+    // A UID's stray characters are named with its other faults, below.
+    if rule.format != Format::Uid
+        && let Some(character) = value.chars().find(|&c| !allows(rule.repertoire, c))
+    {
         return Err(form_reason(rule.format).unwrap_or(Reason::Character {
             character,
             vr: rule.vr.clone(),
@@ -395,6 +688,7 @@ fn check_value(rule: &VrRule, raw: &str) -> Result<(), Reason> {
             return Err(Reason::TooLong {
                 max,
                 unit: rule.length_unit,
+                found: length as u64,
             });
         }
     }
@@ -411,8 +705,8 @@ fn check_format(rule: &VrRule, value: &str) -> Result<(), Reason> {
             .then_some(())
             .ok_or(Reason::NotADecimalString),
         Format::IntegerString => check_integer(value, vr, 32, true),
-        Format::Time => is_time(value).then_some(()).ok_or(Reason::NotATime),
-        Format::Uid => uid_form(value).then_some(()).ok_or(Reason::MalformedUid),
+        Format::Time => check_time(value),
+        Format::Uid => uid_faults(value).map_or(Ok(()), |faults| Err(Reason::MalformedUid(faults))),
         Format::PersonName => check_person_name(value, rule.max_length),
         Format::Unsigned(bits) => check_integer(value, vr, bits, false),
         Format::Signed(bits) => check_integer(value, vr, bits, true),
@@ -454,44 +748,54 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Whether the digits `YYYY[MM[DD]]` name a date of the calendar.
-fn is_real_date(digits: &str) -> bool {
+/// Whether the digits `YYYY[MM[DD]]` name a date of the calendar, and if
+/// not, the part that is out of range.
+fn real_date(digits: &str) -> Result<(), DatePart> {
     let year = number(&digits[..4]);
-    let month = if digits.len() >= 6 {
-        number(&digits[4..6])
+    if digits.len() < 6 {
+        return Ok(());
+    }
+    let month = number(&digits[4..6]);
+    if !(1..=12).contains(&month) {
+        return Err(DatePart::Month(month));
+    }
+    if digits.len() < 8 {
+        return Ok(());
+    }
+    let day = number(&digits[6..8]);
+    if (1..=days_in_month(year, month)).contains(&day) {
+        Ok(())
     } else {
-        1
-    };
-    let day = if digits.len() >= 8 {
-        number(&digits[6..8])
-    } else {
-        1
-    };
-    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
+        Err(DatePart::Day { day, month, year })
+    }
 }
 
 fn check_date(value: &str) -> Result<(), Reason> {
     if value.len() != 8 || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Reason::NotADate);
     }
-    is_real_date(value)
-        .then_some(())
-        .ok_or(Reason::NotARealDate)
+    real_date(value).map_err(Reason::NotARealDate)
 }
 
-/// Whether the digits `HH[MM[SS]]` name a time of day: seconds go to 60 for
-/// a leap second.
-fn is_real_time(digits: &str) -> bool {
+/// Whether the digits `HH[MM[SS]]` name a time of day, and if not, the
+/// part that is out of range: seconds go to 60 for a leap second.
+fn real_time(digits: &str) -> Result<(), TimePart> {
     let limits = [23, 59, 60];
-    digits
-        .as_bytes()
-        .chunks(2)
-        .zip(limits)
-        .all(|(pair, limit)| number(std::str::from_utf8(pair).unwrap_or("99")) <= limit)
+    for (index, (pair, limit)) in digits.as_bytes().chunks(2).zip(limits).enumerate() {
+        let value = number(std::str::from_utf8(pair).unwrap_or("99"));
+        if value > limit {
+            return Err(match index {
+                0 => TimePart::Hour(value),
+                1 => TimePart::Minute(value),
+                _ => TimePart::Second(value),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `HH[MM[SS[.F{1-6}]]]`.
-fn is_time(value: &str) -> bool {
+fn check_time(value: &str) -> Result<(), Reason> {
     let (digits, fraction) = match value.split_once('.') {
         Some((digits, fraction)) => (digits, Some(fraction)),
         None => (value, None),
@@ -503,7 +807,10 @@ fn is_time(value: &str) -> bool {
             digits.len() == 6 && (1..=6).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit())
         }
     };
-    digits_ok && fraction_ok && is_real_time(digits)
+    if !(digits_ok && fraction_ok) {
+        return Err(Reason::NotATime);
+    }
+    real_time(digits).map_err(Reason::NotARealTime)
 }
 
 /// `YYYY[MM[DD[HH[MM[SS[.F{1-6}]]]]]][&ZZXX]`, with the offset from -1200
@@ -522,7 +829,7 @@ fn check_date_time(value: &str) -> Result<(), Reason> {
         let (hours, minutes) = (number(&digits[..2]), number(&digits[2..]));
         let most = if sign == b'-' { 12 } else { 14 };
         if minutes > 59 || hours * 100 + minutes > most * 100 {
-            return Err(Reason::NotADateTime);
+            return Err(Reason::OffsetOutOfRange(offset.to_owned()));
         }
     }
     let (digits, fraction) = match main.split_once('.') {
@@ -539,11 +846,9 @@ fn check_date_time(value: &str) -> Result<(), Reason> {
     if !shape {
         return Err(Reason::NotADateTime);
     }
-    if !is_real_date(&digits[..digits.len().min(8)]) {
-        return Err(Reason::NotARealDate);
-    }
-    if digits.len() > 8 && !is_real_time(&digits[8..]) {
-        return Err(Reason::NotADateTime);
+    real_date(&digits[..digits.len().min(8)]).map_err(Reason::NotARealDate)?;
+    if digits.len() > 8 {
+        real_time(&digits[8..]).map_err(Reason::NotARealTime)?;
     }
     Ok(())
 }
@@ -652,16 +957,20 @@ pub fn parse_tag(text: &str) -> Option<u32> {
 fn check_person_name(value: &str, max: Option<u64>) -> Result<(), Reason> {
     let groups: Vec<&str> = value.split('=').collect();
     if groups.len() > 3 {
-        return Err(Reason::TooManyGroups);
+        return Err(Reason::TooManyGroups {
+            found: groups.len(),
+        });
     }
     for group in groups {
-        if group.split('^').count() > 5 {
-            return Err(Reason::TooManyComponents);
+        let components = group.split('^').count();
+        if components > 5 {
+            return Err(Reason::TooManyComponents { found: components });
         }
+        let length = group.chars().count() as u64;
         if let Some(max) = max
-            && group.chars().count() as u64 > max
+            && length > max
         {
-            return Err(Reason::GroupTooLong { max });
+            return Err(Reason::GroupTooLong { max, found: length });
         }
     }
     Ok(())
@@ -680,79 +989,156 @@ mod tests {
     }
     use Expect::{Fails, Valid};
 
+    const AGE: &str = "not an age in the form nnnD, nnnW, nnnM or nnnY, such as 045Y";
+    const TAG: &str = "not a tag in the form (gggg,eeee), gggg,eeee or ggggeeee, in hexadecimal";
+    const MONTH_13: &str = "not a real date: month 13 is out of range, as months run from 01 to 12";
+    const DECIMAL: &str =
+        "not a decimal string: a fixed or floating point number such as 12.5 or -1.5E-3";
+    const INTEGER: &str = "not an integer string: a whole number such as 42 or -7";
+    const DATE_TIME: &str = "not a date and time in the form YYYYMMDDHHMMSS.FFFFFF&ZZXX, \
+         where the parts after YYYY may be left off from the right \
+         and the offset &ZZXX, such as +0100, is optional";
+    const TIME: &str = "not a time in the form HH, HHMM, HHMMSS or HHMMSS.FFFFFF, \
+         with 1 to 6 digits after the point";
+    const NUMBER: &str = "not a number such as 12.5 or -1.5E-3";
+    const WHOLE: &str = "not a whole number such as 42";
+
     /// Each VR with values that pass and fail, and the reason each failing
     /// one gives.
     const CASES: &[(&str, &str, Expect)] = &[
         ("AE", "STORESCP", Valid),
         ("AE", " ARCHIVE  ", Valid),
-        ("AE", "SEVENTEEN_LETTERS", Fails("longer than 16 bytes")),
-        ("AE", "    ", Fails("only spaces")),
+        (
+            "AE",
+            "SEVENTEEN_LETTERS",
+            Fails("longer than 16 bytes: it has 17"),
+        ),
+        (
+            "AE",
+            "    ",
+            Fails("only spaces, and AE needs a character other than a space"),
+        ),
         (
             "AE",
             "CAFÉ",
-            Fails("contains the character 'É', which AE does not allow"),
+            Fails(
+                "contains the character 'É', which AE does not allow: AE holds the default repertoire without the backslash and the control characters",
+            ),
         ),
         (
             "AE",
             "A\tB",
-            Fails("contains the control character U+0009, which AE does not allow"),
+            Fails(
+                "contains the control character U+0009, which AE does not allow\
+                 : AE holds the default repertoire without the backslash and the control characters",
+            ),
         ),
         ("AS", "045Y", Valid),
         ("AS", "018M", Valid),
-        ("AS", "45Y", Fails("not an age such as 045Y")),
-        ("AS", "045", Fails("not an age such as 045Y")),
-        ("AS", "045y", Fails("not an age such as 045Y")),
+        ("AS", "45Y", Fails(AGE)),
+        ("AS", "045", Fails(AGE)),
+        ("AS", "045y", Fails(AGE)),
         ("AT", "(300A,011E)", Valid),
         ("AT", "300a,011e", Valid),
         ("AT", "300A011E", Valid),
-        ("AT", "(300A,011)", Fails("not a tag")),
-        ("AT", "GantryAngle", Fails("not a tag")),
+        ("AT", "(300A,011)", Fails(TAG)),
+        ("AT", "GantryAngle", Fails(TAG)),
         ("CS", "RTPLAN", Valid),
         ("CS", "WHOLE BODY", Valid),
         (
             "CS",
             "rtplan",
-            Fails("contains the character 'r', which CS does not allow"),
+            Fails(
+                "contains the character 'r', which CS does not allow: CS holds only upper-case letters, digits, spaces and underscores",
+            ),
         ),
         (
             "CS",
             "RT-PLAN",
-            Fails("contains the character '-', which CS does not allow"),
+            Fails(
+                "contains the character '-', which CS does not allow: CS holds only upper-case letters, digits, spaces and underscores",
+            ),
         ),
-        ("CS", "SEVENTEEN_LETTERS", Fails("longer than 16 bytes")),
+        (
+            "CS",
+            "SEVENTEEN_LETTERS",
+            Fails("longer than 16 bytes: it has 17"),
+        ),
         ("DA", "20261203", Valid),
         ("DA", "20240229", Valid),
-        ("DA", "20261340", Fails("not a real date")),
-        ("DA", "20260230", Fails("not a real date")),
-        ("DA", "21000229", Fails("not a real date")),
-        ("DA", "20261200", Fails("not a real date")),
+        ("DA", "20261340", Fails(MONTH_13)),
+        (
+            "DA",
+            "20260230",
+            Fails(
+                "not a real date: day 30 of February 2026 is out of range, as February 2026 has 28 days",
+            ),
+        ),
+        (
+            "DA",
+            "21000229",
+            Fails(
+                "not a real date: day 29 of February 2100 is out of range, as February 2100 has 28 days",
+            ),
+        ),
+        (
+            "DA",
+            "20261200",
+            Fails("not a real date: day 00 of December is out of range, as December has 31 days"),
+        ),
         ("DA", "2026123", Fails("not a date in the form YYYYMMDD")),
         ("DA", "2026-12-03", Fails("not a date in the form YYYYMMDD")),
         ("DS", "12.5", Valid),
         ("DS", " -1.5e-3 ", Valid),
         ("DS", "+.5", Valid),
         ("DS", "7.", Valid),
-        ("DS", "12,5", Fails("not a decimal string")),
-        ("DS", "abc", Fails("not a decimal string")),
-        ("DS", "1.2.3", Fails("not a decimal string")),
-        ("DS", "1 2", Fails("not a decimal string")),
-        ("DS", "e5", Fails("not a decimal string")),
-        ("DS", "1.23456789012345678", Fails("longer than 16 bytes")),
+        ("DS", "12,5", Fails(DECIMAL)),
+        ("DS", "abc", Fails(DECIMAL)),
+        ("DS", "1.2.3", Fails(DECIMAL)),
+        ("DS", "1 2", Fails(DECIMAL)),
+        ("DS", "e5", Fails(DECIMAL)),
+        (
+            "DS",
+            "1.23456789012345678",
+            Fails("longer than 16 bytes: it has 19"),
+        ),
         ("DT", "20261203142530.123456+0100", Valid),
         ("DT", "2026", Valid),
         ("DT", "202612", Valid),
         ("DT", "20261203-1200", Valid),
         ("DT", "20261203+1400", Valid),
-        ("DT", "20261203+1500", Fails("not a date and time")),
-        ("DT", "20261203-1300", Fails("not a date and time")),
-        ("DT", "2026120314253.1", Fails("not a date and time")),
-        ("DT", "202612031", Fails("not a date and time")),
-        ("DT", "20261203250000", Fails("not a date and time")),
-        ("DT", "20260230", Fails("not a real date")),
+        (
+            "DT",
+            "20261203+1500",
+            Fails(
+                "not a date and time: the offset +1500 is out of range, as offsets run from -1200 to +1400 with minutes 00 to 59",
+            ),
+        ),
+        (
+            "DT",
+            "20261203-1300",
+            Fails(
+                "not a date and time: the offset -1300 is out of range, as offsets run from -1200 to +1400 with minutes 00 to 59",
+            ),
+        ),
+        ("DT", "2026120314253.1", Fails(DATE_TIME)),
+        ("DT", "202612031", Fails(DATE_TIME)),
+        (
+            "DT",
+            "20261203250000",
+            Fails("not a real time: hour 25 is out of range, as hours run from 00 to 23"),
+        ),
+        (
+            "DT",
+            "20260230",
+            Fails(
+                "not a real date: day 30 of February 2026 is out of range, as February 2026 has 28 days",
+            ),
+        ),
         ("FD", "-1.5e300", Valid),
         ("FD", "0", Valid),
-        ("FD", "NaN", Fails("not a number")),
-        ("FD", "inf", Fails("not a number")),
+        ("FD", "NaN", Fails(NUMBER)),
+        ("FD", "inf", Fails(NUMBER)),
         (
             "FD",
             "1e999",
@@ -765,8 +1151,8 @@ mod tests {
             "1e39",
             Fails("out of range for FL (±3.4028234663852886e38)"),
         ),
-        ("FL", "infinity", Fails("not a number")),
-        ("FL", "1,5", Fails("not a number")),
+        ("FL", "infinity", Fails(NUMBER)),
+        ("FL", "1,5", Fails(NUMBER)),
         ("IS", "-2147483648", Valid),
         ("IS", " +42 ", Valid),
         (
@@ -774,15 +1160,21 @@ mod tests {
             "2147483648",
             Fails("out of range for IS (-2147483648 to 2147483647)"),
         ),
-        ("IS", "4.0", Fails("not an integer string")),
-        ("IS", "1-2", Fails("not an integer string")),
-        ("IS", "1234567890123", Fails("longer than 12 bytes")),
+        ("IS", "4.0", Fails(INTEGER)),
+        ("IS", "1-2", Fails(INTEGER)),
+        (
+            "IS",
+            "1234567890123",
+            Fails("longer than 12 bytes: it has 13"),
+        ),
         ("LO", "Institution of Radiation Oncology", Valid),
         ("LO", "Straße 山田", Valid),
         (
             "LO",
             "line\nbreak",
-            Fails("contains the control character U+000A, which LO does not allow"),
+            Fails(
+                "contains the control character U+000A, which LO does not allow: LO holds no backslash and no control characters",
+            ),
         ),
         (
             "LT",
@@ -792,27 +1184,41 @@ mod tests {
         (
             "LT",
             "bell\u{7}",
-            Fails("contains the control character U+0007, which LT does not allow"),
+            Fails(
+                "contains the control character U+0007, which LT does not allow: LT holds no control characters other than tab, line feed, form feed and carriage return",
+            ),
         ),
         ("PN", "Yamada^Tarou=山田^太郎=やまだ^たろう", Valid),
         ("PN", "Doe^John^^Dr.^Jr.", Valid),
-        ("PN", "A=B=C=D", Fails("more than three component groups")),
-        ("PN", "A^B^C^D^E^F", Fails("more than five components")),
+        (
+            "PN",
+            "A=B=C=D",
+            Fails("4 component groups, more than the three a name may have, separated by \"=\""),
+        ),
+        (
+            "PN",
+            "A^B^C^D^E^F",
+            Fails(
+                "6 components in a group, more than the five a group may have, separated by \"^\"",
+            ),
+        ),
         ("SH", "seventeen chars!", Valid),
         (
             "SH",
             "seventeen characters!",
-            Fails("longer than 16 characters"),
+            Fails("longer than 16 characters: it has 21"),
         ),
         (
             "SH",
             "a value longer than sixteen",
-            Fails("longer than 16 characters"),
+            Fails("longer than 16 characters: it has 27"),
         ),
         (
             "SH",
             "tab\there",
-            Fails("contains the control character U+0009, which SH does not allow"),
+            Fails(
+                "contains the control character U+0009, which SH does not allow: SH holds no backslash and no control characters",
+            ),
         ),
         ("SL", "-2147483648", Valid),
         (
@@ -820,7 +1226,7 @@ mod tests {
             "2147483648",
             Fails("out of range for SL (-2147483648 to 2147483647)"),
         ),
-        ("SL", "1.5", Fails("not a whole number")),
+        ("SL", "1.5", Fails(WHOLE)),
         ("SS", "-32768", Valid),
         (
             "SS",
@@ -838,25 +1244,71 @@ mod tests {
         ("TM", "14", Valid),
         ("TM", "1425", Valid),
         ("TM", "235960", Valid),
-        ("TM", "240000", Fails("not a time")),
-        ("TM", "146000", Fails("not a time")),
-        ("TM", "14:25:30", Fails("not a time")),
-        ("TM", "1425.5", Fails("not a time")),
-        ("TM", "142530.1234567", Fails("not a time")),
+        (
+            "TM",
+            "240000",
+            Fails("not a real time: hour 24 is out of range, as hours run from 00 to 23"),
+        ),
+        (
+            "TM",
+            "146000",
+            Fails("not a real time: minute 60 is out of range, as minutes run from 00 to 59"),
+        ),
+        ("TM", "14:25:30", Fails(TIME)),
+        ("TM", "1425.5", Fails(TIME)),
+        ("TM", "142530.1234567", Fails(TIME)),
         ("UC", "Unlimited characters, ünïcödé included", Valid),
         (
             "UC",
             "no\rreturns",
-            Fails("contains the control character U+000D, which UC does not allow"),
+            Fails(
+                "contains the control character U+000D, which UC does not allow: UC holds no backslash and no control characters",
+            ),
         ),
         ("UI", "1.2.840.10008.5.1.4.1", Valid),
         ("UI", "1.2.0.3", Valid),
-        ("UI", "1.2.840..5", Fails("malformed UID")),
-        ("UI", "1.2..3", Fails("malformed UID")),
-        ("UI", "1.2.840.010008", Fails("malformed UID")),
-        ("UI", "1.2.840.10008.", Fails("malformed UID")),
-        ("UI", "1.2.3a", Fails("malformed UID")),
-        ("UI", "1.2.3 ", Fails("malformed UID")),
+        (
+            "UI",
+            "1.2.840..5",
+            Fails(
+                "malformed UID: component 4 is empty, and each component must have at least one digit, with one dot between components and none at the start or end",
+            ),
+        ),
+        (
+            "UI",
+            "1.2..3",
+            Fails(
+                "malformed UID: component 3 is empty, and each component must have at least one digit, with one dot between components and none at the start or end",
+            ),
+        ),
+        (
+            "UI",
+            "1.2.840.010008",
+            Fails(
+                "malformed UID: component 010008 starts with 0, and a component may start with 0 only if it is the single digit 0",
+            ),
+        ),
+        (
+            "UI",
+            "1.2.840.10008.",
+            Fails(
+                "malformed UID: component 5 is empty, and each component must have at least one digit, with one dot between components and none at the start or end",
+            ),
+        ),
+        (
+            "UI",
+            "1.2.3a",
+            Fails(
+                "malformed UID: it holds the character 'a', and a UID holds only the digits 0 to 9 and dots",
+            ),
+        ),
+        (
+            "UI",
+            "1.2.3 ",
+            Fails(
+                "malformed UID: it holds the character ' ', and a UID holds only the digits 0 to 9 and dots",
+            ),
+        ),
         ("UL", "4294967295", Valid),
         ("UL", "-1", Fails("out of range for UL (0 to 4294967295)")),
         ("UR", "https://example.org/a%20b?c=d#e", Valid),
@@ -864,22 +1316,28 @@ mod tests {
         (
             "UR",
             " http://example.org/",
-            Fails("contains the character ' ', which UR does not allow"),
+            Fails(
+                "contains the character ' ', which UR does not allow: UR holds only the characters RFC 3986 allows in a URI",
+            ),
         ),
         (
             "UR",
             "file:\\\\share",
-            Fails("contains the character '\\', which UR does not allow"),
+            Fails(
+                "contains the character '\\', which UR does not allow: UR holds only the characters RFC 3986 allows in a URI",
+            ),
         ),
         ("US", "65535", Valid),
         ("US", "+0", Valid),
         ("US", "65536", Fails("out of range for US (0 to 65535)")),
-        ("US", "12a", Fails("not a whole number")),
+        ("US", "12a", Fails(WHOLE)),
         ("UT", "Unlimited text\twith\ttabs and a \\.", Valid),
         (
             "UT",
             "escape \u{1b}",
-            Fails("contains the control character U+001B, which UT does not allow"),
+            Fails(
+                "contains the control character U+001B, which UT does not allow: UT holds no control characters other than tab, line feed, form feed and carriage return",
+            ),
         ),
         ("UV", "18446744073709551615", Valid),
         (
@@ -939,9 +1397,13 @@ mod tests {
 
     /// The cases too long to write out: a VR, a length of `x`, and the reason.
     const LONG_CASES: &[(&str, usize, &str)] = &[
-        ("LO", 65, "longer than 64 characters"),
-        ("PN", 65, "a component group is longer than 64 characters"),
-        ("ST", 1025, "longer than 1024 characters"),
+        ("LO", 65, "longer than 64 characters: it has 65"),
+        (
+            "PN",
+            65,
+            "a component group is longer than 64 characters: it has 65",
+        ),
+        ("ST", 1025, "longer than 1024 characters: it has 1025"),
     ];
 
     fn outcome(vr: &str, value: &str) -> Result<(), String> {
@@ -1009,21 +1471,33 @@ mod tests {
     #[test]
     fn the_examples_of_requirements_4_1_and_8_4_give_their_results() {
         assert_eq!(outcome("DA", "20261203"), Ok(()));
-        assert_eq!(outcome("DA", "20261340"), Err("not a real date".into()));
-        assert_eq!(outcome("DA", "20260230"), Err("not a real date".into()));
+        assert_eq!(outcome("DA", "20261340"), Err(MONTH_13.into()));
+        assert!(
+            outcome("DA", "20260230")
+                .unwrap_err()
+                .starts_with("not a real date: ")
+        );
         assert_eq!(outcome("DS", "12.5"), Ok(()));
-        assert_eq!(outcome("DS", "12,5"), Err("not a decimal string".into()));
-        assert_eq!(outcome("DS", "abc"), Err("not a decimal string".into()));
+        assert_eq!(outcome("DS", "12,5"), Err(DECIMAL.into()));
+        assert_eq!(outcome("DS", "abc"), Err(DECIMAL.into()));
         assert_eq!(outcome("UI", "1.2.840.10008.5.1.4.1"), Ok(()));
-        assert_eq!(outcome("UI", "1.2.840..5"), Err("malformed UID".into()));
-        assert_eq!(outcome("UI", "1.2..3"), Err("malformed UID".into()));
+        assert!(
+            outcome("UI", "1.2.840..5")
+                .unwrap_err()
+                .starts_with("malformed UID: ")
+        );
+        assert!(
+            outcome("UI", "1.2..3")
+                .unwrap_err()
+                .starts_with("malformed UID: ")
+        );
         assert_eq!(
             outcome("SH", "seventeen characters!"),
-            Err("longer than 16 characters".into())
+            Err("longer than 16 characters: it has 21".into())
         );
         assert_eq!(
             outcome("SH", "a value longer than sixteen"),
-            Err("longer than 16 characters".into())
+            Err("longer than 16 characters: it has 27".into())
         );
     }
 
@@ -1035,13 +1509,13 @@ mod tests {
             [Problem {
                 value: 2,
                 values: 2,
-                reason: Reason::NotARealDate
+                reason: Reason::NotARealDate(DatePart::Month(13))
             }]
         );
-        assert_eq!(problems[0].to_string(), "value 2 of 2: not a real date");
+        assert_eq!(problems[0].to_string(), format!("value 2 of 2: {MONTH_13}"));
         assert_eq!(
             outcome("DS", "1\\x\\3\\y"),
-            Err("value 2 of 4: not a decimal string; value 4 of 4: not a decimal string".into())
+            Err(format!("value 2 of 4: {DECIMAL}; value 4 of 4: {DECIMAL}"))
         );
         assert_eq!(outcome("DS", "0.5\\-1\\2E3"), Ok(()));
         assert_eq!(
@@ -1071,7 +1545,7 @@ mod tests {
         );
         assert_eq!(
             outcome("ST", &format!("{}\\{}", "x".repeat(600), "x".repeat(424))),
-            Err("longer than 1024 characters".into()),
+            Err("longer than 1024 characters: it has 1025".into()),
             "the backslash counts"
         );
         assert_eq!(outcome("SH", "a\\b"), Ok(()), "two values of SH");
@@ -1114,7 +1588,7 @@ mod tests {
         );
         assert_eq!(
             check_length("OB", 1 << 32).unwrap_err().to_string(),
-            "longer than 4294967294 bytes"
+            "longer than 4294967294 bytes: it has 4294967296"
         );
     }
 
@@ -1179,5 +1653,201 @@ mod tests {
             assert_eq!(rule.source.edition, crate::EDITION);
             assert!(rule.source.xml_id.starts_with("para_"), "{}", rule.vr);
         }
+    }
+
+    /// The one reason `value` of `vr` fails for.
+    fn reason(vr: &str, value: &str) -> Reason {
+        let problems = check_text(vr, value).unwrap_err();
+        assert_eq!(problems.len(), 1, "{vr} {value:?}");
+        problems[0].reason.clone()
+    }
+
+    // @unit: a UID's reason names each component with a leading zero, and
+    // the rule, as the SOP Instance UID of the work item's CT file shows.
+    #[test]
+    fn a_uid_names_each_component_with_a_leading_zero() {
+        let uid = "1.3.6.1.4.1.25111.0023.20160219.144712.00.1.00.0001";
+        let reason = reason("UI", uid);
+        assert_eq!(
+            reason,
+            Reason::MalformedUid(UidFaults {
+                leading_zeros: vec!["0023".into(), "00".into(), "00".into(), "0001".into()],
+                empty: Vec::new(),
+                characters: Vec::new(),
+            })
+        );
+        assert_eq!(
+            reason.to_string(),
+            "malformed UID: components 0023, 00, 00 and 0001 start with 0, \
+             and a component may start with 0 only if it is the single digit 0"
+        );
+        assert_eq!(reason.section("UI"), "9.1");
+        // 0 alone is a component.
+        assert_eq!(outcome("UI", "1.0.2.0"), Ok(()));
+        assert_eq!(outcome("UI", "0"), Ok(()));
+    }
+
+    // @unit: a UID's empty components and stray characters are named with
+    // its leading zeros, each kind with its rule.
+    #[test]
+    fn a_uid_names_its_empty_components_and_stray_characters() {
+        assert_eq!(
+            reason("UI", ".1..2.").to_string(),
+            "malformed UID: components 1, 3 and 5 are empty, and each component must have at \
+             least one digit, with one dot between components and none at the start or end"
+        );
+        assert_eq!(
+            reason("UI", "1.02.3a.x\t").to_string(),
+            "malformed UID: component 02 starts with 0, and a component may start with 0 only \
+             if it is the single digit 0; it holds the characters 'a', 'x' and U+0009, and a \
+             UID holds only the digits 0 to 9 and dots"
+        );
+        assert_eq!(
+            reason("UI", "1..01").to_string(),
+            "malformed UID: component 01 starts with 0, and a component may start with 0 only \
+             if it is the single digit 0; component 2 is empty, and each component must have \
+             at least one digit, with one dot between components and none at the start or end"
+        );
+    }
+
+    // @unit: a date not on the calendar names the part out of range.
+    #[test]
+    fn a_date_names_the_part_out_of_range() {
+        assert_eq!(
+            reason("DA", "20261340"),
+            Reason::NotARealDate(DatePart::Month(13))
+        );
+        assert!(reason("DA", "20261340").to_string().contains("month 13"));
+        assert_eq!(
+            reason("DA", "20260431").to_string(),
+            "not a real date: day 31 of April is out of range, as April has 30 days"
+        );
+        assert_eq!(
+            reason("DA", "20230229"),
+            Reason::NotARealDate(DatePart::Day {
+                day: 29,
+                month: 2,
+                year: 2023
+            })
+        );
+        assert!(
+            reason("DA", "20230229")
+                .to_string()
+                .contains("day 29 of February 2023")
+        );
+        assert_eq!(outcome("DA", "20240229"), Ok(()));
+        assert_eq!(
+            reason("DA", "2026-12-03").to_string(),
+            "not a date in the form YYYYMMDD"
+        );
+        // DT's date part too.
+        assert_eq!(
+            reason("DT", "202600"),
+            Reason::NotARealDate(DatePart::Month(0))
+        );
+    }
+
+    // @unit: a time not of the day names the part out of range, in TM and
+    // in DT, and DT's offset names itself.
+    #[test]
+    fn a_time_and_an_offset_name_the_part_out_of_range() {
+        assert_eq!(
+            reason("TM", "2400"),
+            Reason::NotARealTime(TimePart::Hour(24))
+        );
+        assert_eq!(
+            reason("TM", "235961").to_string(),
+            "not a real time: second 61 is out of range, as seconds run from 00 to 60"
+        );
+        assert_eq!(
+            reason("DT", "202612031260"),
+            Reason::NotARealTime(TimePart::Minute(60))
+        );
+        assert_eq!(
+            reason("DT", "20261203+0160"),
+            Reason::OffsetOutOfRange("+0160".into())
+        );
+        assert!(reason("TM", "14:25").to_string().contains("HHMMSS.FFFFFF"));
+        assert!(
+            reason("DT", "2026-12")
+                .to_string()
+                .contains("YYYYMMDDHHMMSS.FFFFFF&ZZXX")
+        );
+        assert!(
+            reason("AS", "45Y")
+                .to_string()
+                .contains("nnnD, nnnW, nnnM or nnnY")
+        );
+    }
+
+    // @unit: the reasons of DS and IS give the form or range, and a value of
+    // several is named by its position.
+    #[test]
+    fn decimal_and_integer_strings_give_the_form_and_the_value() {
+        let problems = check_text("DS", "1.5\\1,5\\2.5").unwrap_err();
+        assert_eq!(problems[0].to_string(), format!("value 2 of 3: {DECIMAL}"));
+        let problems = check_text("IS", "1\\x\\3").unwrap_err();
+        assert_eq!(problems[0].to_string(), format!("value 2 of 3: {INTEGER}"));
+        assert_eq!(
+            check_text("IS", "1\\2147483648\\3").unwrap_err()[0].to_string(),
+            "value 2 of 3: out of range for IS (-2147483648 to 2147483647)"
+        );
+    }
+
+    // @unit: a value too long gives the length found and the maximum.
+    #[test]
+    fn too_long_gives_the_length_found() {
+        assert_eq!(
+            reason("LO", &"x".repeat(65)),
+            Reason::TooLong {
+                max: 64,
+                unit: LengthUnit::Characters,
+                found: 65
+            }
+        );
+        assert_eq!(
+            reason("UI", &format!("{}1", "1.".repeat(32))).to_string(),
+            "longer than 64 bytes: it has 65"
+        );
+        assert_eq!(
+            reason("PN", &"x".repeat(70)).to_string(),
+            "a component group is longer than 64 characters: it has 70"
+        );
+    }
+
+    // @unit: every other reason says what the VR expects.
+    #[test]
+    fn the_other_reasons_say_what_is_expected() {
+        assert_eq!(
+            reason("CS", "rt").to_string(),
+            "contains the character 'r', which CS does not allow: \
+             CS holds only upper-case letters, digits, spaces and underscores"
+        );
+        assert!(
+            reason("AE", "  ")
+                .to_string()
+                .contains("a character other than a space")
+        );
+        assert_eq!(reason("PN", "A=B=C=D"), Reason::TooManyGroups { found: 4 });
+        assert_eq!(
+            reason("PN", "A^B^C^D^E^F"),
+            Reason::TooManyComponents { found: 6 }
+        );
+        assert!(reason("AT", "x").to_string().contains("(gggg,eeee)"));
+        assert!(reason("US", "x").to_string().contains("such as 42"));
+        assert!(reason("FD", "x").to_string().contains("such as 12.5"));
+    }
+
+    // @unit: each reason gives the PS3.5 section of the rule it breaks.
+    #[test]
+    fn each_reason_gives_its_ps3_5_section() {
+        assert_eq!(reason("UI", "1.02").section("UI"), "9.1");
+        assert_eq!(reason("UI", &"1".repeat(65)).section("UI"), "9.1");
+        assert_eq!(reason("PN", "A=B=C=D").section("PN"), "6.2.1");
+        assert_eq!(reason("PN", "A^B^C^D^E^F").section("PN"), "6.2.1");
+        assert_eq!(reason("PN", &"x".repeat(65)).section("PN"), "6.2.1");
+        assert_eq!(reason("PN", "a\tb").section("PN"), "6.2");
+        assert_eq!(reason("DA", "20261340").section("DA"), "6.2");
+        assert_eq!(reason("DS", "x").section("DS"), "6.2");
     }
 }

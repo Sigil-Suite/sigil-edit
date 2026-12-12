@@ -1,9 +1,11 @@
 # The Windows installer, after the release build of `target`: generates the
-# icon, signs sigiledit.exe, builds the Inno Setup installer around it
-# (ci/windows/sigiledit.iss), signs the installer, verifies both signatures,
-# installs it silently on the agent, checks it and uninstalls it, and
-# publishes it as the artifact `sigiledit-windows`. The bare sigiledit.exe
-# is not published.
+# icon, checks that sigiledit.exe asks for the high-performance GPU and
+# starts with each renderer (ci/windows/check-exports.ps1 and
+# smoke-renderers.ps1), signs sigiledit.exe, builds the Inno Setup
+# installer around it (ci/windows/sigiledit.iss), signing the installer and
+# its uninstaller as it goes, verifies the signatures, installs it silently
+# on the agent, checks it and uninstalls it, and publishes it as the
+# artifact `sigiledit-windows`. The bare sigiledit.exe is not published.
 #
 # The install check (ci/windows/smoke-install.ps1) installs it three ways:
 # per user with no switch; over an older installer, built unsigned from the
@@ -16,8 +18,22 @@
 # nightly or manual run of `main`; then, and only then, the job also has the
 # variable group `sigil-signing-windows`. Otherwise the job holds no
 # reference to the service connection `sigil-signing` (used only by
-# ci/templates/artifact-signing.yml), the variable group or the
-# signing task, and the installer is built unsigned.
+# ci/templates/artifact-signing-session.yml), the variable group, the
+# signing task or the sign tool, and the installer is built unsigned, by
+# the same step as before signing came in.
+#
+# What a signing run signs, all with one certificate profile and timestamp
+# service: sigiledit.exe, with the `TrustedSigning@0` task
+# (ci/templates/artifact-signing.yml), before the installer is built around
+# it; then the uninstaller, unins000.exe, and the installer, which Inno
+# Setup signs as it builds them, with signtool and the Artifact Signing dlib
+# (ci/windows/prepare-sign-tool.ps1 prepares them; sigiledit.iss). The
+# uninstaller exists only once installed, so a signing run also installs
+# per user once more and checks that the installed sigiledit.exe and
+# unins000.exe are signed, by one signer (smoke-install.ps1
+# -VerifySigned). Signing cannot be tried on a pull request: a change to it
+# is seen working only on the next nightly or manual run of `main`, which
+# fails, naming the step, if any of it does.
 #
 # `linker`, when set, links the debug builds of the tools the steps run with
 # `cargo run` (tools/icon-gen, and tools/installer-meta through
@@ -57,8 +73,34 @@ steps:
       cargo run --quiet --locked -p icon-gen -- assets/icon/sigiledit-icon.svg "$staging/icon"
       New-Item -ItemType Directory -Force -Path "$staging/app" | Out-Null
       Copy-Item -LiteralPath 'target/${{ parameters.target }}/release/sigiledit.exe' -Destination "$staging/app/"
+      Write-Output ('sigiledit.exe: {0:N0} bytes' -f (Get-Item -LiteralPath "$staging/app/sigiledit.exe").Length)
     displayName: Stage sigiledit.exe and the icon
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    ${{ if ne(parameters.linker, '') }}:
+      env:
+        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+  # Fails unless the release sigiledit.exe exports NvOptimusEnablement and
+  # AmdPowerXpressRequestHighPerformance, each 1, which ask the NVIDIA and
+  # AMD drivers for the high-performance GPU (crates/sigiledit/src/
+  # gpu_hint.rs). `link.exe` drops them unless the build script's /EXPORT
+  # reaches it.
+  - pwsh: ./ci/windows/check-exports.ps1 -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+    displayName: Check the GPU request exports
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  # Starts the release sigiledit.exe with SLINT_BACKEND set to
+  # winit-femtovg, winit-skia and winit-software, and unset (Skia on
+  # Direct3D 12, unless an earlier start found no GPU that offers it, then
+  # femtovg; each run here is a first start), and checks
+  # that each starts, stays up and closes cleanly. The agents have no GPU, so
+  # this shows each starts, not how it draws. The script reads the app's version
+  # with tools/installer-meta, so this step takes `linker` as the installer's
+  # steps do.
+  - pwsh: ./ci/windows/smoke-renderers.ps1 -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+    displayName: Start the app with each renderer
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    timeoutInMinutes: 10
     ${{ if ne(parameters.linker, '') }}:
       env:
         CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
@@ -66,27 +108,56 @@ steps:
   # ci/templates/artifact-signing.yml signs as `sigil-signing` with the
   # `TrustedSigning@0` task. That task is deprecated in favour of
   # `AzureArtifactSigning`; moving to that is a later change, once its
-  # inputs are checked.
+  # inputs are checked. Inno Setup cannot call a task, so the installer and
+  # its uninstaller are signed with signtool instead (below).
   - ${{ if parameters.sign }}:
       - template: artifact-signing.yml
         parameters:
           displayName: Sign sigiledit.exe (Azure Artifact Signing)
           filesFolder: $(Build.ArtifactStagingDirectory)/app
 
-  - pwsh: >-
-      ./ci/windows/build-installer.ps1
-      -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
-      -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
-      -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
-      -Iscc '$(ISCC)'
-    displayName: Build the installer
-    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
-    ${{ if ne(parameters.linker, '') }}:
-      env:
-        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+  - ${{ if not(parameters.sign) }}:
+      - pwsh: >-
+          ./ci/windows/build-installer.ps1
+          -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+          -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
+          -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
+          -Iscc '$(ISCC)'
+        displayName: Build the installer
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
-  # The older installer the upgrade check installs first. Built before any
-  # signing of the installer, into its own folder, which is not published.
+  # The same build, with the sign tool: Inno Setup signs the uninstaller and
+  # the installer as it builds them, signed in as `sigil-signing` for those
+  # minutes only. A failed signing is tried again by Inno Setup
+  # (sigiledit.iss), and fails this step if it keeps failing.
+  - ${{ if parameters.sign }}:
+      - pwsh: >-
+          ./ci/windows/prepare-sign-tool.ps1
+          -OutputDir '$(Agent.TempDirectory)/sign-tool'
+          -Endpoint '$(ARTIFACT_SIGNING_ENDPOINT)'
+          -Account '$(ARTIFACT_SIGNING_ACCOUNT)'
+          -CertificateProfile '$(ARTIFACT_SIGNING_PROFILE)'
+        displayName: Prepare the sign tool (signtool and the Artifact Signing dlib)
+      - template: artifact-signing-session.yml
+        parameters:
+          steps:
+            - pwsh: >-
+                ./ci/windows/build-installer.ps1
+                -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+                -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
+                -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
+                -Iscc '$(ISCC)'
+                -SignTool $env:SIGN_TOOL
+              displayName: Build the installer, signing it and its uninstaller (Azure Artifact Signing)
+              ${{ if ne(parameters.linker, '') }}:
+                env:
+                  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
+
+  # The older installer the upgrade check installs first. Never signed: it is
+  # built into its own folder, which is not published.
   - pwsh: >-
       ./ci/windows/build-installer.ps1
       -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
@@ -101,18 +172,26 @@ steps:
         CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   - ${{ if parameters.sign }}:
-      - template: artifact-signing.yml
-        parameters:
-          displayName: Sign the installer (Azure Artifact Signing)
-          filesFolder: $(Build.ArtifactStagingDirectory)/installer
-
-      # Fails the build unless both files carry a valid, timestamped
-      # signature issued through Artifact Signing.
+      # Fails the build unless sigiledit.exe and the installer carry a
+      # valid, timestamped signature issued through Artifact Signing, by
+      # one signer. The uninstaller is checked once installed, below.
       - pwsh: >-
           ./ci/windows/verify-signatures.ps1
           '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
           (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
-        displayName: Verify both signatures
+        displayName: Verify the signatures of sigiledit.exe and the installer
+
+      # Fails the build unless the installed sigiledit.exe and uninstaller,
+      # unins000.exe, are both validly signed, by one signer: the uninstaller
+      # is what Apps and features runs, and shows the publisher of.
+      - pwsh: >-
+          ./ci/windows/smoke-install.ps1 -VerifySigned
+          -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
+          -InstallDir '$(Agent.TempDirectory)/sigiledit-install-check'
+        displayName: Install per user and verify the installed signatures
+        ${{ if ne(parameters.linker, '') }}:
+          env:
+            CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   - pwsh: >-
       ./ci/windows/smoke-install.ps1

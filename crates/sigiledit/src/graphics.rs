@@ -67,6 +67,16 @@
 //! while the tab is open, and the structure set's Contour Data only when
 //! the edit was to it or to the chosen series ([`overlay_read`]).
 //! [`GraphicsCounts`] counts that work for the tests and the pilot gate.
+//! While the window is resized, the views fit their viewports at every
+//! step but draw at most once a frame interval, and once more when the
+//! size settles, showing their last pictures fitted in between
+//! ([`ResizePacing`], story 867). After a resize's first step, the 2D and
+//! 3D views draw coarse, at [`RESIZE_COARSE_SCALE`] of their pixels across
+//! and from slices as coarse, the 2D views' overlays drawn apart at full
+//! size over them, and the draw once the size settles is at full size;
+//! where full-size draws are slow (the software adapter's, two in a
+//! row), the first step draws coarse too. The beam's-eye view is paced
+//! with them (story 937).
 //!
 //! Each 2D view's toolbar, keys, context menu and the shortcut card (SE-69b)
 //! go through the same model: keys pressed in a view are read by
@@ -123,6 +133,53 @@
 //! that matches is drawn as before. With nothing that matches left to
 //! draw, the 2D views are dimmed.
 //!
+//! The RT Plan checked on the chosen series also has its beams drawn
+//! (SE-75a): each beam's central axis where it crosses or lies in each 2D
+//! view's plane, and its isocentre, ringed, filled when it lies on the
+//! plane (`sigiledit_model::graphics::beams`, from the geometry of
+//! `sigiledit_model::graphics::beam_geometry`), over the contours and under
+//! the crosshair. A beam at a control point other than its first is drawn
+//! there only while that control point is selected. The plan is read from
+//! its file as it is now, so an angle edited moves the beam at once. Each
+//! 2D view's toolbar has the *B* button while the plan has beams; it opens
+//! the beam list, which shows or hides all beams or each, and selects one,
+//! drawn thicker over a [`HALO`]. A row of a beam or control point selected
+//! in the tag tree selects it too. Only a plan that shares the series'
+//! Frame of Reference is drawn; on another, the list takes no clicks.
+//!
+//! The Layers panel's Plan section has the control-point stepper (SE-77;
+//! 11.11, `sigiledit_model::graphics::stepping`): *‹* and *›* step the
+//! selected beam one control point, stopping at its first and last
+//! ([`step_control_point`]); the 2D and 3D views draw the beam there, the
+//! session selects the control point's item in the tag tree, and the Linked
+//! tags panel lists it ([`PanelFocus`]). Its label, *Control point 3 / 90*,
+//! and the readout of the gantry, jaws and MLC in force there, inherited
+//! ones included, follow a control point selected in the tag tree too
+//! ([`show_beams`]). It takes no clicks without a beam of two control
+//! points or more selected on a plan of the series' Frame of Reference.
+//! Stepping changes the view and the selection only: no tag is written.
+//! Selecting a beam scrolls the Layers panel to its end, so the stepper is
+//! in view at the minimum window, where the Plan section is under the
+//! fold; stepping scrolls nothing.
+//!
+//! *Oblique (active view)* (SE-75; 11.3) makes the active 2D view oblique
+//! ([`toggle_oblique`]; `sigiledit_model::graphics::oblique`): its plane,
+//! through the crosshair, is tilted from its orthogonal one and resampled
+//! as a reformat is, the native view included. Its pan and zoom are of a
+//! square covering the whole stack, but only the part of it that passes
+//! through the stack is resampled and drawn ([`resampled_part`]); its
+//! cache, and its dose's, are keyed by the whole plane ([`plane_key`]), so
+//! a tilt alone resamples it. It draws the gap edges
+//! where they meet the tilted plane, dashed, and two tilt handles on its
+//! crosshair lines. Its title gains " · oblique", its readout gives its
+//! offset along its normal and its tilt, its slider moves it along its
+//! normal, and the header's angle fields show and set the tilt. *Snap to
+//! beam* ([`GraphicsState::snap_to_beam`]) tilts the active view to contain
+//! the selected beam's central axis at its control point, the crosshair at
+//! its isocentre; it is disabled, its tooltip saying why
+//! ([`GraphicsState::snap_state`]), without a beam it can snap to. Both
+//! change only the view.
+//!
 //! Selection is linked both ways with the tag tree (SE-73; 11.14,
 //! `sigiledit_model::graphics::link`). A plain click in a 2D view selects
 //! the contour or isodose line under it, as drawn there; a second click on
@@ -147,8 +204,22 @@
 //!   Graphics edge cases page). No adapter is asked for before the tab
 //!   opens, so the page never fails for want of WebGPU.
 //!
+//! The fourth cell is the 3D view (SE-76; [`three_d`]): the volume in
+//! patient coordinates with the current slice's plane, its slab (MIP,
+//! MinIP, Average) with its own window/level, and the structures, dose and
+//! beams the 2D views draw, each only where they may be drawn; the Layers
+//! panel's *Surfaces*, *3D surface level* and Plan section act on it.
+//!
+//! The beam's-eye view (SE-78; [`bev`]) shows the plan this tab shows, at
+//! the beam and control point selected here, so it steps with the
+//! stepper; it is drawn with the views, while it is the view shown.
+//!
 //! Nothing here touches the workspace: tag editing, search, saving and
 //! de-identification work the same with or without graphics.
+
+pub mod bev;
+pub mod drr;
+pub mod three_d;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -156,6 +227,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use sigiledit_model::graphics::beam_geometry::{
+    BeamGeometry, PlanBeam, plan_beams_on, position_note, series_position,
+};
+use sigiledit_model::graphics::beams::{BeamLayers, BeamSelection, DrawnBeam, Mark, beam_marks};
 use sigiledit_model::graphics::contours::{
     Contour, Section, StructureContours, ViewPoint, fill_spans, native_section, on_slice_tolerance,
     plane_section, structure_contours,
@@ -176,30 +251,34 @@ use sigiledit_model::graphics::input::{
 };
 use sigiledit_model::graphics::keymap::{self, KeyCommand, KeyName};
 use sigiledit_model::graphics::link::{
-    ContourLines, HINT_TEXT, IMAGE_ONLY_TEXT, Selected, StructureLinks, clicked, dose_listed,
+    ContourLines, HINT_TEXT, IMAGE_ONLY_TEXT, Selected, StructureLinks, beam_listed,
+    beam_path_text, beam_row, beam_selected_by, beam_selection_text, clicked, dose_listed,
     dose_row, hit_test, selection_text,
 };
 use sigiledit_model::graphics::nm::NmSelector;
+use sigiledit_model::graphics::oblique::{Tilt, snap_tilt};
 use sigiledit_model::graphics::overlay::{
     DrawStyle, Drawn, StructureOverlays, frame_of_reference_matches,
 };
 use sigiledit_model::graphics::reformat::{
-    BLANK, DRAG_COARSENING, FrameGate, Grid, StackFrame, resample,
+    BLANK, DRAG_COARSENING, FrameGate, Grid, StackFrame, ViewFrame, resample,
 };
 use sigiledit_model::graphics::sample::{
     gap_test, nearest, no_gaps, readout, status_text, trilinear,
 };
 use sigiledit_model::graphics::series::{Chip, DisplayUnit, GeometryChips, Modality, SeriesInfo};
 use sigiledit_model::graphics::shortcuts::{self, InputKind, ShortcutCard, Tab};
+use sigiledit_model::graphics::stepping::{self, Direction, Stepper, step, values_at};
 use sigiledit_model::graphics::units::rescale;
 use sigiledit_model::graphics::view::{Point, Size, max_scale, wheel_zoom_factor};
-use sigiledit_model::graphics::viewer::{Changes, NATIVE, VIEWS, Viewer};
+use sigiledit_model::graphics::viewer::{Changes, HANDLE_RADIUS_PX, NATIVE, VIEWS, Viewer};
 use sigiledit_model::graphics::volume::{RescaledFrame, Vec3, Volume, VolumeSlice, dot};
 use sigiledit_model::graphics::window_level::{self, LinkedWindowLevel, WindowChoice};
 use sigiledit_model::graphics::{format_number, short_number};
 use sigiledit_model::pixels::{FilePixels, Frame, SeriesLoad, SeriesPixels};
 use sigiledit_model::references::Resolved;
 use sigiledit_model::rt::dose::{PlanLink, referenced_plans};
+use sigiledit_model::rt::plan::GANTRY_ANGLE;
 use sigiledit_model::rt::{RtKind, structures::structures};
 use sigiledit_model::tags::{self as tag_rows, NodePath, TagExpansion};
 use sigiledit_model::tree::{PatientTree, SeriesKey};
@@ -211,8 +290,8 @@ use sigiledit_render::{
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 
 use crate::ui::{
-    AppWindow, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags, MainView, ShortcutRow,
-    StructureLayerRow, ViewChip,
+    AppWindow, BeamRow, ControlPointStepper, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags,
+    MainView, ShortcutRow, StructureLayerRow, ViewChip,
 };
 
 /// The status bar's text on the Graphics tab when nothing can render: no
@@ -260,6 +339,23 @@ pub const FILL_ALPHA: u8 = 89;
 
 /// An isodose line's width, in logical pixels.
 const ISODOSE_WIDTH: f32 = 1.5;
+
+/// The colour of a beam's central axis, its crossing and its isocentre
+/// (SE-75a): #5AD2F4, a light blue apart from the crosshair's and a
+/// missing-slice band's colours. The viewports are dark in both themes, so
+/// it reads in both.
+pub const BEAM_COLOUR: [u8; 3] = [0x5A, 0xD2, 0xF4];
+
+/// A beam's lines' width, in logical pixels.
+const BEAM_WIDTH: f32 = 1.5;
+
+/// The alpha of a beam's axis that runs alongside a view's plane, crossing
+/// it nowhere: about 55%, so it reads as put onto the plane.
+const BEAM_ALONGSIDE_ALPHA: u8 = 140;
+
+/// Half the size of a beam's crossing mark (×) and the radius of its
+/// isocentre's ring, in logical pixels.
+const BEAM_MARK_PX: f32 = 5.0;
 
 /// The warning chip every 2D view shows while a RELATIVE dose is shown
 /// (Graphics edge cases page, 11.23).
@@ -676,19 +772,26 @@ pub fn is_cbct(tree: &PatientTree, key: &SeriesKey) -> bool {
         .is_some_and(|series| series.name.to_uppercase().contains("CBCT"))
 }
 
-/// The RT Plan whose frame is checked on a series: see [`plan_for`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The RT Plan whose frame is checked on a series, and whose beams are
+/// drawn on it: see [`plan_for`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlanShown {
     /// Its file.
     pub file: FileId,
     /// Its Frame of Reference UID: its own, else its referenced structure
     /// set's.
     pub frame: String,
+    /// Its beams with their geometry, as the file is now; none for an ion
+    /// or brachytherapy plan.
+    pub beams: Vec<PlanBeam>,
+    /// The Series Instance UID of the plan's CT: the image series that the
+    /// open RT Structure Set it references was drawn on. `None` when that
+    /// structure set is not open or names no series.
+    pub series: Option<String>,
 }
 
 /// The RT Plan checked against the series `key` of `tree` (11.15), among
-/// `workspace`'s files as they are now. F14 draws no beams, so a plan has
-/// no Layers section yet; its frame is checked all the same. A plan's
+/// `workspace`'s files as they are now, with its beams (SE-75a). A plan's
 /// frame is its own Frame of Reference UID, as the reference graph reads
 /// it, else that of the open RT Structure Set it references (Referenced
 /// Structure Set Sequence), as the RT Plan module does not require one. A
@@ -696,6 +799,13 @@ pub struct PlanShown {
 /// patient's photon and ion plans that have one, in the tree's order: the
 /// first that shares the series' Frame of Reference, else the first. Read
 /// with `index`, the reference graph of `workspace` as it is now.
+///
+/// Its beams are drawn for the patient position each one's setup in the
+/// plan gives; one whose setup gives none takes the Patient Position
+/// (0018,5100) of the plan's CT ([`PlanShown::series`]) when it is open,
+/// else that of the series `key` when it shares the plan's frame; with
+/// neither, head first supine is assumed, which the views say
+/// (`sigiledit_model::graphics::beam_geometry::position_note`).
 pub fn plan_for(
     workspace: &Workspace,
     index: &ReferenceIndex,
@@ -703,7 +813,8 @@ pub fn plan_for(
     key: &SeriesKey,
 ) -> Option<PlanShown> {
     tree.find_series(key)?;
-    let plans: Vec<PlanShown> = tree
+    // Each plan with the open structure set it references, if any.
+    let plans: Vec<(PlanShown, Option<FileId>)> = tree
         .series()
         .filter(|other| other.key.patient == key.patient)
         .flat_map(|other| &other.instances)
@@ -715,33 +826,80 @@ pub fn plan_for(
             )
         })
         .filter_map(|open| {
-            let frame = index.frame_of_reference(&open.file).or_else(|| {
-                index
-                    .references_of(workspace, open.id)
-                    .into_iter()
-                    .filter(|reference| {
-                        reference.path.tag_path() == [REFERENCED_STRUCTURE_SET, REFERENCED_SOP]
-                    })
-                    .find_map(|reference| match reference.resolved {
-                        Resolved::Found(files) => files
-                            .first()
-                            .and_then(|id| workspace.get(*id))
-                            .and_then(|set| index.frame_of_reference(&set.file)),
-                        Resolved::Missing => None,
-                    })
-            })?;
-            Some(PlanShown {
-                file: open.id,
-                frame,
-            })
+            let set = index
+                .references_of(workspace, open.id)
+                .into_iter()
+                .filter(|reference| {
+                    reference.path.tag_path() == [REFERENCED_STRUCTURE_SET, REFERENCED_SOP]
+                })
+                .find_map(|reference| match reference.resolved {
+                    Resolved::Found(files) => files.first().and_then(|id| workspace.get(*id)),
+                    Resolved::Missing => None,
+                });
+            let frame = index
+                .frame_of_reference(&open.file)
+                .or_else(|| set.and_then(|set| index.frame_of_reference(&set.file)))?;
+            Some((
+                PlanShown {
+                    file: open.id,
+                    frame,
+                    beams: Vec::new(),
+                    series: None,
+                },
+                set.map(|set| set.id),
+            ))
         })
         .collect();
     let series = series_frame(workspace, index, tree, key);
-    plans
+    let (mut plan, set) = plans
         .iter()
-        .find(|plan| frame_of_reference_matches(series.as_deref(), Some(&plan.frame)))
+        .find(|(plan, _)| frame_of_reference_matches(series.as_deref(), Some(&plan.frame)))
         .or(plans.first())
-        .cloned()
+        .cloned()?;
+    plan.series = set
+        .and_then(|set| workspace.get(set))
+        .and_then(|set| structures(&set.file).referenced_series)
+        .filter(|uid| !uid.is_empty());
+    // The patient position a beam takes when its setup gives none.
+    let position_of = |series: &sigiledit_model::tree::SeriesNode| {
+        series
+            .instances
+            .iter()
+            .find_map(|instance| workspace.get(instance.id))
+            .and_then(|open| series_position(&open.file))
+    };
+    let position = plan
+        .series
+        .as_deref()
+        .and_then(|uid| {
+            tree.series()
+                .find(|other| other.key.patient == key.patient && other.key.series_uid == uid)
+        })
+        .and_then(position_of)
+        .or_else(|| {
+            frame_of_reference_matches(series.as_deref(), Some(&plan.frame))
+                .then(|| tree.find_series(key).and_then(position_of))
+                .flatten()
+        });
+    plan.beams = workspace
+        .get(plan.file)
+        .map_or_else(Vec::new, |open| plan_beams_on(&open.file, position));
+    Some(plan)
+}
+
+/// Which of the image series that show a plan the beam's-eye view opens
+/// on, of `candidates`, each its place in the Graphics tab's select,
+/// whether it shares the plan's Frame of Reference, and whether it is the
+/// plan's CT ([`PlanShown::series`]): the plan's CT, so the DRR is cast
+/// through the series the plan was made on; else the first that shares the
+/// plan's frame; else the first. `None` with none.
+pub fn series_for_plan(candidates: &[(usize, bool, bool)]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|(_, _, referenced)| *referenced)
+        .or_else(|| candidates.iter().find(|(_, same, _)| *same))
+        .or(candidates.first())
+        .map(|(at, _, _)| *at)
 }
 
 /// (300C,0060) Referenced Structure Set Sequence.
@@ -799,10 +957,169 @@ pub struct GraphicsCounts {
     pub contour_reads: u64,
     /// Isodose lines traced, one level on one view's plane each.
     pub isoline_traces: u64,
+    /// Times the 2D views' draws were made, at a size they can be drawn
+    /// at, with or without a renderer to draw them.
+    pub view_draws: u64,
 }
 
 /// A clock in ms from a fixed start, for the [`FrameGate`].
 pub type FrameClock = Rc<dyn Fn() -> f64>;
+
+/// The least time, in ms, between the end of one draw of the 2D views and
+/// the next while their viewports change size, and how long the size must
+/// stay the same before the views draw at it: one frame at 60 Hz (story
+/// 867). See [`ResizePacing`].
+pub const RESIZE_FRAME_MS: f64 = 1000.0 / 60.0;
+
+/// How much finer than its viewport a 2D view is drawn during a resize,
+/// after the first step's draw (story 937): a quarter of the pixels across,
+/// a sixteenth in all, so a draw on the software adapter, about 180 ms at
+/// full size for a CT, is short enough for the window to keep up with an
+/// edge drag. The draw once the size settles is at full size.
+pub const RESIZE_COARSE_SCALE: f32 = 0.25;
+
+/// How long, in ms, a full-size draw of a resize may take for the next
+/// burst's first step to draw at full size too (story 937): a GPU's take
+/// some 30 to 50 ms, the software adapter's some 400, which would stall
+/// the window at the start of an edge drag. The first step draws coarse
+/// only when the last two full-size draws both took longer, so that one
+/// slow by a cost paid once, such as the first draw's setting up, does not
+/// make a GPU's draws coarse.
+pub const RESIZE_SLOW_FULL_MS: f64 = 100.0;
+
+/// How a resize step draws the views: see [`ResizePacing::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeDraw {
+    /// At full size: the first step of a burst, so a lone change (a panel
+    /// shown, a maximize) draws as it did, unless full-size draws are slow.
+    Full,
+    /// At [`RESIZE_COARSE_SCALE`]: a later step, while the size keeps
+    /// changing.
+    Coarse,
+}
+
+/// When the 2D views draw while their viewports change size (story 867).
+///
+/// A window resize, by an edge drag or maximize, changes the viewports'
+/// size many times in a row, and each draw of the views renders them on
+/// the graphics adapter and copies them back: tens of ms on a GPU, over
+/// 100 ms on the software adapter. Drawing at every step held the window
+/// up. So a step draws only when a frame interval, [`RESIZE_FRAME_MS`], has
+/// passed since the last draw ended, which leaves the window at least that
+/// long to show itself between two draws; in between, the views show their
+/// last pictures, fitted to the new size with their aspect ratio kept.
+/// Once no step has come for a frame interval, the views draw once more at
+/// the size they settled at, if a step was left undrawn.
+///
+/// The first step of a burst draws at full size; a later one draws coarse
+/// ([`ResizeDraw::Coarse`]), so each draw while the size keeps changing is
+/// quick on any adapter, and the draw once it settles, then always made,
+/// is at full size (story 937).
+///
+/// A draw may end after it starts, as in the web build, whose draws are
+/// asynchronous: a step while one is under way waits for it, and the views
+/// show old pictures ([`stale`](Self::stale)) until the draw at the size
+/// they settled at has ended.
+///
+/// It reads no clock and starts no timer: the caller passes the time, from
+/// the Graphics tab's [`FrameClock`], so a test says when a frame passed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResizePacing {
+    /// When the last draw of the burst ended, in ms; none before the first.
+    last_draw: Option<f64>,
+    /// Whether a step since then was not drawn.
+    behind: bool,
+    /// Whether a draw a step or the settling asked for has not ended yet.
+    drawing: bool,
+    /// Whether a step of the burst has drawn.
+    stepped: bool,
+    /// Whether a step of the burst drew coarse.
+    coarse: bool,
+    /// When the full-size draw under way started, in ms, if it started with
+    /// no other draw under way, so that its time is its own.
+    full_started: Option<f64>,
+    /// How long the last two full-size draws took, in ms, the later last;
+    /// kept from burst to burst.
+    full_took: [Option<f64>; 2],
+}
+
+impl ResizePacing {
+    /// A size change at `now` ms: whether to draw the views at it now, and
+    /// how. The first step of a burst draws at once, at full size, so a
+    /// lone change (a panel shown or hidden) draws as it did, unless the
+    /// last two full-size draws took over [`RESIZE_SLOW_FULL_MS`]; a later
+    /// one coarse. A clock that went back draws too.
+    pub fn step(&mut self, now: f64) -> Option<ResizeDraw> {
+        let due = !self.drawing
+            && self
+                .last_draw
+                .is_none_or(|end| now < end || now - end >= RESIZE_FRAME_MS);
+        self.behind = !due;
+        if !due {
+            return None;
+        }
+        self.drawing = true;
+        let slow = self
+            .full_took
+            .iter()
+            .all(|took| took.is_some_and(|ms| ms > RESIZE_SLOW_FULL_MS));
+        if !std::mem::replace(&mut self.stepped, true) && !slow {
+            self.full_started = Some(now);
+            Some(ResizeDraw::Full)
+        } else {
+            self.coarse = true;
+            Some(ResizeDraw::Coarse)
+        }
+    }
+
+    /// The views' draw ended at `now` ms: if a step or the settling asked
+    /// for it, the next step's frame interval counts from now. Another
+    /// draw's end changes nothing.
+    pub fn drawn(&mut self, now: f64) {
+        if std::mem::take(&mut self.drawing) {
+            self.last_draw = Some(now);
+            if let Some(started) = self.full_started.take() {
+                self.full_took = [self.full_took[1], Some(now - started)];
+            }
+        }
+    }
+
+    /// Whether a step was left undrawn since the last draw it asked for.
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
+    /// Whether the views show pictures drawn at an older size: a step was
+    /// left undrawn, or the draw at the newest size has not ended.
+    pub fn stale(&self) -> bool {
+        self.behind || self.drawing
+    }
+
+    /// No step came for a frame interval, at `now` ms: the burst ended.
+    /// Gives whether the views must draw once more, at full size: a step
+    /// was left undrawn, or one drew coarse. That draw then counts as under
+    /// way until [`drawn`](Self::drawn); the next step starts a new burst.
+    /// It is timed only if no draw is under way. In the web build one may
+    /// be: the draw asked for then starts only once that one has ended, and
+    /// [`drawn`](Self::drawn) is told once, when it ends, so timed from now
+    /// it would count the wait for the other draw too, and read as slower
+    /// than it is.
+    pub fn settle(&mut self, now: f64) -> bool {
+        let redraw = self.behind || self.coarse;
+        let full_started = match (redraw, self.drawing) {
+            (true, false) => Some(now),
+            (true, true) => None,
+            (false, _) => self.full_started,
+        };
+        *self = Self {
+            drawing: self.drawing || redraw,
+            full_started,
+            full_took: self.full_took,
+            ..Self::default()
+        };
+        redraw
+    }
+}
 
 /// The app's [`FrameClock`]: ms since the first time it was read, on the
 /// desktop; the browser's time in ms, in the web build.
@@ -818,8 +1135,20 @@ fn default_clock() -> FrameClock {
     }
 }
 
+/// What the Linked tags panel lists (SE-77): an overlay selected in the
+/// views (a structure, contour or the dose), or the beam and control point
+/// selected. While both are selected, the one selected last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelFocus {
+    /// The structure, contour or dose selected.
+    Overlay,
+    /// The beam and control point selected.
+    Beam,
+}
+
 /// The Graphics tab's state: the series the select lists and the one
-/// chosen, its pixels, and the renderer once it has started.
+/// chosen, its pixels, and the renderer once it has started; and the
+/// beam's-eye view's (SE-78), which shows the plan the tab shows.
 pub struct GraphicsState {
     /// How often it did its costly work.
     counts: GraphicsCounts,
@@ -831,6 +1160,20 @@ pub struct GraphicsState {
     /// How long until the gate opens, in ms, when the last draw left a
     /// reformat behind its plane.
     frame_wait: Option<f64>,
+    /// When the 2D views draw while their viewports change size.
+    resize: ResizePacing,
+    /// Whether the views' draw under way is a resize step's coarse one.
+    resize_coarse: bool,
+    /// Each 2D view's overlays drawn apart in a coarse draw: one image a
+    /// view, drawn again in place at each step.
+    overlay_layers: RefCell<[RgbaImage; VIEWS]>,
+    /// Why each 2D view's last draw failed, if it did: the view is left
+    /// black, and the error is written to the standard error.
+    draw_errors: RefCell<[Option<String>; VIEWS]>,
+    /// Draws the views once more when their viewports stopped changing
+    /// size, if a size was left undrawn: apart from `frame_timer`, which
+    /// each draw restarts.
+    resize_timer: slint::Timer,
     /// The image series listed, in order.
     series: Vec<SeriesKey>,
     /// Their labels, the select's model.
@@ -860,6 +1203,11 @@ pub struct GraphicsState {
     /// A draw was asked for while one was under way, in the web build.
     #[cfg(target_arch = "wasm32")]
     redraw_pending: bool,
+    /// Whether a draw of the views has been started and has not ended: in
+    /// the web build, whose draws end after `draw_views` returns. A resize
+    /// step's draw then ends with it ([`resize_draw_ended`]); with none in
+    /// flight, at once. Never set on the desktop.
+    draw_in_flight: bool,
     /// What loads on other threads sent back.
     arrived: PixelEvents,
     /// Whether the renderer has been started.
@@ -917,6 +1265,44 @@ pub struct GraphicsState {
     linked_paths: Vec<NodePath>,
     linked_rows: Rc<VecModel<LinkedTagRow>>,
     linked_error: String,
+    /// The beams of the RT Plan shown on the chosen series, as its file is
+    /// now, with their geometry; none without one (SE-75a).
+    beams: Vec<PlanBeam>,
+    /// Whether beams show, each beam shows, and the beam selected.
+    beam_layers: BeamLayers,
+    /// The Series Instance UID of that plan's CT, when its structure set
+    /// names one ([`PlanShown::series`]).
+    plan_series: Option<String>,
+    /// The beam list's rows, the window's model.
+    beam_rows: Rc<VecModel<BeamRow>>,
+    /// The beam whose control-point stepper the Layers panel was last
+    /// scrolled to: a beam newly selected scrolls it into view once.
+    stepper_shown_for: std::cell::Cell<Option<usize>>,
+    /// Which selection the Linked tags panel lists while both a beam and
+    /// an overlay are selected: the one selected last (SE-77).
+    panel_focus: PanelFocus,
+    /// Raised each time the structure set's structures change, so the 3D
+    /// view's surfaces are made again.
+    structure_serial: u64,
+    /// The 3D view (SE-76).
+    scene3d: three_d::Scene3dState,
+    /// Whether the shortcut card was opened from the 3D view, and lists its
+    /// rows.
+    card_3d: bool,
+    /// The plan's pending marks, for the beam's-eye view (SE-78).
+    plan_pending: bev::PlanPending,
+    /// What the beam's-eye view says in place of a plan it could not show.
+    bev_note: Option<String>,
+    /// Times the beam's-eye view was drawn.
+    bev_draws: u64,
+    /// Whether the Graphics tab's views were left undrawn while the
+    /// beam's-eye view hid them: they draw when the tab shows again.
+    views_stale: bool,
+    /// The beam's-eye view's DRR (SE-79).
+    drr: drr::DrrState,
+    /// Whether starting the renderer found no adapter, or in the browser no
+    /// WebGPU: the DRR cannot run.
+    adapter_missing: bool,
 }
 
 impl Default for GraphicsState {
@@ -933,6 +1319,15 @@ impl GraphicsState {
             clock: default_clock(),
             frame_timer: slint::Timer::default(),
             frame_wait: None,
+            resize: ResizePacing::default(),
+            resize_coarse: false,
+            overlay_layers: RefCell::new(std::array::from_fn(|_| RgbaImage {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            })),
+            draw_errors: RefCell::default(),
+            resize_timer: slint::Timer::default(),
             series: Vec::new(),
             labels: Rc::new(VecModel::default()),
             chosen: None,
@@ -945,6 +1340,7 @@ impl GraphicsState {
             latest: Arc::new(AtomicU64::new(0)),
             #[cfg(target_arch = "wasm32")]
             redraw_pending: false,
+            draw_in_flight: false,
             arrived: Arc::new(Mutex::new(Vec::new())),
             started: false,
             renderer: None,
@@ -971,6 +1367,21 @@ impl GraphicsState {
             linked_paths: Vec::new(),
             linked_rows: Rc::new(VecModel::default()),
             linked_error: String::new(),
+            beams: Vec::new(),
+            beam_layers: BeamLayers::new(),
+            plan_series: None,
+            beam_rows: Rc::new(VecModel::default()),
+            stepper_shown_for: std::cell::Cell::new(None),
+            panel_focus: PanelFocus::Overlay,
+            structure_serial: 0,
+            scene3d: three_d::Scene3dState::default(),
+            card_3d: false,
+            plan_pending: bev::PlanPending::default(),
+            bev_note: None,
+            bev_draws: 0,
+            views_stale: false,
+            drr: drr::DrrState::default(),
+            adapter_missing: false,
         }
     }
 
@@ -1007,13 +1418,17 @@ impl GraphicsState {
     }
 
     /// Whether the views are dimmed: a series loaded, an RT object shown
-    /// on it of another Frame of Reference, and no structure set or dose
-    /// that shares its frame left to draw.
+    /// on it of another Frame of Reference, and no structure set, dose or
+    /// plan's beams that share its frame left to draw. A plan that shares
+    /// it counts only when one of its beams has a geometry to draw
+    /// ([`BeamLayers::has_geometry`]): beams with no gantry angle, couch
+    /// angle or isocentre in force draw nothing.
     pub fn dimmed(&self) -> bool {
         self.check.is_mismatch()
             && self.native().is_some()
             && !self.overlays.enabled()
             && !self.dose_overlays.enabled()
+            && !self.beam_layers.has_geometry(&self.beams)
     }
 
     /// What is selected in the views, if anything.
@@ -1029,8 +1444,43 @@ impl GraphicsState {
     pub fn select(&mut self, selected: Option<Selected>) -> bool {
         let selected = selected.filter(|selected| self.can_select(selected));
         let changed = self.selected != selected;
+        if selected.is_some() {
+            self.panel_focus = PanelFocus::Overlay;
+        }
         self.selected = selected;
         changed
+    }
+
+    /// What the Linked tags panel lists now: the selection made last of
+    /// an overlay and a beam, or whichever of them is selected; `None` with
+    /// neither.
+    pub fn panel_focus(&self) -> Option<PanelFocus> {
+        let beam = self.beam_layers.selection().is_some();
+        match (self.selected.is_some(), beam) {
+            (true, true) => Some(self.panel_focus),
+            (true, false) => Some(PanelFocus::Overlay),
+            (false, true) => Some(PanelFocus::Beam),
+            (false, false) => None,
+        }
+    }
+
+    /// The tag-tree row of the beam selected, with its plan's file: its
+    /// control point's Control Point Sequence item, else its Beam Sequence
+    /// item (SE-77).
+    pub fn selected_beam_row(&self) -> Option<(FileId, NodePath)> {
+        let plan = self.beam_layers.plan()?;
+        let selection = self.beam_layers.selection()?;
+        Some((plan, beam_row(&self.beams, selection)?))
+    }
+
+    /// The file and the tag-tree row of what the Linked tags panel lists:
+    /// [`GraphicsState::selected_row`] for an overlay, else
+    /// [`GraphicsState::selected_beam_row`].
+    pub fn linked_target(&self, workspace: &Workspace) -> Option<(FileId, NodePath)> {
+        match self.panel_focus()? {
+            PanelFocus::Overlay => self.selected_row(workspace),
+            PanelFocus::Beam => self.selected_beam_row(),
+        }
     }
 
     /// Whether `selected` can be selected now: see [`GraphicsState::select`].
@@ -1084,6 +1534,15 @@ impl GraphicsState {
     /// Lists the Linked tags panel's rows for the selection again, from
     /// `workspace` as it is now, pending edits included.
     pub fn refresh_linked(&mut self, workspace: &Workspace) {
+        if self.panel_focus() == Some(PanelFocus::Beam) {
+            let listed = self.beam_layers.plan().zip(self.beam_layers.selection());
+            let listed = listed.and_then(|(file, selection)| {
+                let open = workspace.get(file)?;
+                Some((file, beam_listed(&open.file, &self.beams, selection)))
+            });
+            self.show_linked_rows(workspace, listed, GANTRY_ANGLE);
+            return;
+        }
         let listed = match &self.selected {
             None => None,
             Some(Selected::Dose) => self
@@ -1098,6 +1557,17 @@ impl GraphicsState {
             }),
         };
         let linked = self.selected.as_ref().map_or(0, Selected::linked_tag);
+        self.show_linked_rows(workspace, listed, linked);
+    }
+
+    /// Lists the elements `listed` of a file in the Linked tags panel, tag
+    /// `linked` highlighted; none without.
+    fn show_linked_rows(
+        &mut self,
+        workspace: &Workspace,
+        listed: Option<(FileId, Vec<NodePath>)>,
+        linked: u32,
+    ) {
         let (file, paths, rows) = match listed {
             Some((file, paths)) => {
                 let (paths, rows) = linked_tag_rows(workspace, file, &paths, linked)
@@ -1138,6 +1608,25 @@ impl GraphicsState {
     /// The Linked tags panel as it should show now: see [`LinkedTags`]'s
     /// fields in `graphics-view.slint`.
     pub fn linked(&self) -> LinkedTags {
+        if self.panel_focus() == Some(PanelFocus::Beam)
+            && let Some(selection) = self.beam_layers.selection()
+        {
+            let beam = self.beams.get(selection.beam);
+            let control_point = beam
+                .filter(|beam| selection.control_point < beam.points.len())
+                .map(|_| selection.control_point);
+            return LinkedTags {
+                shown: true,
+                selection: beam_selection_text(
+                    beam.map_or("\u{2014}", |beam| beam.label.as_str()),
+                    control_point,
+                )
+                .into(),
+                path: beam_path_text(selection.beam, control_point).into(),
+                empty_text: SharedString::new(),
+                error: self.linked_error.clone().into(),
+            };
+        }
         let Some(selected) = &self.selected else {
             let linkable = (self.overlays.enabled() && self.check.draws(Shown::Structures))
                 || (self.dose_overlays.enabled() && self.check.draws(Shown::Dose));
@@ -1378,6 +1867,9 @@ impl GraphicsState {
                 self.links = StructureLinks::default();
             }
         }
+        if structures_before != self.structures {
+            self.structure_serial += 1;
+        }
         let selection_gone = self.drop_unselectable();
         overlays_before != self.overlays || structures_before != self.structures || selection_gone
     }
@@ -1448,6 +1940,252 @@ impl GraphicsState {
                     color: slint::Color::from_rgb_u8(r, g, b),
                     visible: self.overlays.visible(index),
                     style: self.overlays.style(index).label().into(),
+                }
+            })
+            .collect()
+    }
+
+    /// Shows `shown`'s beams on the chosen series: the RT Plan file and its
+    /// beams as the file is now; or, with `None`, no plan. They may be drawn
+    /// only when the frame-of-reference check, taken first
+    /// ([`GraphicsState::set_check`]), draws the plan. The same file keeps
+    /// the beams' choices and selection. Gives whether what the views draw
+    /// changed.
+    pub fn set_plan(&mut self, shown: Option<PlanShown>) -> bool {
+        let before = (
+            self.beam_layers.clone(),
+            std::mem::take(&mut self.beams),
+            self.plan_series.take(),
+        );
+        match shown {
+            Some(shown) => {
+                let enabled = self.check.draws(Shown::Plan);
+                self.beam_layers
+                    .show(shown.file, shown.beams.len(), enabled);
+                self.beams = shown.beams;
+                self.plan_series = shown.series;
+            }
+            None => {
+                self.beam_layers.clear();
+                self.plan_series = None;
+            }
+        }
+        before
+            != (
+                self.beam_layers.clone(),
+                self.beams.clone(),
+                self.plan_series.clone(),
+            )
+    }
+
+    /// The Series Instance UID of the CT of the plan shown
+    /// ([`PlanShown::series`]), if it is known.
+    pub fn plan_series(&self) -> Option<&str> {
+        self.plan_series.as_deref()
+    }
+
+    /// What the views say about the patient position the beams are drawn
+    /// for: that head first supine is assumed, when a beam that is drawn
+    /// has no position in the plan or its image series; `None` otherwise,
+    /// and while the plan is not drawn on the series.
+    pub fn position_note(&self) -> Option<&'static str> {
+        if !self.beam_layers.enabled() || !self.check.draws(Shown::Plan) {
+            return None;
+        }
+        position_note(
+            self.beams
+                .iter()
+                .filter(|beam| beam.drawn_point(None).is_some()),
+        )
+    }
+
+    /// The image series the select lists, in its order.
+    pub fn series_keys(&self) -> &[SeriesKey] {
+        &self.series
+    }
+
+    /// The beams of the plan shown, as its file is now.
+    pub fn beams(&self) -> &[PlanBeam] {
+        &self.beams
+    }
+
+    /// Whether beams show, each beam shows, and the beam selected.
+    pub fn beam_layers(&self) -> &BeamLayers {
+        &self.beam_layers
+    }
+
+    /// The beams the views draw now: each beam shown with a geometry, only
+    /// while the plan shares the series' Frame of Reference.
+    pub fn drawn_beams(&self) -> Vec<DrawnBeam<'_>> {
+        if !self.check.draws(Shown::Plan) {
+            return Vec::new();
+        }
+        self.beam_layers.drawn(&self.beams)
+    }
+
+    /// Selects `selection`, a beam of the plan shown and its control point,
+    /// or none. Gives whether the selection changed.
+    pub fn select_beam(&mut self, selection: Option<BeamSelection>) -> bool {
+        let changed = self.beam_layers.select(selection);
+        if self.beam_layers.selection().is_some() && selection.is_some() {
+            self.panel_focus = PanelFocus::Beam;
+        }
+        changed
+    }
+
+    /// The control-point stepper (11.11, SE-77) for the beam selected, only
+    /// while the plan shares the series' Frame of Reference.
+    pub fn stepper(&self) -> Stepper {
+        Stepper::of(&self.beams, self.stepper_selection())
+    }
+
+    /// The beam selection the stepper steps: none while the plan may not be
+    /// drawn on the series.
+    fn stepper_selection(&self) -> Option<BeamSelection> {
+        self.beam_layers
+            .selection()
+            .filter(|_| self.beam_layers.enabled() && self.check.draws(Shown::Plan))
+    }
+
+    /// Steps the beam selected to its control point before or after
+    /// (11.11, SE-77), stopping at its first and last: the 2D and 3D views
+    /// draw the beam there ([`GraphicsState::show_control_point`]). Changes
+    /// only the view and the selection, never a tag. Gives whether it
+    /// stepped.
+    pub fn step_control_point(&mut self, direction: Direction) -> bool {
+        match step(&self.beams, self.stepper_selection(), direction) {
+            Some(next) => self.show_control_point(next),
+            None => false,
+        }
+    }
+
+    /// The stepper as the Layers panel's Plan section shows it: its label,
+    /// whether it and each button take clicks, and the readout of the
+    /// gantry, jaws and MLC in force at the control point shown.
+    pub fn control_point_stepper(&self) -> ControlPointStepper {
+        let stepper = self.stepper();
+        let values = self.stepper_selection().and_then(|selection| {
+            let beam = self.beams.get(selection.beam)?;
+            values_at(beam, stepper.index?)
+        });
+        let text = values.as_ref().map(stepping::readout).unwrap_or_default();
+        ControlPointStepper {
+            enabled: stepper.enabled,
+            can_previous: stepper.can_previous,
+            can_next: stepper.can_next,
+            label: stepper.label().into(),
+            angles: text.angles.into(),
+            jaws: text.jaws.into(),
+            mlc: text.mlc.into(),
+        }
+    }
+
+    /// Whether *Snap to beam* can snap the active view now (11.3), and if
+    /// not, why: no stack, no plan of the series' Frame of Reference (the
+    /// 11.15 check), no beam selected, no geometry at its control point,
+    /// or its isocentre outside the series' voxel centres, where the
+    /// crosshair cannot go and the snapped plane would miss it.
+    pub fn snap_state(&self) -> SnapState {
+        let Some(native) = self
+            .native()
+            .filter(|native| native.viewer.stack().is_some())
+        else {
+            return SnapState::Disabled(SNAP_NO_STACK);
+        };
+        if !self.check.draws(Shown::Plan) || !self.beam_layers.enabled() {
+            return SnapState::Disabled(SNAP_NO_PLAN);
+        }
+        let Some(selection) = self.beam_layers.selection() else {
+            return SnapState::Disabled(SNAP_NO_BEAM);
+        };
+        native.snap_state_for(self.snap_geometry(selection))
+    }
+
+    /// The geometry *Snap to beam* snaps to for `selection`: its beam's at
+    /// its control point, or at the first that has one.
+    fn snap_geometry(&self, selection: BeamSelection) -> Option<&BeamGeometry> {
+        self.beams
+            .get(selection.beam)?
+            .drawn_point(Some(selection.control_point))
+            .map(|(_, geometry)| geometry)
+    }
+
+    /// *Snap to beam* (11.3): the active view made oblique, its plane
+    /// containing the selected beam's central axis, through its isocentre,
+    /// where the crosshair goes. Nothing when [`GraphicsState::snap_state`]
+    /// says it cannot. Changes only the view.
+    pub fn snap_to_beam(&mut self) -> Changes {
+        if self.snap_state() != SnapState::Ready {
+            return Changes::default();
+        }
+        let Some(geometry) = self
+            .beam_layers
+            .selection()
+            .and_then(|selection| self.snap_geometry(selection))
+            .copied()
+        else {
+            return Changes::default();
+        };
+        let Some(native) = self.native_mut() else {
+            return Changes::default();
+        };
+        let Some(base) = native.viewer.orthogonal_frame(native.viewer.active()) else {
+            return Changes::default();
+        };
+        let (tilt, point) = snap_tilt(&base, &geometry);
+        native.viewer.snap(tilt, point)
+    }
+
+    /// What selecting row `node` of `file` in the tag tree selects of the
+    /// beams: `Some` with the beam and control point it is in, or with
+    /// none for another row of the plan; `None` for a row of another file,
+    /// which leaves the beams' selection as it is.
+    pub fn beam_selected_by(
+        &self,
+        file: FileId,
+        node: Option<&NodePath>,
+    ) -> Option<Option<BeamSelection>> {
+        (self.beam_layers.plan() == Some(file))
+            .then(|| node.and_then(|node| beam_selected_by(&self.beams, node)))
+    }
+
+    /// The beam list's rows, for the window's life.
+    pub fn beam_rows_model(&self) -> ModelRc<BeamRow> {
+        ModelRc::from(self.beam_rows.clone())
+    }
+
+    /// The beam list's rows as they should show now: each beam's name, its
+    /// gantry and couch angles at the control point it is drawn at (the
+    /// selected one for the beam selected), its checkbox, and whether it is
+    /// selected.
+    pub fn beam_rows(&self) -> Vec<BeamRow> {
+        let selection = self.beam_layers.selection();
+        self.beams
+            .iter()
+            .enumerate()
+            .map(|(index, beam)| {
+                let selected = selection.filter(|s| s.beam == index);
+                let wanted = selected.map(|s| s.control_point);
+                let angles = wanted
+                    .and_then(|point| beam.points.get(point)?.angles)
+                    .or_else(|| {
+                        let (point, _) = beam.drawn_point(wanted)?;
+                        beam.points[point].angles
+                    })
+                    .or_else(|| beam.points.iter().find_map(|point| point.angles));
+                BeamRow {
+                    name: beam.label.clone().into(),
+                    angles: angles
+                        .map_or_else(String::new, |angles| {
+                            format!(
+                                "G {} T {}",
+                                crate::plan_view::angle_text(angles.gantry),
+                                crate::plan_view::angle_text(angles.couch)
+                            )
+                        })
+                        .into(),
+                    visible: self.beam_layers.visible(index),
+                    selected: selected.is_some(),
                 }
             })
             .collect()
@@ -1761,12 +2499,42 @@ impl GraphicsState {
     pub fn renderer(&self) -> Option<&Renderer> {
         self.renderer.as_ref()
     }
+
+    /// Why 2D view `view`'s last draw failed, if it did.
+    pub fn draw_error(&self, view: usize) -> Option<String> {
+        self.draw_errors.borrow().get(view).cloned().flatten()
+    }
+
+    /// Keeps how 2D view `view`'s draw ended: an error is written to the
+    /// standard error the first time it is met, not at each draw, as the
+    /// view is left black without it.
+    fn note_draw(&self, view: usize, error: Option<&RenderError>) {
+        let error = error.map(ToString::to_string);
+        let mut errors = self.draw_errors.borrow_mut();
+        if error.is_some() && errors[view] != error {
+            eprintln!(
+                "SigilEdit could not draw 2D view {} of {VIEWS}: {}",
+                view + 1,
+                error.as_deref().unwrap_or_default()
+            );
+        }
+        errors[view] = error;
+    }
 }
 
 /// View › Graphics, Ctrl+2: shows the Graphics tab, starting the renderer
 /// the first time.
 pub(crate) fn open(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
     window.set_main_view(MainView::Graphics);
+    start_renderer_once(state, window);
+    if state.borrow().views_stale {
+        draw_views(state, window);
+    }
+}
+
+/// Starts the renderer, unless it was started before: the Graphics tab's
+/// first opening, or the beam's-eye view's DRR turned on (SE-79).
+pub(crate) fn start_renderer_once(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
     if state.borrow().started {
         return;
     }
@@ -2055,15 +2823,19 @@ fn natives_of(info: &SeriesInfo, pixels: &SeriesPixels) -> Vec<NativeView> {
         .collect()
 }
 
-/// A reformat resampled for drawing: the plane's place along its normal it
-/// was made at and its resolution, and the image.
+/// A reformat resampled for drawing: the plane it was made on and its
+/// resolution, and the image.
 #[derive(Clone, Debug)]
 struct CachedReformat {
-    /// The plane's distance along its normal, as bits, and whether it was
-    /// resampled on the coarser grid of a drag.
+    /// The plane ([`plane_key`]), and whether it was resampled on the
+    /// coarser grid of a drag.
     key: (u64, bool),
     /// Its grid.
     grid: Grid,
+    /// Where its top-left corner is in the view, in mm across and down
+    /// from the plane's: an oblique view's image covers only the part of
+    /// its plane that passes through the stack ([`resampled_part`]).
+    offset: [f64; 2],
     /// Its values, in the display unit.
     image: SliceImage,
 }
@@ -2085,8 +2857,9 @@ pub struct NativeView {
     pub geometry: GeometryChips,
     /// The stack's missing-slice gaps.
     pub gaps: Vec<Gap>,
-    /// The reformats last resampled, for views 1 and 2.
-    reformats: [Option<CachedReformat>; 2],
+    /// The reformats last resampled, for each view: views 1 and 2, and the
+    /// native view while it is oblique.
+    reformats: [Option<CachedReformat>; VIEWS],
     /// The dose last resampled to each view's plane.
     dose_planes: [Option<CachedDose>; VIEWS],
     /// Where each file of the series is in its pixels, made once for the
@@ -2135,6 +2908,9 @@ struct CachedDose {
     key: (u64, u64, bool),
     /// Its grid: the view's image's.
     grid: Grid,
+    /// Where the grid's top-left corner is in the view, in mm across and
+    /// down: the view's image's ([`resampled_part`]).
+    offset: [f64; 2],
     /// Its values.
     values: Vec<f32>,
     /// The isodose lines traced from them, in the view's mm, each at the
@@ -2169,8 +2945,16 @@ impl CachedDose {
             Some(index) => index,
             None => {
                 *traces += 1;
-                self.lines
-                    .push((key, isolines(&self.values, self.grid, at)));
+                let [across, down] = self.offset;
+                let lines = isolines(&self.values, self.grid, at)
+                    .into_iter()
+                    .map(|line| {
+                        line.into_iter()
+                            .map(|(u, v)| (u + across, v + down))
+                            .collect()
+                    })
+                    .collect();
+                self.lines.push((key, lines));
                 self.lines.len() - 1
             }
         };
@@ -2210,6 +2994,90 @@ struct DoseDraw<'a> {
     /// highlighted.
     selected: bool,
 }
+
+/// What a cache knows a view's plane by: its corner, its axes and its
+/// size, each to a millionth (of a mm, for the corner), as one number.
+/// Moving the crosshair within a plane leaves it as it is, though the
+/// corner of a tilted plane worked out again may differ in its last bits;
+/// moving or tilting the plane changes it.
+fn plane_key(frame: &ViewFrame) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    for value in frame
+        .origin
+        .iter()
+        .chain(&frame.right)
+        .chain(&frame.down)
+        .chain(&frame.size)
+    {
+        ((value * 1e6).round() as i64).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// What view `view`, on `frame`, is resampled over, at full resolution:
+/// the plane, its grid, and where its top-left corner is in the view, in
+/// mm across and down. A reformat is the whole of its plane; the `oblique`
+/// view only the part of it that passes through the stack, on the same
+/// pixels, the rest being blank (the owner's decision on PR 447's review).
+fn resampled_part(
+    stack: &StackFrame,
+    view: usize,
+    frame: ViewFrame,
+    oblique: bool,
+) -> (ViewFrame, Grid, [f64; 2]) {
+    if oblique {
+        let part = stack.oblique_footprint(&frame);
+        (part.frame, part.grid, part.offset)
+    } else {
+        (frame, stack.grid(view), [0.0; 2])
+    }
+}
+
+/// The text of `angle` degrees as the angle fields and the readout show it:
+/// one decimal, with a true minus sign.
+pub fn angle_text(angle: f64) -> String {
+    format_number(angle, 1)
+}
+
+/// The angle a field's `text` gives, in degrees: a number, with an
+/// optional ° and either minus sign. `None` for anything else.
+pub fn parse_angle(text: &str) -> Option<f64> {
+    let text = text
+        .trim()
+        .trim_end_matches('°')
+        .trim()
+        .replace('\u{2212}', "-");
+    text.parse::<f64>().ok().filter(|angle| angle.is_finite())
+}
+
+/// Why *Snap to beam* cannot snap now, as its tooltip says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapState {
+    /// It can: the selected beam's geometry is known and its isocentre is
+    /// in the series.
+    Ready,
+    /// It cannot, for this reason.
+    Disabled(&'static str),
+}
+
+/// *Snap to beam*'s tooltip when it can snap.
+pub const SNAP_TOOLTIP: &str = "Tilt the active view to contain the selected beam's central axis";
+/// Its tooltip with no stack to tilt.
+pub const SNAP_NO_STACK: &str = "Load an image series whose slices form a stack to snap";
+/// Its tooltip with no plan of the series' Frame of Reference.
+pub const SNAP_NO_PLAN: &str = "No RT Plan in this series' frame of reference";
+/// Its tooltip with no beam selected.
+pub const SNAP_NO_BEAM: &str = "Select a beam to snap to";
+/// Its tooltip for a beam with no gantry angle, couch angle or isocentre.
+pub const SNAP_NO_GEOMETRY: &str =
+    "The selected beam has no gantry angle, couch angle or isocentre to snap to";
+/// Its tooltip for a beam whose isocentre is outside the series.
+pub const SNAP_OUTSIDE: &str = "The beam's isocentre is outside this series";
+
+/// How far outside the stack's voxel centres an isocentre may be and still
+/// be snapped to, in mm: only what arithmetic leaves, far below a voxel.
+const SNAP_REACH_MM: f64 = 1e-6;
 
 /// The files of `pixels` by id.
 fn files_by_id(pixels: &SeriesPixels) -> HashMap<FileId, &FilePixels> {
@@ -2326,18 +3194,19 @@ impl NativeView {
         })
     }
 
-    /// Reformat `view` (1 or 2) through the crosshair, as the renderer's
-    /// slice in the display unit, [`sigiledit_render::BLANK`] where there
-    /// is no data, with its grid. Resampled only when its plane has moved
-    /// along its normal since the last; moving the crosshair within it
-    /// reuses it. Always at full resolution.
+    /// Reformat `view` (1 or 2, or the native view while it is oblique)
+    /// through the crosshair, as the renderer's slice in the display unit,
+    /// [`sigiledit_render::BLANK`] where there is no data, with its grid.
+    /// Resampled only when its plane has moved along its normal or tilted
+    /// since the last; moving the crosshair within it reuses it. Always at
+    /// full resolution.
     pub fn reformat_image(
         &mut self,
         pixels: &SeriesPixels,
         view: usize,
     ) -> Option<(SliceImage, Grid)> {
         self.reformat_for(pixels, view, ReformatPass::FULL)
-            .map(|(image, grid, _)| (image, grid))
+            .map(|(image, grid, _, _)| (image, grid))
     }
 
     /// The pass the reformats are drawn with at `now` (ms): while any view
@@ -2361,23 +3230,27 @@ impl NativeView {
         pixels: &SeriesPixels,
         view: usize,
         pass: ReformatPass,
-    ) -> Option<(SliceImage, Grid, Reformatted)> {
-        let cache = view.checked_sub(1).filter(|index| *index < 2)?;
+    ) -> Option<(SliceImage, Grid, [f64; 2], Reformatted)> {
+        if !self.resampled(view) {
+            return None;
+        }
         let stack = self.viewer.stack()?;
         let frame = self.viewer.frame(view)?;
-        let key = (
-            dot(frame.origin, stack.plane_normal(view)).to_bits(),
-            pass.coarse,
-        );
-        if let Some(cached) = &self.reformats[cache] {
-            if cached.key == key {
-                return Some((cached.image.clone(), cached.grid, Reformatted::Cached));
-            }
-            if !pass.may_resample {
-                return Some((cached.image.clone(), cached.grid, Reformatted::Stale));
+        let key = (plane_key(&frame), pass.coarse);
+        if let Some(cached) = &self.reformats[view] {
+            let made = if cached.key == key {
+                Reformatted::Cached
+            } else if !pass.may_resample {
+                Reformatted::Stale
+            } else {
+                Reformatted::Resampled
+            };
+            if made != Reformatted::Resampled {
+                return Some((cached.image.clone(), cached.grid, cached.offset, made));
             }
         }
-        let full = stack.grid(view);
+        let oblique = self.viewer.oblique_view() == Some(view);
+        let (frame, full, offset) = resampled_part(stack, view, frame, oblique);
         let grid = if pass.coarse {
             full.coarsened(DRAG_COARSENING)
         } else {
@@ -2392,30 +3265,37 @@ impl NativeView {
             height: grid.rows as u32,
             samples: Samples::F32(reformat.values),
         };
-        self.reformats[cache] = Some(CachedReformat {
+        self.reformats[view] = Some(CachedReformat {
             key,
             grid,
+            offset,
             image: image.clone(),
         });
-        Some((image, grid, Reformatted::Resampled))
+        Some((image, grid, offset, Reformatted::Resampled))
     }
 
     /// Whether a reformat shown is not yet what a draw at rest shows: made
     /// on a drag's coarser grid, or left behind its plane by the gate. Once
     /// the drag ends, the views are drawn again at full resolution.
     fn reformats_rough(&self) -> bool {
-        self.reformats.iter().enumerate().any(|(index, cached)| {
+        self.reformats.iter().enumerate().any(|(view, cached)| {
             cached.as_ref().is_some_and(|cached| {
-                let view = index + 1;
-                let place = match (self.viewer.stack(), self.viewer.frame(view)) {
-                    (Some(stack), Some(frame)) => {
-                        dot(frame.origin, stack.plane_normal(view)).to_bits()
-                    }
-                    _ => return false,
-                };
-                cached.key != (place, false)
+                if !self.resampled(view) {
+                    return false;
+                }
+                match self.viewer.frame(view) {
+                    Some(frame) => cached.key != (plane_key(&frame), false),
+                    None => false,
+                }
             })
         })
+    }
+
+    /// Whether view `view` shows a plane resampled from the stack: views 1
+    /// and 2, and the oblique view (11.3); the native view otherwise shows
+    /// its slice as it is.
+    fn resampled(&self, view: usize) -> bool {
+        view < VIEWS && (view != NATIVE || self.viewer.oblique_view() == Some(NATIVE))
     }
 
     /// The series as a volume for reading values: every slice of a stack,
@@ -2462,7 +3342,7 @@ impl NativeView {
 
     /// The dose `dose` (of serial `serial`) on view `view`'s plane, on the
     /// view's image's grid, in the file's units: resampled only when the
-    /// plane has moved along its normal or the dose has changed, so panning
+    /// plane has moved along its normal or tilted, or the dose has changed, so panning
     /// and zooming reuse it. [`BLANK`] outside the dose grid, and in a
     /// missing-slice band, where nothing is shown. None for a series that
     /// is no stack. A reformat's follows its image's `pass`: on a drag's
@@ -2476,33 +3356,35 @@ impl NativeView {
     ) -> Option<&mut CachedDose> {
         let stack = self.viewer.stack()?;
         let frame = self.viewer.frame(view)?;
-        let (place, grid) = if view == NATIVE {
+        let resampled = self.resampled(view);
+        let (place, frame, grid, offset) = if !resampled {
             let [between_rows, between_columns] = stack.pixel_spacing;
             let grid = Grid {
                 columns: stack.columns,
                 rows: stack.rows,
                 spacing: [between_columns, between_rows],
             };
-            (self.viewer.slice as u64, grid)
+            (self.viewer.slice as u64, frame, grid, [0.0; 2])
         } else {
-            let place = dot(frame.origin, stack.plane_normal(view)).to_bits();
-            let grid = stack.grid(view);
+            let place = plane_key(&frame);
+            let oblique = self.viewer.oblique_view() == Some(view);
+            let (frame, grid, offset) = resampled_part(stack, view, frame, oblique);
             let grid = if pass.coarse {
                 grid.coarsened(DRAG_COARSENING)
             } else {
                 grid
             };
-            (place, grid)
+            (place, frame, grid, offset)
         };
-        let coarse = view != NATIVE && pass.coarse;
+        let coarse = resampled && pass.coarse;
         let key = (place, serial, coarse);
         let cached = self.dose_planes.get(view)?;
-        let stale_allowed = view != NATIVE
+        let stale_allowed = resampled
             && !pass.may_resample
             && cached.as_ref().is_some_and(|cached| cached.key.1 == serial);
         if !stale_allowed && cached.as_ref().is_none_or(|cached| cached.key != key) {
             let mut values = resample_plane(dose, &frame, grid);
-            if view != NATIVE && !self.gaps.is_empty() {
+            if resampled && !self.gaps.is_empty() {
                 for row in 0..grid.rows {
                     let v = (row as f64 + 0.5) * grid.spacing[1];
                     for column in 0..grid.columns {
@@ -2516,6 +3398,7 @@ impl NativeView {
             self.dose_planes[view] = Some(CachedDose {
                 key,
                 grid,
+                offset,
                 values,
                 lines: Vec::new(),
                 wash: None,
@@ -2550,6 +3433,11 @@ impl NativeView {
             return Vec::new();
         };
         let grid = plane.grid;
+        let [across, down] = plane.offset;
+        let pan = [
+            (transform.pan.x + transform.scale * across as f32) * scale,
+            (transform.pan.y + transform.scale * down as f32) * scale,
+        ];
         let mut drawn = Vec::new();
         let levels = overlays.levels();
         let lowest = levels
@@ -2577,7 +3465,7 @@ impl NativeView {
                     transform.scale * grid.spacing[0] as f32 * scale,
                     transform.scale * grid.spacing[1] as f32 * scale,
                 ],
-                pan: [transform.pan.x * scale, transform.pan.y * scale],
+                pan,
             }));
         }
         let lines = overlays.drawn_lines();
@@ -2707,7 +3595,7 @@ impl NativeView {
         }
         let mut chips: Vec<Chip> = self.orientations.iter().cloned().collect();
         chips.extend(self.geometry.tilt.clone());
-        if view != NATIVE {
+        if self.resampled(view) {
             chips.extend(self.geometry.gap.clone());
             chips.extend(self.geometry.irregular.clone());
         }
@@ -2722,11 +3610,31 @@ impl NativeView {
             return (String::new(), String::new());
         };
         let plane = stack.plane(view);
+        if let Some(position) = self.oblique_position(view) {
+            return (format!("{}{OBLIQUE_SUFFIX}", plane.title()), position);
+        }
         let at = crosshair.point[plane.axis_index()];
         (
             plane.title().to_owned(),
             format!("{} {} mm", plane.axis(), format_number(at, 1)),
         )
+    }
+
+    /// The oblique view `view`'s position readout (11.3), while it is
+    /// oblique: its plane's offset along its normal from the stack's
+    /// middle, and its tilt, such as *d 3.5 mm · H 30.0° V −15.0°*.
+    pub fn oblique_position(&self, view: usize) -> Option<String> {
+        let (oblique, tilt) = self.viewer.oblique()?;
+        if oblique != view {
+            return None;
+        }
+        let place = self.viewer.oblique_place()?;
+        Some(format!(
+            "d {} mm · H {}° V {}°",
+            format_number(place.offset, 1),
+            angle_text(tilt.about_right),
+            angle_text(tilt.about_down)
+        ))
     }
 
     /// Each of `contours` on view `view`'s plane, in the view's mm, one
@@ -2738,7 +3646,7 @@ impl NativeView {
             return Vec::new();
         };
         let one = std::slice::from_ref;
-        if view == NATIVE {
+        if !self.resampled(view) {
             let distances: Vec<f64> = (0..stack.len()).map(|i| stack.distance(i)).collect();
             let tolerance = on_slice_tolerance(&distances, self.viewer.slice);
             contours
@@ -2872,6 +3780,91 @@ impl NativeView {
         overlays
     }
 
+    /// How near a point must be to view `view`'s plane, in mm, to lie on
+    /// it: on the native slice, as a contour's ([`on_slice_tolerance`]);
+    /// on a reformat, half a voxel along its normal. `None` for a series
+    /// that is no stack.
+    fn plane_tolerance(&self, view: usize) -> Option<f64> {
+        let stack = self.viewer.stack()?;
+        Some(if !self.resampled(view) {
+            let distances: Vec<f64> = (0..stack.len()).map(|i| stack.distance(i)).collect();
+            on_slice_tolerance(&distances, self.viewer.slice)
+        } else if self.viewer.oblique_view() == Some(view) {
+            let normal = self.viewer.frame(view)?.normal();
+            stack.voxel_along(normal) / 2.0
+        } else {
+            stack.step(view) / 2.0
+        })
+    }
+
+    /// What `drawn`, the beams shown, draw over view `view`, at `scale`
+    /// physical pixels a logical one, `height` physical pixels high (SE-75a):
+    /// each beam's central axis where it lies in the plane, a cross where
+    /// it crosses it, and its isocentre's ring, filled when it lies on the
+    /// plane, in [`BEAM_COLOUR`]; an axis alongside the plane, crossing it
+    /// nowhere, see-through. The beam selected is drawn last, thicker, over
+    /// a [`HALO`]. None for a series that is no stack.
+    fn beams(&self, view: usize, scale: f32, height: u32, drawn: &[DrawnBeam]) -> Vec<Overlay> {
+        let (Some(frame), Some(tolerance)) = (self.viewer.frame(view), self.plane_tolerance(view))
+        else {
+            return Vec::new();
+        };
+        let transform = self.viewer.views[view];
+        let to_pixels = |(u, v): ViewPoint| {
+            let at = transform.to_screen(Point::new(u as f32, v as f32));
+            (at.x * scale, at.y * scale)
+        };
+        let [r, g, b] = BEAM_COLOUR;
+        let size = BEAM_MARK_PX * scale;
+        let mut order: Vec<&DrawnBeam> = drawn.iter().collect();
+        order.sort_by_key(|beam| beam.selected);
+        let mut overlays = Vec::new();
+        for beam in order {
+            let line = |points, closed, alpha| {
+                line_overlays(
+                    points,
+                    closed,
+                    [r, g, b, alpha],
+                    BEAM_WIDTH,
+                    beam.selected,
+                    scale,
+                )
+            };
+            for mark in beam_marks(&frame, beam.geometry, tolerance) {
+                match mark {
+                    Mark::Axis { from, to, on_plane } => {
+                        let alpha = if on_plane { 255 } else { BEAM_ALONGSIDE_ALPHA };
+                        overlays.extend(line(vec![to_pixels(from), to_pixels(to)], false, alpha));
+                    }
+                    Mark::Crossing { at } => {
+                        let (x, y) = to_pixels(at);
+                        for (dx, dy) in [(size, size), (size, -size)] {
+                            overlays.extend(line(
+                                vec![(x - dx, y - dy), (x + dx, y + dy)],
+                                false,
+                                255,
+                            ));
+                        }
+                    }
+                    Mark::Isocentre { at, on_plane } => {
+                        let (x, y) = to_pixels(at);
+                        if on_plane {
+                            overlays.push(disk((x, y), size, height, [r, g, b, FILL_ALPHA]));
+                        }
+                        let ring = (0..16)
+                            .map(|step| {
+                                let angle = f32::from(step as u8) * std::f32::consts::TAU / 16.0;
+                                (x + size * angle.cos(), y + size * angle.sin())
+                            })
+                            .collect();
+                        overlays.extend(line(ring, true, 255));
+                    }
+                }
+            }
+        }
+        overlays
+    }
+
     /// The lines drawn over view `view`, at `scale` physical pixels a
     /// logical one: the dashed edges of each missing-slice band, then the
     /// crosshair's two dashed lines.
@@ -2881,12 +3874,14 @@ impl NativeView {
         let line = |axis: LineAxis, at: f32, colour: [u8; 3]| DashedLine {
             axis,
             at,
-            width: scale.max(1.0),
+            width: scale,
             dash: DASH.0 * scale,
             gap: DASH.1 * scale,
             colour: [colour[0], colour[1], colour[2], 255],
         };
-        if let (Some(stack), Some(crosshair)) = (self.viewer.stack(), self.viewer.crosshair()) {
+        if let (Some(stack), Some(crosshair)) = (self.viewer.stack(), self.viewer.crosshair())
+            && self.viewer.oblique_view() != Some(view)
+        {
             for (axis, at) in stack.gap_edges(view, crosshair.point, &self.gaps) {
                 let at = at as f32 * transform.scale;
                 lines.push(match axis {
@@ -2907,6 +3902,135 @@ impl NativeView {
         }
         lines
     }
+
+    /// What the oblique view `view` draws over its image besides the
+    /// crosshair (11.3), at `scale` physical pixels a logical one, `height`
+    /// physical pixels high: each edge of each missing-slice band where it
+    /// meets the tilted plane, dashed in [`GAP_EDGE`] (the orthogonal
+    /// views draw theirs as [`DashedLine`]s); then the two tilt handles, a
+    /// filled disk in the crosshair's colour inside a [`HANDLE_RING`]. Nothing for a
+    /// view that is not oblique.
+    fn oblique_overlays(&self, view: usize, scale: f32, height: u32) -> Vec<Overlay> {
+        let mut overlays = Vec::new();
+        if self.viewer.oblique_view() != Some(view) {
+            return overlays;
+        }
+        let transform = self.viewer.views[view];
+        let to_pixels = |(u, v): (f64, f64)| {
+            let at = transform.to_screen(Point::new(u as f32, v as f32));
+            (at.x * scale, at.y * scale)
+        };
+        if let (Some(stack), Some(frame)) = (self.viewer.stack(), self.viewer.frame(view)) {
+            let [r, g, b] = GAP_EDGE;
+            for line in stack.gap_lines(&frame, &self.gaps) {
+                let Some((from, to)) = line.clipped(frame.size) else {
+                    continue;
+                };
+                overlays.extend(dashes(
+                    to_pixels(from),
+                    to_pixels(to),
+                    scale,
+                    [r, g, b, 255],
+                ));
+            }
+        }
+        if let Some(handles) = self.viewer.tilt_handles(view) {
+            let [r, g, b] = crosshair::COLOUR;
+            let radius = HANDLE_RADIUS_PX * scale;
+            for (_, at) in handles {
+                let centre = (at.x * scale, at.y * scale);
+                overlays.push(disk(centre, radius, height, [r, g, b, 255]));
+                let ring = (0..16)
+                    .map(|step| {
+                        let angle = f32::from(step as u8) * std::f32::consts::TAU / 16.0;
+                        let reach = radius + 1.5 * scale;
+                        (
+                            centre.0 + reach * angle.cos(),
+                            centre.1 + reach * angle.sin(),
+                        )
+                    })
+                    .collect();
+                overlays.push(Overlay::Polyline(Polyline {
+                    points: ring,
+                    closed: true,
+                    width: scale,
+                    colour: HANDLE_RING,
+                }));
+            }
+        }
+        overlays
+    }
+
+    /// Whether *Snap to beam* can snap the active view to `beam`'s
+    /// geometry `geometry` (`None` when its control point has none): see
+    /// [`SnapState`].
+    fn snap_state_for(&self, geometry: Option<&BeamGeometry>) -> SnapState {
+        let Some(stack) = self.viewer.stack() else {
+            return SnapState::Disabled(SNAP_NO_STACK);
+        };
+        let Some(geometry) = geometry else {
+            return SnapState::Disabled(SNAP_NO_GEOMETRY);
+        };
+        // The plane passes through the crosshair, which stays within the
+        // stack's voxel centres: the isocentre must be there itself, so
+        // the crosshair goes to it and the plane passes through it exactly.
+        // One outside, by however little, would have the crosshair kept at
+        // the edge and the plane miss it.
+        let kept = stack.clamp(geometry.isocentre);
+        let off = sigiledit_model::graphics::volume::sub(kept, geometry.isocentre);
+        if dot(off, off).sqrt() > SNAP_REACH_MM {
+            return SnapState::Disabled(SNAP_OUTSIDE);
+        }
+        SnapState::Ready
+    }
+}
+
+/// The thin dark ring round each tilt handle, so it shows on bright image
+/// as on dark; never the selection's [`HALO`].
+pub const HANDLE_RING: [u8; 4] = [0x14, 0x14, 0x18, 255];
+
+/// What a view's title gains while it is oblique.
+pub const OBLIQUE_SUFFIX: &str = " \u{00B7} oblique";
+
+/// The line from `from` to `to`, in physical pixels, as dashes of
+/// [`DASH`], one physical pixel per logical one wide, in `colour`.
+fn dashes(from: (f32, f32), to: (f32, f32), scale: f32, colour: [u8; 4]) -> Vec<Overlay> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length = (dx * dx + dy * dy).sqrt();
+    let (dash, gap) = (DASH.0 * scale, DASH.1 * scale);
+    if length <= 0.0 || dash <= 0.0 {
+        return Vec::new();
+    }
+    let at = |t: f32| (from.0 + dx * t / length, from.1 + dy * t / length);
+    let mut overlays = Vec::new();
+    let mut start = 0.0;
+    while start < length {
+        let end = (start + dash).min(length);
+        overlays.push(Overlay::Polyline(Polyline {
+            points: vec![at(start), at(end)],
+            closed: false,
+            width: scale,
+            colour,
+        }));
+        start += dash + gap;
+    }
+    overlays
+}
+
+/// A disk of `radius` centred on `centre`, in physical pixels, filled in
+/// `colour`, over an image `height` pixels high.
+fn disk(centre: (f32, f32), radius: f32, height: u32, colour: [u8; 4]) -> Overlay {
+    let (x, y) = centre;
+    let first = (y - radius).floor().max(0.0) as u32;
+    let last = ((y + radius).ceil().max(0.0) as u32).min(height);
+    let rows = (first..last)
+        .filter_map(|row| {
+            let dy = row as f32 + 0.5 - y;
+            let half = (radius * radius - dy * dy).sqrt();
+            half.is_finite().then(|| (row, vec![(x - half, x + half)]))
+        })
+        .collect();
+    Overlay::Fill(FillSpans { rows, colour })
 }
 
 /// A line through `points`, in physical pixels, in `colour`, `width`
@@ -2924,7 +4048,7 @@ fn line_overlays(
         Overlay::Polyline(Polyline {
             points,
             closed,
-            width: (width * scale).max(1.0),
+            width: width * scale,
             colour,
         })
     };
@@ -3131,6 +4255,18 @@ pub(crate) fn view_key(
     if command == KeyCommand::Action(Action::Cancel) && !dragging {
         return false;
     }
+    // The tilt keys are the oblique view's only: elsewhere they go on.
+    if matches!(
+        command,
+        KeyCommand::Action(Action::Tilt { .. } | Action::ResetTilt)
+    ) && state
+        .borrow()
+        .native()
+        .and_then(|native| native.viewer.oblique_view())
+        != Some(view)
+    {
+        return false;
+    }
     let step = match command {
         KeyCommand::Action(Action::ActiveView { step }) => Some(step),
         _ => None,
@@ -3221,8 +4357,10 @@ pub(crate) fn view_zoom(
 /// shortcut card, or with it open, shows its next tab, as `?` does.
 pub(crate) fn view_help(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, touch: bool) {
     {
-        let card = &mut state.borrow_mut().card;
-        if card.is_open() {
+        let mut borrowed = state.borrow_mut();
+        let was_3d = std::mem::replace(&mut borrowed.card_3d, false);
+        let card = &mut borrowed.card;
+        if card.is_open() && !was_3d {
             card.cycle(1);
         } else {
             card.open(Some(if touch {
@@ -3264,17 +4402,35 @@ pub fn shortcut_rows(tab: Tab) -> Vec<ShortcutRow> {
         .collect()
 }
 
+/// The rows of `tab` for the 3D view (SE-76), as the card shows them.
+pub fn shortcut_rows_3d(tab: Tab) -> Vec<ShortcutRow> {
+    shortcuts::rows_3d(tab)
+        .into_iter()
+        .map(|row| ShortcutRow {
+            name: row.name.into(),
+            text: row.text.into(),
+        })
+        .collect()
+}
+
 /// Shows the shortcut card as `state` has it: open or not, its tab and
-/// that tab's rows.
+/// that tab's rows, the 3D view's when it was opened from there.
 pub(crate) fn show_shortcuts(state: &GraphicsState, window: &AppWindow) {
     let card = state.card;
     let tab = card.tab();
     window.set_graphics_shortcuts_open(card.is_open());
+    let rows = if state.card_3d {
+        shortcut_rows_3d(tab)
+    } else {
+        shortcut_rows(tab)
+    };
+    let shown = window.get_graphics_shortcuts_rows();
     if window.get_graphics_shortcuts_tab() != tab.index() as i32
-        || window.get_graphics_shortcuts_rows().row_count() == 0
+        || shown.row_count() != rows.len()
+        || shown.row_data(0).map(|row| row.name) != rows.first().map(|row| row.name.clone())
     {
         window.set_graphics_shortcuts_tab(tab.index() as i32);
-        window.set_graphics_shortcuts_rows(ModelRc::new(VecModel::from(shortcut_rows(tab))));
+        window.set_graphics_shortcuts_rows(ModelRc::new(VecModel::from(rows)));
     }
 }
 
@@ -3406,6 +4562,7 @@ pub(crate) fn show_structures(state: &GraphicsState, window: &AppWindow) {
         model.set_vec(rows);
     }
     window.set_graphics_overlays_enabled(state.overlays.enabled());
+    three_d::show_layers_3d(state, window);
 }
 
 /// The checkbox of structure `index` was clicked: shows it in every view
@@ -3433,6 +4590,198 @@ pub(crate) fn toggle_structure_style(
 /// Shows the Structures section, and redraws the views when `changed`.
 fn structure_changed(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, changed: bool) {
     show_structures(&state.borrow(), window);
+    if changed {
+        draw_views(state, window);
+    }
+}
+
+/// Shows the beam list (SE-75a): a row per beam of the plan shown, whether
+/// beams show, and whether the list takes clicks.
+pub(crate) fn show_beams(state: &GraphicsState, window: &AppWindow) {
+    let rows = state.beam_rows();
+    let model = &state.beam_rows;
+    if model.row_count() == rows.len() {
+        for (index, row) in rows.into_iter().enumerate() {
+            if model.row_data(index).as_ref() != Some(&row) {
+                model.set_row_data(index, row);
+            }
+        }
+    } else {
+        model.set_vec(rows);
+    }
+    let layers = &state.beam_layers;
+    window.set_graphics_beams_shown(layers.shown());
+    window.set_graphics_beams_enabled(layers.enabled() && state.check.draws(Shown::Plan));
+    three_d::show_layers_3d(state, window);
+    window.set_graphics_control_point(state.control_point_stepper());
+    // A beam newly selected: its stepper, at the end of the Layers panel,
+    // is brought into view. Stepping, which keeps the beam, scrolls nothing.
+    let beam = layers.selection().map(|selection| selection.beam);
+    if state.stepper_shown_for.replace(beam) != beam && beam.is_some() {
+        window.invoke_graphics_reveal_control_point();
+    }
+    show_oblique(state, window);
+}
+
+/// The stepper's *Previous* or *Next* was clicked (11.11, SE-77): the beam
+/// selected steps one control point that way, stopping at its first and
+/// last, and every view draws it there. Gives whether it stepped; the
+/// session then selects the control point's row in the tag tree. No tag is
+/// written.
+pub(crate) fn step_control_point(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    direction: Direction,
+) -> bool {
+    let changed = state.borrow_mut().step_control_point(direction);
+    beams_changed(state, window, changed);
+    changed
+}
+
+/// Shows the oblique controls (11.3): whether *Oblique (active view)* can
+/// be turned on and is, the oblique view, its slider and its angle fields,
+/// and whether *Snap to beam* can snap, with its tooltip.
+pub(crate) fn show_oblique(state: &GraphicsState, window: &AppWindow) {
+    let viewer = state.native().map(|native| &native.viewer);
+    let oblique = viewer.and_then(Viewer::oblique);
+    let place = viewer.and_then(Viewer::oblique_place);
+    window.set_graphics_oblique_enabled(viewer.is_some_and(|viewer| viewer.stack().is_some()));
+    window.set_graphics_oblique(oblique.is_some());
+    window.set_graphics_oblique_view(
+        oblique.map_or(-1, |(view, _)| i32::try_from(view).unwrap_or(-1)),
+    );
+    window.set_graphics_oblique_slice_count(
+        place.map_or(0, |place| i32::try_from(place.count).unwrap_or(i32::MAX)),
+    );
+    window.set_graphics_oblique_slice_index(
+        place.map_or(0, |place| i32::try_from(place.index).unwrap_or(0)),
+    );
+    let tilt = oblique.map(|(_, tilt)| tilt).unwrap_or_default();
+    window.set_graphics_tilt_right(angle_text(tilt.about_right).into());
+    window.set_graphics_tilt_down(angle_text(tilt.about_down).into());
+    let snap = state.snap_state();
+    window.set_graphics_snap_enabled(snap == SnapState::Ready);
+    window.set_graphics_snap_tooltip(
+        match snap {
+            SnapState::Ready => SNAP_TOOLTIP,
+            SnapState::Disabled(reason) => reason,
+        }
+        .into(),
+    );
+}
+
+/// *Oblique (active view)* was clicked (11.3): the active view becomes
+/// oblique, level at first; or, while one is, it is orthogonal again.
+pub(crate) fn toggle_oblique(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    let changes = match state.borrow_mut().native_mut() {
+        Some(native) => {
+            let on = native.viewer.oblique().is_none();
+            native.viewer.set_oblique(on)
+        }
+        None => Changes::default(),
+    };
+    apply_changes(state, window, changes);
+    show_oblique(&state.borrow(), window);
+}
+
+/// *Snap to beam* was clicked (11.3): see [`GraphicsState::snap_to_beam`].
+pub(crate) fn snap_to_beam(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    let changes = state.borrow_mut().snap_to_beam();
+    apply_changes(state, window, changes);
+    show_oblique(&state.borrow(), window);
+}
+
+/// An angle field was set to `text`: the tilt about the oblique view's
+/// horizontal axis when `about_right`, else about its vertical axis. Text
+/// that is no angle changes nothing, and the field shows the tilt again.
+pub(crate) fn set_tilt_field(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    about_right: bool,
+    text: &str,
+) {
+    let changes = match (state.borrow_mut().native_mut(), parse_angle(text)) {
+        (Some(native), Some(angle)) => match native.viewer.oblique() {
+            Some((view, tilt)) => {
+                let tilt = if about_right {
+                    Tilt::new(angle, tilt.about_down)
+                } else {
+                    Tilt::new(tilt.about_right, angle)
+                };
+                native.viewer.apply(
+                    view,
+                    Action::SetTilt {
+                        about_right: tilt.about_right,
+                        about_down: tilt.about_down,
+                    },
+                )
+            }
+            None => Changes::default(),
+        },
+        _ => Changes::default(),
+    };
+    apply_changes(state, window, changes);
+    show_oblique(&state.borrow(), window);
+}
+
+/// The oblique view's slider chose step `index`: its plane moves there
+/// along its normal, the crosshair with it.
+pub(crate) fn oblique_slice_moved(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    index: usize,
+) {
+    let changed = state
+        .borrow_mut()
+        .native_mut()
+        .is_some_and(|native| native.viewer.go_along_normal(index));
+    apply_changes(
+        state,
+        window,
+        Changes {
+            redraw: changed,
+            readout: changed,
+            ..Changes::default()
+        },
+    );
+}
+
+/// The beam list's *Show beams* was clicked: shows every beam shown in
+/// every view if hidden, else hides them.
+pub(crate) fn toggle_beams(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    let changed = state.borrow_mut().beam_layers.toggle_shown();
+    beams_changed(state, window, changed);
+}
+
+/// The checkbox of beam `index` was clicked: shows it in every view if
+/// hidden, else hides it.
+pub(crate) fn toggle_beam(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, index: usize) {
+    let changed = state.borrow_mut().beam_layers.toggle_visible(index);
+    beams_changed(state, window, changed);
+}
+
+/// Beam `index`'s name was clicked in the beam list: selects it, at the
+/// control point selected when it already is, else at its first; or, when
+/// it is the beam selected, selects none.
+pub(crate) fn choose_beam(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, index: usize) {
+    let changed = {
+        let mut state = state.borrow_mut();
+        let current = state.beam_layers.selection();
+        let next = match current {
+            Some(selection) if selection.beam == index => None,
+            _ => Some(BeamSelection {
+                beam: index,
+                control_point: 0,
+            }),
+        };
+        state.select_beam(next)
+    };
+    beams_changed(state, window, changed);
+}
+
+/// Shows the beam list, and redraws the views when `changed`.
+pub(crate) fn beams_changed(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, changed: bool) {
+    show_beams(&state.borrow(), window);
     if changed {
         draw_views(state, window);
     }
@@ -3468,6 +4817,7 @@ pub(crate) fn show_dose(state: &GraphicsState, window: &AppWindow) {
         window.set_graphics_scale_bar(scale_bar_image());
     }
     window.set_graphics_dose(section);
+    three_d::show_layers_3d(state, window);
 }
 
 /// Shows the frame-of-reference check (11.15): the Layers panel's line or
@@ -3653,6 +5003,10 @@ pub(crate) fn move_crosshair_here(
 
 /// The viewports changed size: a fitted view fits again. The three 2D
 /// viewports are one size: a quarter of the grid.
+///
+/// The views fit at every step, but draw at most once a frame interval
+/// while the size keeps changing, and once more when it settles
+/// ([`ResizePacing`]); in between they show their last pictures, fitted.
 pub(crate) fn native_resized(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
     let size = native_size(window);
     let changes = match state.borrow_mut().native_mut() {
@@ -3665,7 +5019,98 @@ pub(crate) fn native_resized(state: &Rc<RefCell<GraphicsState>>, window: &AppWin
         }
         None => return,
     };
-    apply_changes(state, window, changes);
+    if !changes.redraw {
+        return;
+    }
+    // Behind the beam's-eye view the views are fitted but not drawn, and
+    // draw when the Graphics tab shows again; the beam's-eye viewport's
+    // change of size, at the same step, paces the resize.
+    if window.get_main_view() == MainView::BeamsEye {
+        state.borrow_mut().views_stale = true;
+        return;
+    }
+    paced_resize(state, window, |state, window| {
+        apply_changes(state, window, changes);
+    });
+}
+
+/// The beam's-eye viewport changed size, while that view is shown: it
+/// draws at most once a frame interval, and once more when the size
+/// settles, as the Graphics tab's views do (story 937). Its picture is
+/// drawn on the CPU, at full size; its DRR, when shown, is cast on the
+/// device, coarse in a coarse step, and in the web build ends later.
+pub(crate) fn bev_resized(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    if window.get_main_view() != MainView::BeamsEye {
+        return;
+    }
+    paced_resize(state, window, bev::draw_bev);
+}
+
+/// A resize step, drawn by `draw` if [`ResizePacing`] says it is due: the
+/// 2D views coarse if it says so. The step's draw ends when `draw`
+/// returns, unless a draw is then in flight, as the web build's draws of
+/// the views are, which mark their end themselves: so a step with nothing
+/// to draw (no renderer yet) ends too. Then (re)starts the timer for the
+/// settling draw.
+fn paced_resize(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    draw: impl FnOnce(&Rc<RefCell<GraphicsState>>, &AppWindow),
+) {
+    use slint::ComponentHandle;
+
+    let clock = state.borrow().clock.clone();
+    let step = state.borrow_mut().resize.step(clock());
+    if let Some(how) = step {
+        state.borrow_mut().resize_coarse = how == ResizeDraw::Coarse;
+        draw(state, window);
+        state.borrow_mut().resize_coarse = false;
+        if !state.borrow().draw_in_flight {
+            state.borrow_mut().resize.drawn(clock());
+        }
+    }
+    window.set_graphics_resizing(state.borrow().resize.stale());
+    let weak_state = Rc::downgrade(state);
+    let weak_window = window.as_weak();
+    state.borrow().resize_timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_secs_f64(RESIZE_FRAME_MS / 1000.0),
+        move || {
+            if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+                resize_settled(&state, &window);
+            }
+        },
+    );
+}
+
+/// No size change came for a frame interval: the views draw at the size
+/// they settled at, at full size, if a change was left undrawn or drawn
+/// coarse. They show their old
+/// pictures fitted until that draw has ended: here on the desktop, when
+/// [`resize_draw_ended`] is called in the web build.
+fn resize_settled(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    let clock = state.borrow().clock.clone();
+    let redraw = state.borrow_mut().resize.settle(clock());
+    if redraw {
+        refresh(state, window);
+        #[cfg(not(target_arch = "wasm32"))]
+        state.borrow_mut().resize.drawn(clock());
+    }
+    window.set_graphics_resizing(state.borrow().resize.stale());
+}
+
+/// The web build's draw of the views ended, its pictures shown: the
+/// resize's pacing counts from now, and the views show their pictures
+/// unfitted once they are of the newest size.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn resize_draw_ended(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    // Another draw it started is in flight: that one ends it.
+    if state.borrow().draw_in_flight {
+        return;
+    }
+    let clock = state.borrow().clock.clone();
+    state.borrow_mut().resize.drawn(clock());
+    window.set_graphics_resizing(state.borrow().resize.stale());
 }
 
 /// The Axial viewport's size, in logical pixels: each 2D viewport's.
@@ -3711,8 +5156,10 @@ fn apply_changes_from(
     }
     if changes.shortcuts {
         {
-            let card = &mut state.borrow_mut().card;
-            if card.is_open() {
+            let mut borrowed = state.borrow_mut();
+            let was_3d = std::mem::replace(&mut borrowed.card_3d, false);
+            let card = &mut borrowed.card;
+            if card.is_open() && !was_3d {
                 card.cycle(1);
             } else {
                 card.open(used);
@@ -3805,6 +5252,9 @@ pub(crate) fn show_native(state: &GraphicsState, window: &AppWindow) {
         window.set_graphics_native_image(Image::default());
         window.set_graphics_coronal_image(Image::default());
         window.set_graphics_sagittal_image(Image::default());
+        for view in 0..VIEWS {
+            show_view_overlay(window, view, Image::default());
+        }
         window.set_graphics_coronal_title(SharedString::new());
         window.set_graphics_sagittal_title(SharedString::new());
         window.set_graphics_coronal_position(SharedString::new());
@@ -3831,13 +5281,23 @@ pub(crate) fn show_native(state: &GraphicsState, window: &AppWindow) {
         window.set_graphics_active_view(0);
         window.set_graphics_wl_tool(false);
         window.set_graphics_view_cursors(ModelRc::new(VecModel::from(vec![0; VIEWS])));
+        show_oblique(state, window);
         return;
     };
     let (info, unit, viewer) = (&native.info, &native.unit, &native.viewer);
     let slice = viewer.slice;
     window.set_graphics_native_shown(true);
-    window.set_graphics_native_title(info.title(unit).into());
-    window.set_graphics_position_text(info.position_text(slice).into());
+    match native.oblique_position(NATIVE) {
+        Some(position) => {
+            window
+                .set_graphics_native_title(format!("{}{OBLIQUE_SUFFIX}", info.title(unit)).into());
+            window.set_graphics_position_text(position.into());
+        }
+        None => {
+            window.set_graphics_native_title(info.title(unit).into());
+            window.set_graphics_position_text(info.position_text(slice).into());
+        }
+    }
     window.set_graphics_window_text(viewer.window.label().into());
     let linked = &viewer.window;
     window.set_graphics_window_choice(linked.choice.name().into());
@@ -3905,6 +5365,7 @@ pub(crate) fn show_native(state: &GraphicsState, window: &AppWindow) {
         }
         None => window.set_graphics_nm_detectors(model(Vec::new())),
     }
+    show_oblique(state, window);
     show_controls(state, window);
     show_readouts(state, window);
 }
@@ -3937,9 +5398,19 @@ fn show_readouts(state: &GraphicsState, window: &AppWindow) {
 /// What the renderer is asked to draw of one 2D view: the view, its image,
 /// the window, how it is zoomed and panned, the output size in physical
 /// pixels, and what is drawn over it, in order: the dose's colour wash and
-/// isodose lines, the structures' contours, then the dashed lines. `fresh`
+/// isodose lines, the structures' contours, the plan's beams, then the
+/// dashed lines. `fresh`
 /// says its image is of its plane as it is now: false for a reformat left
 /// behind its plane while the frame gate is shut ([`Reformatted::Stale`]).
+///
+/// The overlays are always drawn at the view's full size, `full` (width,
+/// height). A coarse draw of a resize (story 937) draws the image at
+/// fewer pixels; its overlays are then drawn apart, on a see-through image
+/// of their own at full size, laid over the stretched image, so that its
+/// lines stay as thin and as solid as at full size (third review of PR
+/// 449), all but the dose's colour wash, which is drawn into the image
+/// ([`split_coarse_overlays`]). Its scale is set per axis so that the image, stretched to the
+/// viewport, lies under them exactly.
 struct ViewDraw {
     view: usize,
     fresh: bool,
@@ -3949,6 +5420,14 @@ struct ViewDraw {
     width: u32,
     height: u32,
     overlays: Vec<Overlay>,
+    full: (u32, u32),
+}
+
+impl ViewDraw {
+    /// Whether the overlays are drawn apart from the image, at full size.
+    fn overlays_apart(&self) -> bool {
+        (self.width, self.height) != self.full
+    }
 }
 
 /// What to draw of each 2D view in `window` now: the native slice, and
@@ -3963,6 +5442,7 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
     }
     let mut state = state.borrow_mut();
     let state = &mut *state;
+    state.counts.view_draws += 1;
     let Some(native) = state.natives.get_mut(state.stack) else {
         return Vec::new();
     };
@@ -3972,7 +5452,25 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
     let PixelState::Loaded(pixels) = &state.pixels else {
         return Vec::new();
     };
+    // A resize step's coarse draw draws the image at fewer pixels, which
+    // the viewport shows stretched (story 937), and its overlays at full
+    // size over it: see `ViewDraw`.
     let scale = window.window().scale_factor();
+    let full = (
+        ((size.width * scale).round() as u32).max(1),
+        ((size.height * scale).round() as u32).max(1),
+    );
+    let (width, height) = if state.resize_coarse {
+        let coarse = |pixels: u32| ((pixels as f32 * RESIZE_COARSE_SCALE).round() as u32).max(1);
+        (coarse(full.0), coarse(full.1))
+    } else {
+        full
+    };
+    // The image's pixels per physical pixel, across and down.
+    let image_scale = [
+        scale * width as f32 / full.0 as f32,
+        scale * height as f32 / full.1 as f32,
+    ];
     let shown = native.viewer.window.window;
     let colormap = if native.unit.suv {
         Colormap::Pet
@@ -3981,6 +5479,11 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
     };
     let invert = native.inverted(pixels);
     let drawn = state.overlays.drawn(&state.structures);
+    let beams = if state.check.draws(Shown::Plan) {
+        state.beam_layers.drawn(&state.beams)
+    } else {
+        Vec::new()
+    };
     let selected = state.selected.as_ref();
     let dose = state.dose_volume.as_ref().map(|volume| DoseDraw {
         volume,
@@ -3997,14 +5500,14 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
         // and left as it is while the image is.
         let mut dose_pass = ReformatPass::FULL;
         let mut fresh = true;
-        let (slice, spacing) = if view == NATIVE {
+        let (slice, spacing, offset) = if !native.resampled(view) {
             let Some(slice) = native.slice_image(pixels, native.viewer.slice) else {
                 continue;
             };
             let [between_rows, between_columns] = native.info.pixel_spacing;
-            (slice, [between_columns, between_rows])
+            (slice, [between_columns, between_rows], [0.0; 2])
         } else {
-            let Some((slice, grid, made)) = native.reformat_for(pixels, view, pass) else {
+            let Some((slice, grid, offset, made)) = native.reformat_for(pixels, view, pass) else {
                 continue;
             };
             match made {
@@ -4022,11 +5525,9 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
                 coarse: pass.coarse,
                 may_resample: made != Reformatted::Stale,
             };
-            (slice, grid.spacing)
+            (slice, grid.spacing, offset)
         };
         let transform = native.viewer.views[view];
-        let width = ((size.width * scale).round() as u32).max(1);
-        let height = ((size.height * scale).round() as u32).max(1);
         let mut overlays = match &dose {
             Some(dose) => native.dose(
                 view,
@@ -4037,8 +5538,29 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
             ),
             None => Vec::new(),
         };
-        overlays.extend(native.contours(view, scale, height, &drawn, selected));
+        overlays.extend(native.contours(view, scale, full.1, &drawn, selected));
+        overlays.extend(native.beams(view, scale, full.1, &beams));
         overlays.extend(native.lines(view, scale).into_iter().map(Overlay::Dashed));
+        overlays.extend(native.oblique_overlays(view, scale, full.1));
+        let params = ViewParams {
+            scale: [
+                transform.scale * spacing[0] as f32 * image_scale[0],
+                transform.scale * spacing[1] as f32 * image_scale[1],
+            ],
+            pan: [
+                (transform.pan.x + transform.scale * offset[0] as f32) * image_scale[0],
+                (transform.pan.y + transform.scale * offset[1] as f32) * image_scale[1],
+            ],
+            colormap,
+            invert,
+        };
+        // A coarse draw takes the slice as coarse as its pixels: uploading
+        // the slice is what a draw costs on a software adapter (story 937).
+        let (slice, params) = if state.resize_coarse {
+            slice.decimated_view(&params).unwrap_or((slice, params))
+        } else {
+            (slice, params)
+        };
         draws.push(ViewDraw {
             view,
             fresh,
@@ -4047,18 +5569,11 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
                 center: shown.center as f32,
                 width: shown.width as f32,
             },
-            params: ViewParams {
-                scale: [
-                    transform.scale * spacing[0] as f32 * scale,
-                    transform.scale * spacing[1] as f32 * scale,
-                ],
-                pan: [transform.pan.x * scale, transform.pan.y * scale],
-                colormap,
-                invert,
-            },
+            params,
             width,
             height,
             overlays,
+            full,
         });
     }
     // One resample a frame while dragging: the gate shuts until the next.
@@ -4159,6 +5674,15 @@ fn show_view_image(window: &AppWindow, view: usize, image: Image) {
     }
 }
 
+/// Lays `image` over 2D view `view`'s image: its overlays drawn apart.
+fn show_view_overlay(window: &AppWindow, view: usize, image: Image) {
+    match view {
+        NATIVE => window.set_graphics_native_overlay(image),
+        1 => window.set_graphics_coronal_overlay(image),
+        _ => window.set_graphics_sagittal_overlay(image),
+    }
+}
+
 /// `image` with `overlays` drawn over it, in order, as a Slint image.
 fn with_overlays(mut image: RgbaImage, overlays: &[Overlay]) -> Image {
     for overlay in overlays {
@@ -4167,14 +5691,128 @@ fn with_overlays(mut image: RgbaImage, overlays: &[Overlay]) -> Image {
     slint_image(&image)
 }
 
+/// `overlays`, drawn for a view `full` (width, height) physical pixels,
+/// split for a coarse draw of `coarse` pixels: the colour washes it starts
+/// with, scaled to the coarse image, to draw into it; then the rest, to
+/// draw apart at full size over it. A wash is a smooth field, so drawing it
+/// coarse loses nothing, and it costs a sample a pixel on the CPU, some 27
+/// ms a view at full size (fourth review of PR 449). A wash after a line is
+/// left with the rest, so that the order holds.
+fn split_coarse_overlays(
+    overlays: &[Overlay],
+    full: (u32, u32),
+    coarse: (u32, u32),
+) -> (Vec<Overlay>, &[Overlay]) {
+    let ratio = [
+        coarse.0 as f32 / full.0 as f32,
+        coarse.1 as f32 / full.1 as f32,
+    ];
+    let washes = overlays
+        .iter()
+        .take_while(|overlay| matches!(overlay, Overlay::Wash(_)))
+        .count();
+    let (first, rest) = overlays.split_at(washes);
+    let scaled = first
+        .iter()
+        .filter_map(|overlay| match overlay {
+            Overlay::Wash(wash) => Some(Overlay::Wash(Wash {
+                scale: [wash.scale[0] * ratio[0], wash.scale[1] * ratio[1]],
+                pan: [wash.pan[0] * ratio[0], wash.pan[1] * ratio[1]],
+                ..wash.clone()
+            })),
+            _ => None,
+        })
+        .collect();
+    (scaled, rest)
+}
+
+/// Makes `layer` a see-through image of `width` × `height`, in the memory
+/// it has when that is enough.
+fn clear_layer(layer: &mut RgbaImage, (width, height): (u32, u32)) {
+    layer.width = width;
+    layer.height = height;
+    layer.pixels.clear();
+    layer
+        .pixels
+        .resize((width as usize) * (height as usize) * 4, 0);
+}
+
+/// Shows `image`, drawn for `draw`, in its view, with its overlays: over
+/// it, or, drawn apart, at full size on a see-through image over it,
+/// `layer`, drawn again in place, all but its colour washes, which go into
+/// the image ([`ViewDraw`], [`split_coarse_overlays`]). A full-size draw
+/// empties `layer`.
+fn show_view_draw(
+    window: &AppWindow,
+    draw: &ViewDraw,
+    mut image: RgbaImage,
+    layer: &mut RgbaImage,
+) {
+    if draw.overlays_apart() {
+        let (washes, rest) =
+            split_coarse_overlays(&draw.overlays, draw.full, (draw.width, draw.height));
+        for wash in &washes {
+            draw_overlay(&mut image, wash);
+        }
+        clear_layer(layer, draw.full);
+        for overlay in rest {
+            draw_overlay(layer, overlay);
+        }
+        show_view_image(window, draw.view, slint_image(&image));
+        show_view_overlay(window, draw.view, slint_image(layer));
+    } else {
+        show_view_image(window, draw.view, with_overlays(image, &draw.overlays));
+        show_view_overlay(window, draw.view, Image::default());
+        // Kept for the next step of a resize, not once it has settled.
+        *layer = RgbaImage {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+}
+
+/// Shows what the render of `draw` gave: its image, with its overlays, or,
+/// when it failed, nothing new, keeping the error ([`GraphicsState::draw_error`]).
+/// Whether it was drawn.
+fn show_rendered(
+    shown: &GraphicsState,
+    window: &AppWindow,
+    draw: &ViewDraw,
+    rendered: Result<RgbaImage, RenderError>,
+) -> bool {
+    shown.note_draw(draw.view, rendered.as_ref().err());
+    let Ok(image) = rendered else {
+        return false;
+    };
+    let mut layers = shown.overlay_layers.borrow_mut();
+    show_view_draw(window, draw, image, &mut layers[draw.view]);
+    true
+}
+
 /// Draws the 2D views, when the renderer has started: the native slice in
 /// the Axial viewport and, with a stack, the reformats in Coronal and
 /// Sagittal; a view with nothing to draw is left black.
 fn draw_views(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    // The beam's-eye view draws on the CPU, whatever the renderer does.
+    bev::draw_bev(state, window);
+    // While it is shown, the Graphics tab is only hidden, at its size: its
+    // 2D and 3D views are not drawn unseen, and draw when it shows again.
+    // The Layers panel's 3D choices, which the 3D view's draw shows, still
+    // follow the beam and control point chosen.
+    if window.get_main_view() == MainView::BeamsEye {
+        state.borrow_mut().views_stale = true;
+        three_d::show_layers_3d(&state.borrow(), window);
+        #[cfg(target_arch = "wasm32")]
+        resize_draw_ended(state, window);
+        return;
+    }
+    state.borrow_mut().views_stale = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let draws = view_draws(state, window);
         schedule_frame(state, window);
+        three_d::draw_3d(state, window);
         if draws.is_empty() {
             return;
         }
@@ -4194,13 +5832,11 @@ fn draw_views(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
                 draw.width,
                 draw.height,
             );
-            if let Ok(image) = rendered {
-                show_view_image(window, draw.view, with_overlays(image, &draw.overlays));
-                drawn[draw.view] = true;
-            }
+            drawn[draw.view] |= show_rendered(&shown, window, &draw, rendered);
         }
         for view in (0..VIEWS).filter(|view| !drawn[*view] && *view != NATIVE) {
             show_view_image(window, view, Image::default());
+            show_view_overlay(window, view, Image::default());
         }
         drop(shown);
         if drawn.contains(&true) && fresh {
@@ -4212,20 +5848,52 @@ fn draw_views(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
         use slint::ComponentHandle;
         // One draw at a time: a change while one is under way draws again
         // when it ends, with the views as they are then.
+        // With no renderer and none in flight (not started, or its start
+        // failed), there is nothing to draw with: the renderer's start
+        // draws the views once it has one.
         let Some(renderer) = state.borrow_mut().renderer.take() else {
             state.borrow_mut().redraw_pending = true;
             return;
         };
         let draws = view_draws(state, window);
         schedule_frame(state, window);
-        if draws.is_empty() {
+        let three_d = match three_d::prepare_3d(state, window) {
+            three_d::Prepared::Nothing => {
+                three_d::clear_3d(&state.borrow(), window);
+                None
+            }
+            three_d::Prepared::Unchanged => {
+                three_d::show_layers_3d(&state.borrow(), window);
+                None
+            }
+            three_d::Prepared::Draw(draw) => Some(*draw),
+        };
+        if draws.is_empty() && three_d.is_none() {
             state.borrow_mut().renderer = Some(renderer);
+            resize_draw_ended(state, window);
             return;
         }
         let state = state.clone();
         let weak = window.as_weak();
         let generation = state.borrow().generation;
+        state.borrow_mut().draw_in_flight = true;
         wasm_bindgen_futures::spawn_local(async move {
+            let slab = match three_d.as_ref() {
+                Some(draw) => match draw.slab_request() {
+                    Some(request) => {
+                        three_d::draw_slab_async(
+                            &state,
+                            &renderer,
+                            request,
+                            draw.width(),
+                            draw.height(),
+                        )
+                        .await
+                    }
+                    None => None,
+                },
+                None => None,
+            };
             let mut images = Vec::new();
             for draw in &draws {
                 let drawn = renderer
@@ -4240,26 +5908,32 @@ fn draw_views(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
                 images.push((draw.view, drawn));
             }
             state.borrow_mut().renderer = Some(renderer);
+            state.borrow_mut().draw_in_flight = false;
             let Some(window) = weak.upgrade() else {
                 return;
             };
             if state.borrow().current(generation) {
+                if let Some(draw) = three_d {
+                    three_d::finish_3d(&state, &window, draw, slab);
+                }
                 let mut drawn = [false; VIEWS];
                 for ((view, image), draw) in images.into_iter().zip(&draws) {
-                    if let Ok(image) = image {
-                        show_view_image(&window, view, with_overlays(image, &draw.overlays));
-                        drawn[view] = true;
-                    }
+                    drawn[view] |= show_rendered(&state.borrow(), &window, draw, image);
                 }
                 for view in (0..VIEWS).filter(|view| !drawn[*view] && *view != NATIVE) {
                     show_view_image(&window, view, Image::default());
+                    show_view_overlay(&window, view, Image::default());
                 }
                 if drawn.contains(&true) && draws.iter().all(|draw| draw.fresh) {
                     state.borrow_mut().counts.frames += 1;
                 }
             }
+            // A change while this draw was under way draws now; else
+            // this was the last, and the views show what it drew.
             if std::mem::take(&mut state.borrow_mut().redraw_pending) {
                 draw_views(&state, &window);
+            } else {
+                resize_draw_ended(&state, &window);
             }
         });
     }
@@ -4270,9 +5944,13 @@ fn draw_views(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
 fn start(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
     let rendered = (state.borrow().start)();
     window.set_graphics_note(note_for(&rendered).into());
+    state.borrow_mut().adapter_missing = !matches!(rendered, Ok((Some(_), _)));
     if let Ok((renderer, image)) = rendered {
         window.set_graphics_image(slint_image(&image));
-        state.borrow_mut().renderer = renderer;
+        let mut borrowed = state.borrow_mut();
+        borrowed.scene3d.limit = renderer.as_ref().map(Renderer::max_volume_size);
+        borrowed.renderer = renderer;
+        drop(borrowed);
         draw_views(state, window);
     }
 }
@@ -4286,6 +5964,7 @@ fn start(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
 
     if web_gpu_state(webgpu_available(), None) == WebGpuState::Missing {
         window.set_webgpu_missing(true);
+        state.borrow_mut().adapter_missing = true;
         return;
     }
     let state = state.clone();
@@ -4300,10 +5979,12 @@ fn start(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
             Err(RenderError::NoAdapter) => {
                 // `navigator.gpu` is there, but gives no adapter.
                 window.set_webgpu_missing(web_gpu_state(true, Some(false)) == WebGpuState::Missing);
+                state.borrow_mut().adapter_missing = true;
                 return;
             }
             Err(error) => {
                 window.set_graphics_note(note_for::<()>(&Err(error)).into());
+                state.borrow_mut().adapter_missing = true;
                 return;
             }
         };
@@ -4311,8 +5992,11 @@ fn start(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
         window.set_graphics_note(note_for(&drawn).into());
         if let Ok(image) = drawn {
             window.set_graphics_image(slint_image(&image));
+            state.borrow_mut().scene3d.limit = Some(renderer.max_volume_size());
             state.borrow_mut().renderer = Some(renderer);
             draw_views(&state, &window);
+        } else {
+            state.borrow_mut().adapter_missing = true;
         }
     });
 }
@@ -4335,6 +6019,233 @@ mod tests {
     use crate::test_support::{BACKEND_READY, FakePicker, SessionDir, find, open_session};
     use crate::ui::{NoWebGpuStyle, Tokens};
     use slint::{ComponentHandle, Model};
+
+    /// The times of `steps` that [`ResizePacing`] draws at, each draw
+    /// taking `draw_ms`.
+    fn resize_draws(pacing: &mut ResizePacing, steps: &[f64], draw_ms: f64) -> Vec<f64> {
+        let mut draws = Vec::new();
+        for &now in steps {
+            if pacing.step(now).is_some() {
+                draws.push(now);
+                pacing.drawn(now + draw_ms);
+            }
+        }
+        draws
+    }
+
+    // Story 867: a drag's steps, 2 ms apart for 100 ms, draw once a frame
+    // interval, and the size it settles at once more.
+    #[test]
+    fn a_resize_burst_draws_once_a_frame_and_once_more_when_it_settles() {
+        let mut pacing = ResizePacing::default();
+        let steps: Vec<f64> = (0..=50)
+            .map(|step| 1_000.0 + 2.0 * f64::from(step))
+            .collect();
+        let draws = resize_draws(&mut pacing, &steps, 0.0);
+        assert_eq!(
+            draws,
+            [1_000.0, 1_018.0, 1_036.0, 1_054.0, 1_072.0, 1_090.0]
+        );
+        assert!(pacing.behind(), "the last steps were not drawn");
+        assert!(pacing.settle(1_100.0), "so the settled size draws");
+        assert!(!pacing.behind());
+        pacing.drawn(1_100.0);
+        assert!(
+            pacing.step(1_101.0).is_none(),
+            "a frame from the settling draw's end"
+        );
+        assert!(pacing.step(1_117.0).is_some());
+    }
+
+    // Story 867: the frame interval counts from the end of a draw, so a
+    // slow draw (the software adapter's) still leaves the window a frame
+    // to show itself before the next.
+    #[test]
+    fn a_resize_waits_a_frame_after_a_slow_draw_ends() {
+        let mut pacing = ResizePacing::default();
+        let draws = resize_draws(&mut pacing, &[0.0, 105.0, 110.0, 116.0, 117.0], 100.0);
+        assert_eq!(draws, [0.0, 117.0]);
+    }
+
+    // Story 867: one size change, such as a panel shown, draws at once and
+    // not again when it settles.
+    #[test]
+    fn a_lone_resize_draws_at_once_and_not_again() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(resize_draws(&mut pacing, &[500.0], 30.0), [500.0]);
+        assert!(!pacing.behind());
+        assert!(!pacing.settle(547.0), "nothing was left undrawn");
+    }
+
+    // Review of PR 449: a draw that ends later, as the web build's do, is
+    // waited for: a step while it is under way does not draw, however long
+    // it has been, and the next draws a frame interval after it ended.
+    #[test]
+    fn a_resize_waits_for_a_draw_under_way() {
+        let mut pacing = ResizePacing::default();
+        assert!(pacing.step(0.0).is_some());
+        assert!(pacing.step(30.0).is_none(), "the first draw has not ended");
+        assert!(pacing.stale());
+        pacing.drawn(40.0);
+        assert!(pacing.stale(), "the step at 30 ms was not drawn");
+        assert!(pacing.step(50.0).is_none());
+        assert!(pacing.step(57.0).is_some());
+    }
+
+    // Review of PR 449: the views show their old pictures, fitted, until
+    // the draw at the size they settled at has ended, not only until it
+    // was asked for.
+    #[test]
+    fn the_views_stay_stale_until_the_settling_draw_ends() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(resize_draws(&mut pacing, &[0.0, 5.0], 2.0), [0.0]);
+        assert!(pacing.settle(22.0), "the step at 5 ms was left undrawn");
+        assert!(pacing.stale(), "its draw has not ended");
+        pacing.drawn(30.0);
+        assert!(!pacing.stale());
+    }
+
+    // Review of PR 449: a draw under way when the burst settles, at the
+    // size it settled at, keeps the views stale until it ends; the end of
+    // a draw the resize did not ask for changes nothing.
+    #[test]
+    fn a_draw_under_way_at_the_settling_keeps_the_views_stale() {
+        let mut pacing = ResizePacing::default();
+        assert!(pacing.step(0.0).is_some());
+        assert!(!pacing.settle(17.0), "the one step is being drawn");
+        assert!(pacing.stale());
+        pacing.drawn(20.0);
+        assert!(!pacing.stale());
+        pacing.drawn(25.0);
+        assert!(
+            pacing.step(30.0).is_none(),
+            "a frame from the draw's end at 20 ms"
+        );
+        assert!(pacing.step(37.0).is_some());
+    }
+
+    #[test]
+    fn a_resize_draws_when_the_clock_goes_back() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(
+            resize_draws(&mut pacing, &[1_000.0, 990.0], 0.0),
+            [1_000.0, 990.0]
+        );
+        let mut pacing = ResizePacing::default();
+        assert_eq!(resize_draws(&mut pacing, &[0.0, 0.0, 0.0], 0.0), [0.0]);
+        assert!(pacing.settle(17.0));
+    }
+
+    // Story 937: the first step of a burst draws at full size, and a later
+    // one coarse, so each draw while the size keeps changing is quick.
+    #[test]
+    fn a_burst_draws_at_full_size_first_and_coarse_after() {
+        let mut pacing = ResizePacing::default();
+        let mut kinds = Vec::new();
+        for now in [0.0, 20.0, 40.0] {
+            kinds.push(pacing.step(now));
+            pacing.drawn(now + 1.0);
+        }
+        assert_eq!(
+            kinds,
+            [
+                Some(ResizeDraw::Full),
+                Some(ResizeDraw::Coarse),
+                Some(ResizeDraw::Coarse)
+            ]
+        );
+    }
+
+    // Story 937: a burst that drew coarse draws once more at full size
+    // when it settles, even with no step left undrawn; one that drew only
+    // its first step at full size does not.
+    #[test]
+    fn a_burst_that_drew_coarse_draws_at_full_size_when_it_settles() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(resize_draws(&mut pacing, &[0.0, 20.0], 1.0), [0.0, 20.0]);
+        assert!(!pacing.behind(), "both steps were drawn");
+        assert!(pacing.settle(37.0), "the coarse picture is drawn again");
+        pacing.drawn(40.0);
+        assert!(!pacing.stale());
+        assert_eq!(pacing.step(100.0), Some(ResizeDraw::Full), "a new burst");
+        pacing.drawn(101.0);
+        assert!(!pacing.settle(118.0), "its one draw was at full size");
+    }
+
+    // Story 937: where full-size draws take over RESIZE_SLOW_FULL_MS (the
+    // software adapter's), the next burst starts coarse too, so an edge
+    // drag does not stall at its first step; it draws at full size when it
+    // settles, and starts at full size again once full-size draws are
+    // quick. Second review of PR 449: two slow draws in a row, not one,
+    // as one may be slow by a cost paid once.
+    #[test]
+    fn slow_full_size_draws_make_the_next_burst_start_coarse() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(pacing.step(0.0), Some(ResizeDraw::Full));
+        pacing.drawn(400.0);
+        assert!(!pacing.settle(417.0));
+        assert_eq!(
+            pacing.step(1_000.0),
+            Some(ResizeDraw::Full),
+            "one slow draw is not enough"
+        );
+        pacing.drawn(1_400.0);
+        assert!(!pacing.settle(1_417.0));
+        assert_eq!(pacing.step(2_000.0), Some(ResizeDraw::Coarse));
+        pacing.drawn(2_016.0);
+        assert!(pacing.settle(2_033.0), "the coarse picture is drawn again");
+        pacing.drawn(2_433.0);
+        assert_eq!(
+            pacing.step(3_000.0),
+            Some(ResizeDraw::Coarse),
+            "the settling draw was slow too"
+        );
+        pacing.drawn(3_016.0);
+        assert!(pacing.settle(3_033.0));
+        pacing.drawn(3_050.0);
+        assert_eq!(pacing.step(4_000.0), Some(ResizeDraw::Full));
+        // At the threshold, still full.
+        pacing.drawn(4_000.0 + RESIZE_SLOW_FULL_MS);
+        assert!(!pacing.settle(4_200.0));
+        assert_eq!(pacing.step(5_000.0), Some(ResizeDraw::Full));
+    }
+
+    // Second review of PR 449: a GPU's first full-size draw, slow by its
+    // setting up, does not make the next burst start coarse.
+    #[test]
+    fn one_slow_full_size_draw_leaves_the_next_burst_full() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(pacing.step(0.0), Some(ResizeDraw::Full));
+        pacing.drawn(600.0);
+        assert!(!pacing.settle(617.0));
+        assert_eq!(pacing.step(1_000.0), Some(ResizeDraw::Full));
+        pacing.drawn(1_030.0);
+        assert!(!pacing.settle(1_047.0));
+        assert_eq!(pacing.step(2_000.0), Some(ResizeDraw::Full));
+    }
+
+    // Second review of PR 449, corrected in the third: in the web build,
+    // a settling while a coarse draw is under way asks for a full-size
+    // draw that starts only when the coarse one ends, and `drawn` is told
+    // once, when the full-size one ends. Timed from the settling, it would
+    // count the wait: 233 ms here for a full-size draw of some 30, so a
+    // GPU's next burst could start coarse. It is not timed.
+    #[test]
+    fn a_settling_draw_asked_for_while_one_is_under_way_is_not_timed() {
+        let mut pacing = ResizePacing::default();
+        assert_eq!(pacing.step(0.0), Some(ResizeDraw::Full));
+        pacing.drawn(30.0);
+        assert_eq!(pacing.step(50.0), Some(ResizeDraw::Coarse));
+        assert!(pacing.settle(67.0), "while the coarse draw is under way");
+        // The coarse draw ends unreported; the full-size one, after it.
+        pacing.drawn(300.0);
+        assert!(!pacing.stale());
+        assert_eq!(
+            pacing.full_took,
+            [None, Some(30.0)],
+            "the first step's alone"
+        );
+    }
 
     #[test]
     fn rendering_shows_no_note_and_no_adapter_shows_the_unavailable_note() {
@@ -5631,7 +7542,7 @@ mod tests {
         let native = state.natives.get_mut(0).unwrap();
         let (first, grid) = native.reformat_image(pixels, 1).unwrap();
         assert_eq!((grid.columns, grid.rows), (16, 40));
-        let key = native.reformats[0].as_ref().unwrap().key;
+        let key = native.reformats[1].as_ref().unwrap().key;
         // Up and down the coronal view (along the normal) stays in its
         // plane: the same image.
         native.viewer.apply(
@@ -5643,15 +7554,550 @@ mod tests {
             },
         );
         assert_eq!(native.reformat_image(pixels, 1).unwrap().0, first);
-        assert_eq!(native.reformats[0].as_ref().unwrap().key, key);
+        assert_eq!(native.reformats[1].as_ref().unwrap().key, key);
         // A step along its normal moves the plane: resampled.
         native.viewer.apply(1, Action::Scroll { slices: 3 });
         native.reformat_image(pixels, 1).unwrap();
-        assert_ne!(native.reformats[0].as_ref().unwrap().key, key);
+        assert_ne!(native.reformats[1].as_ref().unwrap().key, key);
         assert!(
             native.reformat_image(pixels, 0).is_none(),
             "no reformat in view 0"
         );
+
+        // SE-75: a tilt alone, the crosshair where it was, resamples the
+        // oblique view; within its plane it is reused again.
+        native.viewer.activate(1);
+        native.viewer.set_oblique(true);
+        let (level, grid) = native.reformat_image(pixels, 1).unwrap();
+        let whole = native
+            .viewer
+            .stack()
+            .unwrap()
+            .oblique_grid(&native.viewer.frame(1).unwrap());
+        assert_eq!(grid.spacing, whole.spacing, "the oblique plane's pixels");
+        let key = native.reformats[1].as_ref().unwrap().key;
+        let crosshair = native.viewer.crosshair();
+        native.viewer.apply(
+            1,
+            Action::Tilt {
+                about_right: 20.0,
+                about_down: 0.0,
+            },
+        );
+        assert_eq!(native.viewer.crosshair(), crosshair);
+        let (tilted, _) = native.reformat_image(pixels, 1).unwrap();
+        let tilted_key = native.reformats[1].as_ref().unwrap().key;
+        assert_ne!(tilted_key, key);
+        assert_ne!(tilted, level, "drawn at the new angle");
+        native.viewer.apply(
+            1,
+            Action::MoveCrosshair {
+                dx: 12.0,
+                dy: -9.0,
+                axis: None,
+            },
+        );
+        native.reformat_image(pixels, 1).unwrap();
+        assert_eq!(native.reformats[1].as_ref().unwrap().key, tilted_key);
+        // The native view, made oblique, is resampled as a reformat.
+        native.viewer.activate(NATIVE);
+        native.viewer.set_oblique(true);
+        assert!(native.reformat_image(pixels, 0).is_some());
+        assert!(
+            native.reformat_image(pixels, 1).is_some(),
+            "orthogonal again"
+        );
+        assert_eq!(
+            native.reformat_image(pixels, 1).unwrap().1,
+            native.viewer.stack().unwrap().grid(1)
+        );
+        native.viewer.set_oblique(false);
+        assert!(native.reformat_image(pixels, 0).is_none());
+    }
+
+    // Second review of PR 449: a resize step whose draw leaves nothing in
+    // flight (the web build with no renderer yet, as when the beam's-eye
+    // view opens from the tag tree) ends at once, so the views do not stay
+    // stale and later steps still draw; one whose draw is in flight, as
+    // the web build's are, ends when that draw does.
+    #[test]
+    fn a_resize_step_ends_at_once_unless_its_draw_is_in_flight() {
+        let (_dir, session) = native_session(
+            "graphics-resize-in-flight",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let (state, window) = (session.graphics_cell(), session.window());
+        let now = Rc::new(std::cell::Cell::new(1_000.0));
+        let clock = now.clone();
+        session.set_graphics_clock(Rc::new(move || clock.get()));
+
+        paced_resize(state, window, |_, _| {});
+        assert!(!state.borrow().resize.stale(), "nothing is in flight");
+        assert!(!window.get_graphics_resizing());
+        now.set(1_020.0);
+        let mut drew = false;
+        paced_resize(state, window, |_, _| drew = true);
+        assert!(drew, "the next step draws");
+
+        now.set(1_040.0);
+        paced_resize(state, window, |state, _| {
+            state.borrow_mut().draw_in_flight = true
+        });
+        assert!(state.borrow().resize.stale(), "its draw is in flight");
+        assert!(window.get_graphics_resizing());
+        now.set(1_060.0);
+        let mut drew = false;
+        paced_resize(state, window, |_, _| drew = true);
+        assert!(!drew, "waits for the draw in flight");
+        state.borrow_mut().draw_in_flight = false;
+        state.borrow_mut().resize.drawn(1_061.0);
+        now.set(1_080.0);
+        paced_resize(state, window, |_, _| drew = true);
+        assert!(drew, "draws once it has ended");
+    }
+
+    // Story 937: a coarse draw of a resize takes each slice as coarse as
+    // the pixels it is drawn at, as uploading the slice is what a draw
+    // costs on a software adapter. Third review of PR 449: its overlays are
+    // the full-size draw's, drawn apart at full size, so its lines are as
+    // thin and as solid as at full size; drawn coarse at a quarter of their
+    // width, they were faint, and the dashes broke into dots. The image,
+    // stretched to the viewport, lies under them exactly, also where its
+    // pixels are not a quarter of the viewport's (rounded).
+    // Story 937: a resize step's coarse draw draws each 2D view at a quarter
+    // of its pixels each way, rounded, and keeps the full size its overlays
+    // are drawn at.
+    #[test]
+    fn a_coarse_draw_draws_each_view_at_a_quarter_of_its_pixels() {
+        let (_dir, session) = native_session(
+            "graphics-coarse-size",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let window = session.window();
+        let full = view_draws(session.graphics_cell(), window);
+        session.graphics_mut().resize_coarse = true;
+        let coarse = view_draws(session.graphics_cell(), window);
+        assert_eq!(coarse.len(), 3);
+        let quarter = |pixels: u32| ((f64::from(pixels) / 4.0).round() as u32).max(1);
+        for (full, coarse) in full.iter().zip(&coarse) {
+            assert_eq!(full.full, (full.width, full.height));
+            assert_eq!(coarse.full, full.full);
+            assert_eq!(
+                (coarse.width, coarse.height),
+                (quarter(full.width), quarter(full.height)),
+                "view {}",
+                coarse.view
+            );
+        }
+    }
+
+    // PR 449's CI: a view whose render failed shows nothing new, and the
+    // error is kept, not dropped, until a render of it works.
+    #[test]
+    fn a_view_whose_render_failed_keeps_the_error() {
+        let (_dir, session) = native_session(
+            "graphics-render-failed",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let window = session.window();
+        let draws = view_draws(session.graphics_cell(), window);
+        let coronal = &draws[1];
+        let failed = Err(RenderError::Device("lost".into()));
+        assert!(!show_rendered(&session.graphics(), window, coronal, failed));
+        let error = session.graphics().draw_error(1).expect("kept");
+        assert!(error.contains("lost"), "{error}");
+        assert_eq!(session.graphics().draw_error(2), None, "the view's own");
+        assert!(window.get_graphics_coronal_image().to_rgba8().is_none());
+        let image = RgbaImage {
+            width: coronal.width,
+            height: coronal.height,
+            pixels: vec![255; (coronal.width * coronal.height * 4) as usize],
+        };
+        assert!(show_rendered(
+            &session.graphics(),
+            window,
+            coronal,
+            Ok(image)
+        ));
+        assert_eq!(session.graphics().draw_error(1), None, "cleared");
+        assert_eq!(
+            window.get_graphics_coronal_image().size().width,
+            coronal.width
+        );
+    }
+
+    #[test]
+    fn a_coarse_draw_takes_each_slice_as_coarse_as_its_pixels() {
+        let (_dir, session) = native_session(
+            "graphics-coarse-slices",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        // Drawn small, so that the test series' slices of 16 × 16 and
+        // 16 × 40 are drawn at fewer pixels than they have, as a CT's 512 ×
+        // 512 are.
+        view_draws(session.graphics_cell(), session.window());
+        for transform in &mut session
+            .graphics_mut()
+            .natives
+            .get_mut(0)
+            .unwrap()
+            .viewer
+            .views
+        {
+            transform.scale = 0.5;
+        }
+        let full = view_draws(session.graphics_cell(), session.window());
+        session.graphics_mut().resize_coarse = true;
+        let coarse = view_draws(session.graphics_cell(), session.window());
+        let slice = |draw: &ViewDraw| (draw.view, draw.slice.width, draw.slice.height);
+        assert_eq!(
+            full.iter().map(slice).collect::<Vec<_>>(),
+            [(0, 16, 16), (1, 16, 40), (2, 16, 40)]
+        );
+        assert_eq!(
+            coarse.iter().map(slice).collect::<Vec<_>>(),
+            [(0, 3, 3), (1, 3, 6), (2, 2, 3)]
+        );
+        for (full, coarse) in full.iter().zip(&coarse) {
+            assert!(!full.overlays_apart());
+            assert!(coarse.overlays_apart());
+            assert_eq!(coarse.full, (full.width, full.height));
+            assert!(!full.overlays.is_empty(), "the crosshair at least");
+            assert_eq!(coarse.overlays, full.overlays, "view {}", full.view);
+            // Where the image's far edges are, stretched to the full size,
+            // and where the full-size draw's are.
+            for axis in 0..2 {
+                let size = [full.slice.width, full.slice.height][axis] as f32;
+                let coarse_size = [coarse.slice.width, coarse.slice.height][axis] as f32;
+                let stretch = [full.width, full.height][axis] as f32
+                    / [coarse.width, coarse.height][axis] as f32;
+                let edge = full.params.pan[axis] + size * full.params.scale[axis];
+                let drawn =
+                    (coarse.params.pan[axis] + coarse_size * coarse.params.scale[axis]) * stretch;
+                assert!(
+                    (edge - drawn).abs() < 1e-3,
+                    "view {}, axis {axis}: the image ends at {drawn}, the overlays' slice at {edge}",
+                    full.view
+                );
+            }
+        }
+    }
+
+    // Fourth review of PR 449: while the pictures are of an older size
+    // (not filling their viewports), the overlay drawn apart is fitted at
+    // its own aspect, and the coarse image, a little off it as its pixels
+    // are rounded, is stretched into the same place, not fitted at its own,
+    // which put the lines up to 2 pixels off the anatomy.
+    #[test]
+    fn a_coarse_image_lies_where_its_overlay_does_while_the_size_is_old() {
+        let (_dir, session) = native_session(
+            "graphics-coarse-fit",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let window = session.window();
+        let blank = |width: u32, height: u32| {
+            slint_image(&RgbaImage {
+                width,
+                height,
+                pixels: vec![0; (width * height * 4) as usize],
+            })
+        };
+        window.set_graphics_native_shown(true);
+        window.set_graphics_resizing(true);
+        // Of the overlay's 400 × 100, rounded to a quarter: 100 × 26.
+        window.set_graphics_native_image(blank(100, 26));
+        window.set_graphics_native_overlay(blank(400, 100));
+        let rect = |element: &i_slint_backend_testing::ElementHandle| {
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.x, at.y, size.width, size.height)
+        };
+        let pictures: Vec<_> =
+            i_slint_backend_testing::ElementHandle::find_by_element_id(window, "Viewport::picture")
+                .map(|element| rect(&element))
+                .collect();
+        let overlays: Vec<_> = i_slint_backend_testing::ElementHandle::find_by_element_id(
+            window,
+            "Viewport::drawn-apart",
+        )
+        .map(|element| rect(&element))
+        .collect();
+        assert_eq!(pictures.len(), overlays.len());
+        assert_eq!(pictures, overlays);
+        let fitted = overlays
+            .iter()
+            .filter(|(_, _, width, height)| *height > 0.0 && (width / height - 4.0).abs() < 1e-3)
+            .count();
+        assert_eq!(
+            fitted, 1,
+            "the Axial view's, at the overlay's aspect: {overlays:?}"
+        );
+    }
+
+    // Fourth review of PR 449: the 3D view's coarse draw shows its image
+    // coarse and its lines and orientation figure on an image of their own
+    // at full size; a full-size draw, none apart. The web build draws the
+    // 3D view in a future of its own: this draws it as the desktop does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_3d_views_coarse_draw_shows_its_marks_at_full_size() {
+        let (_dir, session) = native_session(
+            "graphics-coarse-3d",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let window = session.window();
+        session.graphics_mut().resize_coarse = true;
+        three_d::draw_3d(session.graphics_cell(), window);
+        let view = window.get_graphics_three_d();
+        let (image, marks) = (view.image.size(), view.marks.size());
+        assert!(marks.width > 0, "the marks apart");
+        assert_eq!(
+            (image.width, image.height),
+            (
+                ((marks.width as f32 * RESIZE_COARSE_SCALE).round() as u32).max(1),
+                ((marks.height as f32 * RESIZE_COARSE_SCALE).round() as u32).max(1),
+            )
+        );
+        let pixels = view.marks.to_rgba8().expect("pixels");
+        let alphas: Vec<u8> = pixels.as_bytes().chunks(4).map(|pixel| pixel[3]).collect();
+        assert!(alphas.contains(&0) && alphas.contains(&255));
+        // Fifth review of PR 449: the next step draws its marks again in
+        // the same image, held with room to spare as one made anew would
+        // have none, and a full-size draw lets it go.
+        let memory = {
+            let mut state = session.graphics_mut();
+            let layer = state.scene3d.marks_layer.as_mut().expect("the layer");
+            layer.pixels.reserve(4096);
+            layer.pixels.capacity()
+        };
+        // A change the 3D view draws again for: the camera turned.
+        session.graphics_mut().scene3d.camera.orbit(0.1, 0.0);
+        three_d::draw_3d(session.graphics_cell(), window);
+        assert_eq!(
+            session
+                .graphics()
+                .scene3d
+                .marks_layer
+                .as_ref()
+                .map(|layer| layer.pixels.capacity()),
+            Some(memory),
+            "drawn in place"
+        );
+        session.graphics_mut().resize_coarse = false;
+        three_d::draw_3d(session.graphics_cell(), window);
+        let view = window.get_graphics_three_d();
+        assert_eq!(view.marks.size().width, 0);
+        assert_eq!(view.image.size().width, marks.width);
+        assert!(session.graphics().scene3d.marks_layer.is_none(), "let go");
+    }
+
+    // Fourth review of PR 449: a coarse draw draws the colour washes it
+    // starts with into its image, scaled to it, as sampling one on the CPU
+    // at full size took some 27 ms a view; the lines, and a wash after one,
+    // are drawn apart at full size.
+    #[test]
+    fn a_coarse_draw_draws_its_leading_washes_coarse() {
+        let wash = |scale: f32, pan: f32| {
+            Overlay::Wash(Wash {
+                width: 2,
+                height: 2,
+                values: vec![1.0; 4],
+                colours: vec![[255, 0, 0, 128]],
+                range: [0.0, 1.0],
+                scale: [scale, scale],
+                pan: [pan, pan],
+            })
+        };
+        let line = Overlay::Polyline(Polyline {
+            points: vec![(0.0, 0.0), (8.0, 8.0)],
+            closed: false,
+            width: 1.0,
+            colour: [255; 4],
+        });
+        let overlays = [wash(40.0, 8.0), line.clone(), wash(40.0, 0.0)];
+        let (washes, rest) = split_coarse_overlays(&overlays, (100, 80), (25, 20));
+        assert_eq!(washes, [wash(10.0, 2.0)]);
+        assert_eq!(rest, [line, wash(40.0, 0.0)]);
+        // Where the scaled wash colours the coarse image is where the
+        // full-size one would, a quarter as many pixels across.
+        let covered = |overlay: &Overlay, width: u32, height: u32| {
+            let mut image = RgbaImage {
+                width,
+                height,
+                pixels: vec![0; (width * height * 4) as usize],
+            };
+            draw_overlay(&mut image, overlay);
+            let xs: Vec<u32> = (0..width)
+                .filter(|x| image.pixels[(((height / 2) * width + x) * 4 + 3) as usize] > 0)
+                .collect();
+            (xs.first().copied(), xs.last().copied())
+        };
+        let full = covered(&overlays[0], 100, 80);
+        let coarse = covered(&washes[0], 25, 20);
+        assert_eq!(full, (Some(8), Some(87)));
+        assert_eq!(coarse, (Some(2), Some(21)));
+    }
+
+    // Third review of PR 449: a coarse draw is shown with its overlays on
+    // an image of their own at full size, see-through where nothing is
+    // drawn, over the stretched image; a full-size draw with them drawn
+    // into its image, and no overlay image.
+    #[test]
+    fn a_coarse_draw_shows_its_overlays_at_full_size_over_the_image() {
+        let (_dir, session) = native_session(
+            "graphics-coarse-overlay",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let window = session.window();
+        let full = view_draws(session.graphics_cell(), window);
+        session.graphics_mut().resize_coarse = true;
+        let coarse = view_draws(session.graphics_cell(), window);
+        let draw = &coarse[0];
+        let image = RgbaImage {
+            width: draw.width,
+            height: draw.height,
+            pixels: vec![255; (draw.width * draw.height * 4) as usize],
+        };
+        let mut layer = RgbaImage {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        show_view_draw(window, draw, image.clone(), &mut layer);
+        let overlay = window.get_graphics_native_overlay();
+        assert_eq!(
+            (overlay.size().width, overlay.size().height),
+            draw.full,
+            "the overlays at full size"
+        );
+        assert_eq!(
+            window.get_graphics_native_image().size().width,
+            draw.width,
+            "the image coarse"
+        );
+        let pixels = overlay.to_rgba8().expect("pixels");
+        let alphas: Vec<u8> = pixels.as_bytes().chunks(4).map(|pixel| pixel[3]).collect();
+        assert!(alphas.contains(&0), "see-through where nothing is drawn");
+        assert!(alphas.contains(&255), "solid where a line is");
+        // Fourth review of PR 449: the next step draws its overlays again
+        // in the same image, none of the last step's left in it.
+        // Held with room to spare: an image made anew would have none.
+        layer.pixels.reserve(4096);
+        let memory = layer.pixels.capacity();
+        let mut bare = ViewDraw {
+            overlays: Vec::new(),
+            ..view_draws(session.graphics_cell(), window).remove(0)
+        };
+        show_view_draw(window, &bare, image.clone(), &mut layer);
+        assert_eq!(layer.pixels.capacity(), memory, "drawn in place");
+        let pixels = window
+            .get_graphics_native_overlay()
+            .to_rgba8()
+            .expect("pixels");
+        assert!(
+            pixels.as_bytes().chunks(4).all(|pixel| pixel[3] == 0),
+            "cleared"
+        );
+        bare.overlays = draw.overlays.clone();
+        show_view_draw(window, &bare, image, &mut layer);
+        assert_eq!(layer.pixels.capacity(), memory);
+        let draw = &full[0];
+        let image = RgbaImage {
+            width: draw.width,
+            height: draw.height,
+            pixels: vec![255; (draw.width * draw.height * 4) as usize],
+        };
+        show_view_draw(window, draw, image, &mut layer);
+        assert_eq!(window.get_graphics_native_overlay().size().width, 0);
+        assert_eq!(window.get_graphics_native_image().size().width, draw.width);
+        // Fifth review of PR 449: a full-size draw lets the layer's memory
+        // go, which the next resize takes again.
+        assert_eq!(layer.pixels.capacity(), 0, "let go");
+    }
+
+    // The owner's decision on PR 447's review: an oblique view resamples
+    // only the part of its plane that passes through the stack, not the
+    // square of the stack's diagonal, and draws it where it was: each
+    // pixel drawn shows what the whole plane's pixel under it shows, and
+    // the whole plane's pixels left out are blank.
+    #[test]
+    fn an_oblique_view_draws_the_same_picture_from_only_the_stacks_part_of_its_plane() {
+        let (_dir, session) = native_session(
+            "graphics-oblique-footprint",
+            test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED),
+            "CT",
+        );
+        let (whole, picture) = {
+            let mut state = session.graphics_mut();
+            let state = &mut *state;
+            let PixelState::Loaded(pixels) = &state.pixels else {
+                panic!("loaded");
+            };
+            let native = state.natives.get_mut(0).unwrap();
+            native.viewer.activate(1);
+            native.viewer.set_oblique(true);
+            native.viewer.apply(
+                1,
+                Action::Tilt {
+                    about_right: 20.0,
+                    about_down: 10.0,
+                },
+            );
+            let frame = native.viewer.frame(1).unwrap();
+            let whole = native.viewer.stack().unwrap().oblique_grid(&frame);
+            let (volume, _) = native.volume(pixels);
+            let picture = resample(&volume, &frame, whole, &native.gaps);
+            (whole, picture.values)
+        };
+        let draws = view_draws(session.graphics_cell(), session.window());
+        let draw = draws.iter().find(|draw| draw.view == 1).unwrap();
+        let (width, height) = (draw.slice.width as usize, draw.slice.height as usize);
+        assert!(
+            width * height * 2 < whole.columns * whole.rows,
+            "{width} × {height} of the whole plane's {} × {}",
+            whole.columns,
+            whole.rows
+        );
+        let Samples::F32(values) = &draw.slice.samples else {
+            panic!("a reformat's values");
+        };
+        let transform = session.graphics().native().unwrap().viewer.views[1];
+        let scale = session.window().window().scale_factor();
+        let (step, pan) = (draw.params.scale, draw.params.pan);
+        let mut covered = vec![false; whole.columns * whole.rows];
+        let mut held = 0;
+        for row in 0..height {
+            for column in 0..width {
+                // Where the pixel's centre is drawn, in the view's mm.
+                let x = pan[0] + step[0] * (column as f32 + 0.5);
+                let y = pan[1] + step[1] * (row as f32 + 0.5);
+                let u = f64::from((x / scale - transform.pan.x) / transform.scale);
+                let v = f64::from((y / scale - transform.pan.y) / transform.scale);
+                let under = [
+                    (u / whole.spacing[0]).floor() as usize,
+                    (v / whole.spacing[1]).floor() as usize,
+                ];
+                assert!(under[0] < whole.columns && under[1] < whole.rows);
+                let index = under[1] * whole.columns + under[0];
+                covered[index] = true;
+                let (own, was) = (values[row * width + column], picture[index]);
+                assert!(
+                    own == was || (own - was).abs() < 1e-3,
+                    "({column}, {row}) drawn at {under:?}: {own} for {was}"
+                );
+                held += usize::from(own != BLANK);
+            }
+        }
+        assert!(held > 0, "the plane passes through the stack");
+        for (index, value) in picture.iter().enumerate() {
+            assert!(covered[index] || *value == BLANK, "pixel {index} left out");
+        }
     }
 
     // SE-74 (the owner's decision on SE-70's review): while dragging, a
@@ -5671,13 +8117,13 @@ mod tests {
             panic!("loaded");
         };
         let native = state.natives.get_mut(0).unwrap();
-        let (_, full, _) = native.reformat_for(pixels, 1, ReformatPass::FULL).unwrap();
+        let (_, full, _, _) = native.reformat_for(pixels, 1, ReformatPass::FULL).unwrap();
         assert!(!native.reformats_rough());
         let drag = ReformatPass {
             coarse: true,
             may_resample: true,
         };
-        let (image, coarse, made) = native.reformat_for(pixels, 1, drag).unwrap();
+        let (image, coarse, _, made) = native.reformat_for(pixels, 1, drag).unwrap();
         assert_eq!(
             made,
             Reformatted::Resampled,
@@ -5686,7 +8132,7 @@ mod tests {
         assert_eq!(coarse, full.coarsened(DRAG_COARSENING));
         assert_eq!((image.width, image.height), (8, 20));
         assert!(native.reformats_rough(), "coarse until the drag ends");
-        let (_, _, made) = native.reformat_for(pixels, 1, drag).unwrap();
+        let (_, _, _, made) = native.reformat_for(pixels, 1, drag).unwrap();
         assert_eq!(made, Reformatted::Cached, "the same plane");
 
         native.viewer.apply(1, Action::Scroll { slices: 2 });
@@ -5694,12 +8140,12 @@ mod tests {
             coarse: true,
             may_resample: false,
         };
-        let (_, grid, made) = native.reformat_for(pixels, 1, shut).unwrap();
+        let (_, grid, _, made) = native.reformat_for(pixels, 1, shut).unwrap();
         assert_eq!(made, Reformatted::Stale, "the gate is shut: the old image");
         assert_eq!(grid, coarse);
-        let (_, _, made) = native.reformat_for(pixels, 1, drag).unwrap();
+        let (_, _, _, made) = native.reformat_for(pixels, 1, drag).unwrap();
         assert_eq!(made, Reformatted::Resampled, "the next frame");
-        let (_, grid, made) = native.reformat_for(pixels, 1, ReformatPass::FULL).unwrap();
+        let (_, grid, _, made) = native.reformat_for(pixels, 1, ReformatPass::FULL).unwrap();
         assert_eq!((grid, made), (full, Reformatted::Resampled));
         assert!(!native.reformats_rough());
 
@@ -5752,6 +8198,7 @@ mod tests {
         let mut plane = CachedDose {
             key: (0, 0, false),
             grid,
+            offset: [0.0; 2],
             values: vec![0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0],
             lines: Vec::new(),
             wash: None,
@@ -5761,6 +8208,18 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(plane.lines_at(5.0, &mut traces), first.as_slice());
         assert_eq!(traces, 1, "traced once");
+        // An oblique view's dose covers only part of its plane: its lines
+        // are where that part is in the view.
+        let mut part = CachedDose {
+            offset: [2.0, 3.0],
+            lines: Vec::new(),
+            ..plane.clone()
+        };
+        let moved: Vec<Vec<ViewPoint>> = first
+            .iter()
+            .map(|line| line.iter().map(|&(u, v)| (u + 2.0, v + 3.0)).collect())
+            .collect();
+        assert_eq!(part.lines_at(5.0, &mut 0), moved.as_slice());
         plane.lines_at(2.0, &mut traces);
         assert_eq!(traces, 2, "another level is traced");
         plane.keep_lines(&[2.0f64.to_bits()]);
@@ -6592,6 +9051,72 @@ mod tests {
         assert!(isodose_lines(&session, NATIVE).is_empty());
     }
 
+    // The owner's decision on PR 447's review: an oblique view's dose is
+    // resampled over the part of its plane its image covers, and drawn
+    // over that image: its wash on the image's pixels, its isodose lines
+    // where the known dose has their level.
+    #[test]
+    fn the_dose_on_an_oblique_view_lies_over_its_image_where_the_known_dose_puts_it() {
+        let (_dir, session) = dose_views_session(
+            "graphics-dose-oblique",
+            test_corpus::AnalyticDose::Resampled,
+        );
+        {
+            let mut state = session.graphics_mut();
+            let viewer = &mut state.natives.get_mut(0).unwrap().viewer;
+            viewer.activate(1);
+            viewer.set_oblique(true);
+            viewer.apply(
+                1,
+                Action::Tilt {
+                    about_right: 20.0,
+                    about_down: 10.0,
+                },
+            );
+        }
+        session.window().invoke_graphics_dose_wash_toggled();
+        let draws = view_draws(session.graphics_cell(), session.window());
+        let draw = draws.iter().find(|draw| draw.view == 1).unwrap();
+        let wash = draw
+            .overlays
+            .iter()
+            .find_map(|overlay| match overlay {
+                Overlay::Wash(wash) => Some(wash),
+                _ => None,
+            })
+            .expect("the wash is on");
+        assert_eq!(
+            (wash.width, wash.height, wash.scale, wash.pan),
+            (
+                draw.slice.width,
+                draw.slice.height,
+                draw.params.scale,
+                draw.params.pan
+            ),
+            "the wash lies on the image's pixels"
+        );
+        let transform = session.graphics().native().unwrap().viewer.views[1];
+        let scale = session.window().window().scale_factor();
+        assert_ne!(
+            draw.params.pan,
+            [transform.pan.x * scale, transform.pan.y * scale],
+            "the image is part of its plane"
+        );
+        let prescription = test_corpus::DOSE_PRESCRIPTION;
+        let lines = isodose_lines(&session, 1);
+        assert!(!lines.is_empty(), "the oblique view draws lines");
+        for (percent, points) in lines {
+            let level = percent / 100.0 * prescription;
+            for point in points {
+                let dose = test_corpus::dose_field(point);
+                assert!(
+                    (dose - level).abs() < 0.02,
+                    "the {percent}% line at {point:?} has {dose} Gy"
+                );
+            }
+        }
+    }
+
     // @req-11.8 @unit: the dose is drawn under the contours and the dashed
     // lines: its wash, then its isodose lines, then the rest.
     #[test]
@@ -6972,6 +9497,56 @@ mod tests {
         assert_eq!(session.graphics_selected(), Some(contour(0)));
     }
 
+    // Story 845 @req-11.15 @unit: with the structure set and dose of
+    // another frame, a plan on the series' frame keeps the views undimmed
+    // only when one of its beams has a geometry to draw. The corpus plan's
+    // beams have no couch angle or isocentre: nothing is drawn, so the
+    // views are dimmed.
+    #[test]
+    fn a_matching_plan_with_no_beam_geometry_leaves_the_views_dimmed() {
+        let (_dir, session) = contour_session("graphics-dim-no-geometry");
+        let window = session.window();
+        let plan = session.graphics().beam_layers().plan().expect("the plan");
+        let corpus = session.graphics().beams().to_vec();
+        assert!(!corpus.is_empty(), "the plan has beams");
+        assert!(
+            corpus.iter().all(|beam| beam.drawn_point(None).is_none()),
+            "none with a geometry"
+        );
+        let at = crosshair_point(&session);
+        let show = |beams: Vec<PlanBeam>| {
+            let mut graphics = session.graphics_mut();
+            // Only the structure set and the dose are of another frame.
+            graphics.set_check(
+                ReferenceCheck::Mismatch(vec![Shown::Structures, Shown::Dose]),
+                false,
+            );
+            graphics.keep_structures(false);
+            graphics.set_dose(None);
+            graphics.set_plan(Some(PlanShown {
+                file: plan,
+                frame: String::new(),
+                beams,
+                series: None,
+            }));
+            drop(graphics);
+            show_frame(&session.graphics(), window);
+        };
+        show(corpus);
+        assert!(
+            session.graphics().beam_layers().enabled(),
+            "the plan matches"
+        );
+        assert!(session.graphics().dimmed());
+        assert!(window.get_graphics_dimmed());
+        assert!(session.graphics().drawn_beams().is_empty());
+        // The same plan with a beam that has a geometry: not dimmed.
+        show(vec![made_beam("G40", &[40.0], at, None)]);
+        assert!(!session.graphics().dimmed());
+        assert!(!window.get_graphics_dimmed());
+        assert_eq!(session.graphics().drawn_beams().len(), 1);
+    }
+
     // @req-11.15 @unit: a dose of another frame hides only the dose: the
     // structure set, on the CT's frame, is still drawn and its selection
     // kept, the views are not dimmed, and the dose can't be selected.
@@ -7296,4 +9871,1312 @@ mod tests {
     }
 
     const MATCH_TEXT_FOR_TESTS: &str = sigiledit_model::graphics::frames::MATCH_TEXT;
+
+    // SE-75a: beams on the 2D views.
+
+    use sigiledit_model::graphics::beam_geometry::{
+        Angles, DEFAULT_SAD, HeldAngles, PatientPosition, PointGeometry, beam_geometry,
+    };
+
+    /// A beam at `gantries`, one per control point, couch and collimator at
+    /// 0, its isocentre at `isocentre`, at the places in the tag tree of
+    /// `like`'s, or made up without one.
+    fn made_beam(
+        label: &str,
+        gantries: &[f64],
+        isocentre: Vec3,
+        like: Option<&PlanBeam>,
+    ) -> PlanBeam {
+        let path = like.map_or_else(
+            || {
+                NodePath::top(sigiledit_model::tags::Part::Body, 0, 0x300A_00B0)
+                    .item_at(0)
+                    .unwrap()
+            },
+            |beam| beam.path.clone(),
+        );
+        let points = gantries
+            .iter()
+            .enumerate()
+            .map(|(index, &gantry)| {
+                let angles = Angles {
+                    gantry,
+                    collimator: 0.0,
+                    couch: 0.0,
+                };
+                PointGeometry {
+                    path: like
+                        .and_then(|beam| Some(beam.points.get(index)?.path.clone()))
+                        .unwrap_or_else(|| path.element_at(0, 0x300A_0111).unwrap()),
+                    angles: Some(angles),
+                    geometry: Some(beam_geometry(
+                        angles,
+                        isocentre,
+                        DEFAULT_SAD,
+                        PatientPosition::Hfs,
+                    )),
+                    jaws: None,
+                    held: HeldAngles {
+                        gantry: Some(gantry),
+                        collimator: Some(0.0),
+                        couch: Some(0.0),
+                    },
+                    mlc: None,
+                    cumulative_weight: None,
+                }
+            })
+            .collect();
+        PlanBeam {
+            label: label.to_owned(),
+            number: None,
+            path,
+            points,
+            mlc: None,
+            position: sigiledit_model::graphics::beam_geometry::BeamPosition::of(
+                Some(PatientPosition::Hfs),
+                None,
+            ),
+        }
+    }
+
+    /// The crosshair's point in `session`'s views: on the native slice and
+    /// both reformats.
+    fn crosshair_point(session: &crate::Session) -> Vec3 {
+        session
+            .graphics()
+            .native()
+            .and_then(|native| native.viewer.crosshair())
+            .expect("a crosshair")
+            .point
+    }
+
+    /// Shows `beams` as the beams of `session`'s plan, the corpus plan's
+    /// file, checked as it is, and draws the views.
+    fn show_made_plan(session: &crate::Session, beams: Vec<PlanBeam>) {
+        let file = session
+            .graphics()
+            .beam_layers()
+            .plan()
+            .expect("the corpus plan");
+        session.graphics_mut().set_plan(Some(PlanShown {
+            file,
+            frame: String::new(),
+            beams,
+            series: None,
+        }));
+        beams_changed(session.graphics_cell(), session.window(), true);
+    }
+
+    /// The lines the 2D views draw in the beams' colour.
+    fn beam_lines(session: &crate::Session) -> Vec<DrawnLine> {
+        session
+            .graphics_lines()
+            .into_iter()
+            .filter(|line| line.colour[..3] == BEAM_COLOUR)
+            .collect()
+    }
+
+    /// The straight lines of `lines` in view `view`: the axes drawn there,
+    /// each as how far it runs along x, y and z.
+    fn axes_in(lines: &[DrawnLine], view: usize) -> Vec<(Vec3, f32)> {
+        lines
+            .iter()
+            .filter(|line| line.view == view && !line.closed && line.points.len() == 2)
+            .map(|line| {
+                let [a, b] = [line.points[0], line.points[1]];
+                ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], line.width)
+            })
+            // An axis runs across the view (the corpus CT is 16 mm wide);
+            // a crossing's mark is a few pixels.
+            .filter(|(run, _)| dot(*run, *run).sqrt() > 8.0)
+            .collect()
+    }
+
+    fn rows_of(window: &AppWindow) -> Vec<BeamRow> {
+        window.get_graphics_beams().iter().collect()
+    }
+
+    // The first criterion: a beam's central axis and its isocentre in the
+    // axial, coronal and sagittal views of a plan of the series' frame.
+    #[test]
+    fn a_beam_and_its_isocentre_are_drawn_in_every_2d_view() {
+        let (_dir, session) = contour_session("graphics-beams-drawn");
+        let window = session.window();
+        // The corpus plan's beams have no couch angle or isocentre: listed,
+        // but nothing drawn.
+        assert_eq!(session.graphics().beams().len(), 2);
+        assert_eq!(rows_of(window).len(), 2);
+        assert!(beam_lines(&session).is_empty());
+        let at = crosshair_point(&session);
+        show_made_plan(&session, vec![made_beam("LAT", &[90.0], at, None)]);
+        let lines = beam_lines(&session);
+        for view in 0..VIEWS {
+            // The isocentre's ring in each.
+            assert!(
+                lines.iter().any(|line| line.view == view && line.closed),
+                "the isocentre in view {view}"
+            );
+        }
+        // Gantry 90 runs along x: in the axial and coronal planes, and it
+        // crosses the sagittal one.
+        for view in [NATIVE, 1] {
+            let axes = axes_in(&lines, view);
+            assert_eq!(axes.len(), 1, "view {view}");
+            let (run, width) = axes[0];
+            assert!(
+                run[0].abs() > 8.0 && run[1].abs() < 0.5 && run[2].abs() < 0.5,
+                "{run:?}"
+            );
+            assert_eq!(width, BEAM_WIDTH);
+        }
+        assert!(axes_in(&lines, 2).is_empty());
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.view == 2 && !line.closed)
+                .count(),
+            2,
+            "a cross where it crosses the sagittal plane"
+        );
+        assert!(lines.iter().all(|line| line.width == BEAM_WIDTH));
+        assert_eq!(rows_of(window)[0].angles, "G 90.0° T 0.0°");
+        assert!(window.get_graphics_beams_enabled() && window.get_graphics_beams_shown());
+        assert!(session.workspace().pending().is_empty(), "nothing edited");
+    }
+
+    // The second criterion: the beam selected is drawn thicker over a halo,
+    // the others plainly; and beams are shown or hidden from the list.
+    #[test]
+    fn the_selected_beam_is_highlighted_and_beams_show_or_hide() {
+        let (_dir, session) = contour_session("graphics-beams-select");
+        let window = session.window();
+        let at = crosshair_point(&session);
+        show_made_plan(
+            &session,
+            vec![
+                made_beam("LAT", &[90.0], at, None),
+                made_beam("AP", &[0.0], at, None),
+            ],
+        );
+        assert!(!highlighted(&session, NATIVE));
+        window.invoke_graphics_beam_chosen(1);
+        assert_eq!(
+            session.graphics().beam_layers().selection(),
+            Some(BeamSelection {
+                beam: 1,
+                control_point: 0
+            })
+        );
+        assert!(rows_of(window)[1].selected && !rows_of(window)[0].selected);
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        // AP runs along y, thicker; LAT along x, plain.
+        assert!(axes.iter().all(|(run, width)| if run[1].abs() > 8.0 {
+            *width == SELECTED_WIDTH
+        } else {
+            run[0].abs() > 8.0 && *width == BEAM_WIDTH
+        }));
+        assert!(axes.iter().any(|(_, width)| *width == SELECTED_WIDTH));
+        assert!(highlighted(&session, NATIVE), "over a halo");
+        // A click on it again selects none.
+        window.invoke_graphics_beam_chosen(1);
+        assert_eq!(session.graphics().beam_layers().selection(), None);
+        assert!(!highlighted(&session, NATIVE));
+
+        // A beam hidden is not drawn; *Show beams* hides them all.
+        window.invoke_graphics_beam_toggled(0);
+        assert!(!rows_of(window)[0].visible);
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        assert_eq!(axes.len(), 1);
+        assert!(axes[0].0[1].abs() > 8.0, "only AP");
+        window.invoke_graphics_beams_toggled();
+        assert!(!window.get_graphics_beams_shown());
+        assert!(beam_lines(&session).is_empty());
+        window.invoke_graphics_beams_toggled();
+        assert_eq!(axes_in(&beam_lines(&session), NATIVE).len(), 1);
+        assert!(session.workspace().pending().is_empty(), "nothing edited");
+    }
+
+    // The third criterion: a multi-control-point beam is drawn at the
+    // control point selected, here from its item in the tag tree.
+    #[test]
+    fn the_drawing_follows_the_control_point_selected_in_the_tag_tree() {
+        let (_dir, session) = contour_session("graphics-beams-control-point");
+        let at = crosshair_point(&session);
+        let corpus = session.graphics().beams().to_vec();
+        let plan = session.graphics().beam_layers().plan().unwrap();
+        show_made_plan(
+            &session,
+            vec![made_beam("ARC", &[0.0, 90.0], at, Some(&corpus[0]))],
+        );
+        // At its first control point: gantry 0, along y.
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        assert!(axes.len() == 1 && axes[0].0[1].abs() > 8.0, "{axes:?}");
+        session.select_tag_row(plan, &corpus[0].points[1].path);
+        assert_eq!(
+            session.graphics().beam_layers().selection(),
+            Some(BeamSelection {
+                beam: 0,
+                control_point: 1
+            })
+        );
+        // At the second: gantry 90, along x, highlighted.
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        assert!(axes.len() == 1 && axes[0].0[0].abs() > 8.0, "{axes:?}");
+        assert_eq!(axes[0].1, SELECTED_WIDTH);
+        assert_eq!(rows_of(session.window())[0].angles, "G 90.0° T 0.0°");
+        // The beam's own item: its first control point again.
+        session.select_tag_row(plan, &corpus[0].path);
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        assert!(axes.len() == 1 && axes[0].0[1].abs() > 8.0, "{axes:?}");
+    }
+
+    // The mismatch criterion: a plan of another frame draws no beam, and
+    // the structures, on the series' frame, are drawn as before.
+    #[test]
+    fn a_plan_of_another_frame_draws_no_beam_and_leaves_the_structures() {
+        let set = StructureShown {
+            file: FileId(1),
+            structures: Vec::new(),
+            enabled: true,
+            frame: Some("1.2.3".to_owned()),
+            links: StructureLinks::default(),
+        };
+        let mut plan = PlanShown {
+            file: FileId(2),
+            frame: "9.9".to_owned(),
+            beams: vec![made_beam("LAT", &[90.0], [0.0; 3], None)],
+            series: None,
+        };
+        let mut state = GraphicsState::new();
+        state.set_check(
+            frame_check(Some("1.2.3"), Some(&set), None, Some(&plan)),
+            false,
+        );
+        state.set_structures(Some(set.clone()));
+        state.set_plan(Some(plan.clone()));
+        assert!(state.drawn_beams().is_empty());
+        assert!(!state.beam_layers().enabled());
+        assert!(!state.select_beam(Some(BeamSelection::default())));
+        assert!(state.overlays().enabled(), "the structures are drawn");
+        assert!(state.check().draws(Shown::Structures));
+        assert_eq!(state.beam_rows().len(), 1, "still listed");
+        // On the series' frame, it is drawn.
+        plan.frame = "1.2.3".to_owned();
+        state.set_check(
+            frame_check(Some("1.2.3"), Some(&set), None, Some(&plan)),
+            false,
+        );
+        state.set_plan(Some(plan));
+        assert_eq!(state.drawn_beams().len(), 1);
+        assert!(state.select_beam(Some(BeamSelection::default())));
+        assert!(state.beam_rows()[0].selected);
+    }
+
+    // The same in the app: a CT given another frame draws no beam, and the
+    // list takes no clicks.
+    #[test]
+    fn a_ct_of_another_frame_draws_no_beam() {
+        let (_dir, session) = contour_session("graphics-beams-mismatch");
+        let window = session.window();
+        let ct = files_of(&session, "CT-Sim");
+        set_value(
+            &session,
+            &ct,
+            &sigiledit_model::ElementPath::top(0x0020_0052),
+            "1.2.826.0.1.3680043.2.1125.9",
+        );
+        assert!(!session.graphics().check().draws(Shown::Plan));
+        let at = crosshair_point(&session);
+        show_made_plan(&session, vec![made_beam("LAT", &[90.0], at, None)]);
+        assert!(beam_lines(&session).is_empty());
+        assert!(!window.get_graphics_beams_enabled());
+        window.invoke_graphics_beam_toggled(0);
+        window.invoke_graphics_beam_chosen(0);
+        assert!(rows_of(window)[0].visible && !rows_of(window)[0].selected);
+    }
+
+    // The toolbar's *B* button fits each 2D view with the others at the
+    // minimum window, in both themes, and opens the beam list.
+    #[test]
+    fn the_beams_button_fits_the_toolbar_and_opens_the_list() {
+        let (_dir, session) = contour_session("graphics-beams-toolbar");
+        let window = session.window();
+        let rect = |element: &i_slint_backend_testing::ElementHandle| {
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.x, at.y, at.x + size.width, at.y + size.height)
+        };
+        let inside = |inner: (f32, f32, f32, f32), outer: (f32, f32, f32, f32)| {
+            inner.0 >= outer.0 - 0.5
+                && inner.1 >= outer.1 - 0.5
+                && inner.2 <= outer.2 + 0.5
+                && inner.3 <= outer.3 + 0.5
+        };
+        for dark in [false, true] {
+            window.global::<Tokens>().set_dark(dark);
+            let axial = rect(&find(window, "Axial view"));
+            let buttons = ["Fit", "Beams", "More", "Shortcuts"].map(|label| {
+                let shown =
+                    i_slint_backend_testing::ElementHandle::find_by_accessible_label(window, label)
+                        .find(|button| inside(rect(button), axial))
+                        .unwrap_or_else(|| panic!("{label} in the Axial view, dark {dark}"));
+                rect(&shown)
+            });
+            for pair in buttons.windows(2) {
+                assert!(pair[0].2 <= pair[1].0, "in order");
+            }
+            let position = rect(&find(window, &window.get_graphics_position_text()));
+            assert!(
+                position.1 >= buttons[1].3,
+                "the position is under the toolbar"
+            );
+        }
+        window.global::<Tokens>().set_dark(false);
+        let button =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(window, "Beams")
+                .next()
+                .unwrap();
+        button.invoke_accessible_default_action();
+        find(window, "Show beams");
+        let row = find(window, "Show beam BEAM1");
+        row.invoke_accessible_default_action();
+        assert!(!rows_of(window)[0].visible, "the checkbox takes a click");
+    }
+
+    // SE-77: control-point stepping.
+
+    /// The tag table's selected row, as `(tag, item label)`.
+    fn selected_tag_row(window: &AppWindow) -> Option<(String, String)> {
+        window
+            .get_tag_rows()
+            .iter()
+            .find(|row| row.selected)
+            .map(|row| (row.tag.to_string(), row.item_label.to_string()))
+    }
+
+    /// Turns the wheel over the Layers panel far enough to scroll it to its
+    /// end, where the Plan section is.
+    fn scroll_layers_down(window: &AppWindow) {
+        use slint::platform::WindowEvent;
+        let layers = find(window, "Layers");
+        let (at, size) = (layers.absolute_position(), layers.size());
+        let position =
+            slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: -2000.0,
+            });
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// `session`'s plan made one beam, `ARC`, at gantry 0 and then 90, at
+    /// the places of the corpus plan's first beam and its two control
+    /// points; with the corpus beams as they were and the plan's file.
+    fn arc_session(test: &str) -> (SessionDir, crate::Session, Vec<PlanBeam>, FileId) {
+        let (dir, session) = contour_session(test);
+        let at = crosshair_point(&session);
+        let corpus = session.graphics().beams().to_vec();
+        let plan = session.graphics().beam_layers().plan().unwrap();
+        show_made_plan(
+            &session,
+            vec![made_beam("ARC", &[0.0, 90.0], at, Some(&corpus[0]))],
+        );
+        (dir, session, corpus, plan)
+    }
+
+    // Stepping draws the beam at the next control point, selects that
+    // control point's item in the tag tree and lists it in the Linked tags
+    // panel; it stops at the last and first, and writes no tag.
+    #[test]
+    fn stepping_draws_the_next_control_point_and_selects_its_row() {
+        let (_dir, session, corpus, plan) = arc_session("graphics-stepping");
+        let window = session.window();
+        let stepper = || window.get_graphics_control_point();
+        // No beam selected: disabled.
+        assert!(!stepper().enabled);
+        assert_eq!(stepper().label, "Control point \u{2014} / \u{2014}");
+        window.invoke_graphics_control_point_step(true);
+        assert_eq!(session.graphics().beam_layers().selection(), None);
+
+        window.invoke_graphics_beam_chosen(0);
+        assert!(stepper().enabled && stepper().can_next && !stepper().can_previous);
+        assert_eq!(stepper().label, "Control point 1 / 2");
+        assert_eq!(
+            stepper().angles,
+            "Gantry 0.0° \u{00B7} Coll 0.0° \u{00B7} Couch 0.0°"
+        );
+        assert_eq!(session.graphics().drawn_beams()[0].control_point, 0);
+
+        window.invoke_graphics_control_point_step(true);
+        let second = BeamSelection {
+            beam: 0,
+            control_point: 1,
+        };
+        assert_eq!(session.graphics().beam_layers().selection(), Some(second));
+        assert_eq!(session.graphics().drawn_beams()[0].control_point, 1);
+        // Gantry 90 runs along x in the Axial view, highlighted.
+        let axes = axes_in(&beam_lines(&session), NATIVE);
+        assert!(axes.len() == 1 && axes[0].0[0].abs() > 8.0, "{axes:?}");
+        assert_eq!(axes[0].1, SELECTED_WIDTH);
+        assert_eq!(stepper().label, "Control point 2 / 2");
+        assert!(stepper().can_previous && !stepper().can_next);
+        assert!(stepper().angles.starts_with("Gantry 90.0°"));
+        // The control point's item is selected in the tag tree, the plan
+        // shown there, and the Graphics tab stays shown.
+        assert_eq!(
+            session.graphics().selected_beam_row(),
+            Some((plan, corpus[0].points[1].path.clone()))
+        );
+        assert_eq!(
+            selected_tag_row(window).map(|(_, item)| item),
+            Some("Item 2 of (300A,0111)".to_owned())
+        );
+        assert_eq!(window.get_main_view(), MainView::Graphics);
+        // The Linked tags panel lists the item's elements.
+        let linked = window.get_graphics_linked();
+        assert!(linked.shown);
+        assert_eq!(linked.selection, "Selected in view: ARC, control point 2");
+        assert_eq!(
+            linked.path,
+            "RTPLAN \u{203A} Beam Sequence [1] \u{203A} Control Point Sequence [2]"
+        );
+        let tags: Vec<String> = window
+            .get_graphics_linked_rows()
+            .iter()
+            .map(|row| row.tag.to_string())
+            .collect();
+        assert_eq!(tags, ["(300A,0112)", "(300A,0134)"]);
+        assert_eq!(
+            session
+                .graphics()
+                .linked_target(&session.workspace())
+                .map(|(file, _)| file),
+            Some(plan)
+        );
+
+        // At the last control point, Next does nothing.
+        window.invoke_graphics_control_point_step(true);
+        assert_eq!(session.graphics().beam_layers().selection(), Some(second));
+        // Back to the first, and no further.
+        window.invoke_graphics_control_point_step(false);
+        window.invoke_graphics_control_point_step(false);
+        assert_eq!(
+            session.graphics().beam_layers().selection(),
+            Some(BeamSelection::default())
+        );
+        assert_eq!(stepper().label, "Control point 1 / 2");
+        assert_eq!(
+            selected_tag_row(window).map(|(_, item)| item),
+            Some("Item 1 of (300A,0111)".to_owned())
+        );
+        assert!(
+            session.workspace().pending().is_empty(),
+            "stepping writes no tag"
+        );
+    }
+
+    // A control point selected in the tag tree moves the stepper to it.
+    #[test]
+    fn a_control_point_selected_in_the_tag_tree_moves_the_stepper() {
+        let (_dir, session, corpus, plan) = arc_session("graphics-stepping-tree");
+        let window = session.window();
+        session.select_tag_row(plan, &corpus[0].points[1].path);
+        let stepper = window.get_graphics_control_point();
+        assert_eq!(stepper.label, "Control point 2 / 2");
+        assert!(stepper.enabled && stepper.can_previous && !stepper.can_next);
+        assert_eq!(
+            window.get_graphics_linked().selection,
+            "Selected in view: ARC, control point 2"
+        );
+        // The beam's own item: its first control point.
+        session.select_tag_row(plan, &corpus[0].path);
+        assert_eq!(
+            window.get_graphics_control_point().label,
+            "Control point 1 / 2"
+        );
+    }
+
+    // The Linked tags panel lists the selection made last of a structure
+    // and a beam, or whichever is selected.
+    #[test]
+    fn the_linked_tags_panel_lists_what_was_selected_last() {
+        let (_dir, session, corpus, plan) = arc_session("graphics-stepping-focus");
+        let set = files_of(&session, "RTSTRUCT")[0];
+        let ptv_row = links_of(&session, set).row_of(&ptv()).unwrap();
+        assert_eq!(session.graphics().panel_focus(), None);
+        session.select_tag_row(plan, &corpus[0].points[1].path);
+        assert_eq!(session.graphics().panel_focus(), Some(PanelFocus::Beam));
+        // A structure selected after: it is listed; the beam stays selected.
+        session.select_tag_row(set, &ptv_row);
+        assert_eq!(session.graphics().panel_focus(), Some(PanelFocus::Overlay));
+        assert!(session.graphics().beam_layers().selection().is_some());
+        assert_eq!(
+            session.window().get_graphics_linked().selection,
+            "Selected in view: PTV"
+        );
+        // Stepping puts the beam back in the panel.
+        session.window().invoke_graphics_control_point_step(false);
+        assert_eq!(session.graphics().panel_focus(), Some(PanelFocus::Beam));
+        assert_eq!(
+            session.window().get_graphics_linked().selection,
+            "Selected in view: ARC, control point 1"
+        );
+        // With the beam selected and nothing else, the beam; with neither,
+        // nothing.
+        let mut state = session.graphics_mut();
+        state.select(None);
+        assert_eq!(state.panel_focus(), Some(PanelFocus::Beam));
+        assert!(state.select(Some(ptv())));
+        assert_eq!(state.panel_focus(), Some(PanelFocus::Overlay));
+        state.select_beam(Some(BeamSelection::default()));
+        assert_eq!(state.panel_focus(), Some(PanelFocus::Beam));
+        state.select_beam(None);
+        assert_eq!(state.panel_focus(), Some(PanelFocus::Overlay));
+        state.select(None);
+        assert_eq!(state.panel_focus(), None);
+        assert_eq!(state.selected_beam_row(), None);
+    }
+
+    // The selected beam's row is its control point's item, as the model's
+    // rule gives it.
+    #[test]
+    fn the_selected_beam_row_is_its_control_points_item() {
+        let (_dir, session, corpus, plan) = arc_session("graphics-stepping-row");
+        let selection = BeamSelection {
+            beam: 0,
+            control_point: 1,
+        };
+        session.graphics_mut().select_beam(Some(selection));
+        let state = session.graphics();
+        assert_eq!(
+            state.selected_beam_row(),
+            Some((plan, beam_row(state.beams(), selection).unwrap()))
+        );
+        assert_eq!(
+            state.selected_beam_row().unwrap().1,
+            corpus[0].points[1].path
+        );
+    }
+
+    // A plan of another frame: nothing can be selected, so the stepper is
+    // disabled; on the series' frame it steps.
+    #[test]
+    fn a_plan_of_another_frame_disables_the_stepper() {
+        let mut plan = PlanShown {
+            file: FileId(2),
+            frame: "9.9".to_owned(),
+            beams: vec![made_beam("ARC", &[0.0, 90.0, 180.0], [0.0; 3], None)],
+            series: None,
+        };
+        let mut state = GraphicsState::new();
+        state.set_check(frame_check(Some("1.2.3"), None, None, Some(&plan)), false);
+        state.set_plan(Some(plan.clone()));
+        state.select_beam(Some(BeamSelection::default()));
+        assert_eq!(state.stepper(), Stepper::default());
+        assert!(!state.control_point_stepper().enabled);
+        assert!(!state.step_control_point(Direction::Next));
+        plan.frame = "1.2.3".to_owned();
+        state.set_check(frame_check(Some("1.2.3"), None, None, Some(&plan)), false);
+        state.set_plan(Some(plan));
+        state.select_beam(Some(BeamSelection::default()));
+        let stepper = state.control_point_stepper();
+        assert!(stepper.enabled && stepper.can_next && !stepper.can_previous);
+        assert_eq!(stepper.label, "Control point 1 / 3");
+        assert!(state.step_control_point(Direction::Next));
+        assert_eq!(state.drawn_beams()[0].control_point, 1);
+    }
+
+    // Story 845: at the minimum window, 1024 x 700, the Plan section is
+    // under the fold of the Layers panel. Selecting a beam brings its
+    // control-point stepper into view with no scrolling; stepping, and
+    // choosing the beam again, leave the panel where it is.
+    #[test]
+    fn selecting_a_beam_brings_its_stepper_into_view() {
+        let (_dir, session, _, _) = arc_session("graphics-stepper-in-view");
+        let window = session.window();
+        let size = window.window().size().to_logical(1.0);
+        assert_eq!((size.width, size.height), (1024.0, 700.0));
+        let rect = |label: &str| {
+            let element = find(window, label);
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.y, at.y + size.height)
+        };
+        let shown = |label: &str| {
+            let (panel, part) = (rect("Layers"), rect(label));
+            part.0 >= panel.0 - 0.5 && part.1 <= panel.1 + 0.5
+        };
+        // Under the fold, where the panel clips it, it is not shown at all.
+        assert!(
+            !crate::test_support::exists(window, "Control point"),
+            "the stepper starts under the fold"
+        );
+        window.invoke_graphics_beam_chosen(0);
+        for part in [
+            "Control point",
+            "Previous control point",
+            "Next control point",
+            "Control point 1 / 2",
+        ] {
+            assert!(
+                shown(part),
+                "{part} is in view: {:?} in {:?}",
+                rect(part),
+                rect("Layers")
+            );
+        }
+        // It takes a click where it is, and stays there.
+        let before = rect("Next control point");
+        find(window, "Next control point")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(
+            window.get_graphics_control_point().label,
+            "Control point 2 / 2"
+        );
+        assert_eq!(
+            rect("Next control point"),
+            before,
+            "stepping scrolls nothing"
+        );
+        assert!(shown("Control point 2 / 2"));
+    }
+
+    // Story 845: the corpus plan has no Patient Setup Sequence, so its
+    // beams take the Patient Position of the plan's CT; a CT that gives
+    // none, as the corpus CT, leaves them drawn head first supine, which
+    // the Plan section says.
+    #[test]
+    fn a_plan_with_no_setup_takes_its_cts_position_or_says_it_assumes_hfs() {
+        use sigiledit_model::graphics::beam_geometry::{
+            BeamPosition, POSITION_ASSUMED_NOTE, PositionSource,
+        };
+        let (_dir, session) = contour_session("graphics-patient-position");
+        let window = session.window();
+        let at = crosshair_point(&session);
+        let positions = || -> Vec<BeamPosition> {
+            session
+                .graphics()
+                .beams()
+                .iter()
+                .map(|beam| beam.position)
+                .collect()
+        };
+        let all = |position, source| {
+            let positions = positions();
+            assert!(!positions.is_empty(), "the corpus plan's beams");
+            assert!(
+                positions
+                    .iter()
+                    .all(|own| *own == BeamPosition { position, source }),
+                "{positions:?}"
+            );
+        };
+        // Neither the plan nor the CT gives one.
+        all(PatientPosition::Hfs, PositionSource::Assumed);
+        // The CT's own position, once it has one, whatever it is.
+        let ct = files_of(&session, "CT-Sim");
+        let position = sigiledit_model::ElementPath::top(0x0018_5100);
+        let edits = ct
+            .iter()
+            .map(|&file| sigiledit_model::Edit::InsertElement {
+                file,
+                path: position.clone(),
+                element: sigiledit_dicom::Element {
+                    tag: 0x0018_5100,
+                    vr: sigiledit_dicom::Vr(*b"CS"),
+                    form: sigiledit_dicom::HeaderForm::Explicit16,
+                    length: sigiledit_dicom::Length::Defined(4),
+                    value: sigiledit_dicom::Value::Bytes(b"FFP ".to_vec()),
+                    private_creator: None,
+                    offset: 0,
+                },
+            })
+            .collect();
+        session
+            .apply(
+                sigiledit_model::CommandKind::AddElement,
+                edits,
+                sigiledit_model::Source::User,
+            )
+            .unwrap();
+        all(PatientPosition::Ffp, PositionSource::Series);
+        assert_eq!(window.get_graphics_layers_3d().plan_note, "");
+        // One that is not drawn counts as none: HFS, assumed. A beam with
+        // a geometry is drawn so, and the Plan section says it.
+        set_value(&session, &ct, &position, "HFDR");
+        all(PatientPosition::Hfs, PositionSource::Assumed);
+        let mut beam = made_beam("G0", &[0.0], at, None);
+        beam.position = BeamPosition::default();
+        show_made_plan(&session, vec![beam]);
+        assert_eq!(
+            window.get_graphics_layers_3d().plan_note,
+            POSITION_ASSUMED_NOTE
+        );
+        scroll_layers_down(window);
+        find(window, POSITION_ASSUMED_NOTE);
+        // With its position known, nothing is said.
+        show_made_plan(&session, vec![made_beam("G0", &[0.0], at, None)]);
+        assert_eq!(window.get_graphics_layers_3d().plan_note, "");
+    }
+
+    // The owner's decision on PR 447: the beam's-eye view opens on the
+    // plan's CT, the series its structure set was drawn on, before any
+    // other series of the plan's frame.
+    #[test]
+    fn the_plans_ct_is_chosen_before_another_series_of_its_frame() {
+        // Its place in the select, same frame, the plan's CT.
+        assert_eq!(
+            series_for_plan(&[(0, true, false), (1, false, false), (2, true, true)]),
+            Some(2),
+            "the plan's CT"
+        );
+        assert_eq!(
+            series_for_plan(&[(0, false, false), (1, true, false), (2, true, false)]),
+            Some(1),
+            "else the first of its frame"
+        );
+        assert_eq!(
+            series_for_plan(&[(3, false, false), (4, false, false)]),
+            Some(3),
+            "else the first"
+        );
+        assert_eq!(series_for_plan(&[]), None);
+    }
+
+    // The owner's decision on PR 447: the DRR is cast through the series
+    // the Graphics tab shows, and says so when that is not the plan's CT:
+    // another series while the CT is open, or any while it is not.
+    #[test]
+    fn the_drr_names_a_series_that_is_not_the_plans_ct() {
+        use sigiledit_model::graphics::drr::{CT_NOT_OPEN_NOTE, OTHER_SERIES_NOTE};
+        let (_dir, session) = contour_session("graphics-drr-series");
+        let window = session.window();
+        let chosen = session.graphics().chosen().cloned().expect("the CT");
+        assert_eq!(
+            session.graphics().plan_series(),
+            Some(chosen.series_uid.as_str()),
+            "the plan's CT is the corpus CT"
+        );
+        assert_eq!(session.graphics().drr_series_note(), None);
+        // Another series, the plan's CT still open.
+        let tree = sigiledit_model::tree::build(&session.workspace());
+        let other = image_series(&tree)
+            .iter()
+            .position(|(key, _)| *key != chosen)
+            .expect("a CBCT");
+        window.invoke_graphics_choose_series(other as i32);
+        assert_ne!(session.graphics().chosen(), Some(&chosen));
+        assert_eq!(
+            session.graphics().drr_series_note(),
+            Some(OTHER_SERIES_NOTE)
+        );
+        // The structure set names a series that is not open.
+        window.invoke_graphics_choose_series(series_of(&session, "CT"));
+        let set = files_of(&session, "RTSTRUCT");
+        let step = |sequence| sigiledit_model::PathStep { sequence, item: 0 };
+        set_value(
+            &session,
+            &set,
+            &sigiledit_model::ElementPath::nested(
+                vec![step(0x3006_0010), step(0x3006_0012), step(0x3006_0014)],
+                0x0020_000E,
+            ),
+            "1.2.826.0.1.3680043.2.1125.77",
+        );
+        assert_eq!(
+            session.graphics().plan_series(),
+            Some("1.2.826.0.1.3680043.2.1125.77")
+        );
+        assert_eq!(session.graphics().drr_series_note(), Some(CT_NOT_OPEN_NOTE));
+    }
+
+    // PR 447's review: a redraw of the views with nothing of the 3D view's
+    // changed leaves its picture, and the Layers panel's model of levels,
+    // as they are; a change to anything it draws from draws it again.
+    #[test]
+    fn the_3d_view_draws_again_only_when_what_it_shows_changes() {
+        let (_dir, session) = contour_session("graphics-3d-redraw");
+        let window = session.window();
+        let at = crosshair_point(&session);
+        show_made_plan(&session, vec![made_beam("G0", &[0.0, 90.0], at, None)]);
+        let draws = || session.graphics().draws_3d();
+        let drawn = draws();
+        assert!(drawn > 0, "the 3D view is drawn");
+        let levels = window.get_graphics_layers_3d().levels;
+        // The 2D views again, twice: nothing of the 3D view's changed.
+        draw_views(session.graphics_cell(), window);
+        draw_views(session.graphics_cell(), window);
+        assert_eq!(draws(), drawn, "not drawn again");
+        assert!(
+            window.get_graphics_layers_3d().levels == levels,
+            "the same model of levels, not one made anew"
+        );
+        assert!(window.get_graphics_three_d().shown);
+        // Each thing it draws from draws it again, once: the beams, ...
+        window.invoke_graphics_beams_toggled();
+        assert_eq!(draws(), drawn + 1, "the beams were hidden");
+        // ... a structure, ...
+        window.invoke_graphics_structure_toggled(0);
+        assert_eq!(draws(), drawn + 2, "a structure was hidden");
+        // ... the slice shown, ...
+        let slice = session.graphics().native().unwrap().viewer.slice;
+        let page_down = SharedString::from(slint::platform::Key::PageDown).to_string();
+        key(window, NATIVE as i32, &page_down);
+        assert_ne!(session.graphics().native().unwrap().viewer.slice, slice);
+        assert_eq!(draws(), drawn + 3, "another slice");
+        // ... and the camera, turned a step.
+        three_d::three_d_command(session.graphics_cell(), window, 6);
+        assert_eq!(draws(), drawn + 4, "the camera turned");
+        let after = draws();
+        draw_views(session.graphics_cell(), window);
+        assert_eq!(draws(), after, "and then not again");
+    }
+
+    // PR 447's review: the volume's grid, a copy of the series on a
+    // regular grid, is what a renderer draws the slab and the DRR from.
+    // With no renderer, as here, it is not made.
+    #[test]
+    fn the_volume_grid_is_not_made_without_a_renderer() {
+        let (_dir, session) = contour_session("graphics-3d-no-grid");
+        assert!(session.graphics_adapter().is_none(), "no renderer here");
+        assert!(session.graphics().draws_3d() > 0, "the 3D view is drawn");
+        assert!(session.graphics().layers_3d().volume, "its volume is on");
+        assert!(!session.graphics().has_volume_grid());
+        assert!(three_d::shown_grid(&mut session.graphics_mut()).is_none());
+        assert!(!session.graphics().has_volume_grid(), "nor for the DRR");
+    }
+
+    // The stepper's buttons and label share one row inside the Layers
+    // panel at the minimum window, in both themes, and take a plain click.
+    #[test]
+    fn the_stepper_fits_one_row_of_the_layers_panel() {
+        let (_dir, session, _, _) = arc_session("graphics-stepping-layout");
+        let window = session.window();
+        window.invoke_graphics_beam_chosen(0);
+        let rect = |element: &i_slint_backend_testing::ElementHandle| {
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.x, at.y, at.x + size.width, at.y + size.height)
+        };
+        // The Plan section is under the fold of the Layers panel at the
+        // minimum window: the panel scrolls to it.
+        scroll_layers_down(window);
+        for dark in [false, true] {
+            window.global::<Tokens>().set_dark(dark);
+            let layers = rect(&find(window, "Layers"));
+            let previous = rect(&find(window, "Previous control point"));
+            let next = rect(&find(window, "Next control point"));
+            let label = rect(&find(window, "Control point 1 / 2"));
+            for part in [previous, next, label] {
+                assert!(
+                    part.0 >= layers.0 - 0.5 && part.2 <= layers.2 + 0.5,
+                    "inside the panel, dark {dark}: {part:?} in {layers:?}"
+                );
+            }
+            assert!(previous.2 <= next.0 && next.2 <= label.0, "in order");
+            assert!(previous.3 <= layers.3 + 0.5, "scrolled into view");
+            let middle = |r: (f32, f32, f32, f32)| (r.1 + r.3) / 2.0;
+            assert!((middle(previous) - middle(label)).abs() < 2.0, "one row");
+            assert!((middle(next) - middle(label)).abs() < 2.0, "one row");
+            assert!(
+                label.3 - label.1 <= previous.3 - previous.1 + 0.5,
+                "the label does not wrap"
+            );
+            find(window, "Jaws \u{2014}");
+        }
+        window.global::<Tokens>().set_dark(false);
+        find(window, "Next control point")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(
+            window.get_graphics_control_point().label,
+            "Control point 2 / 2"
+        );
+    }
+
+    // SE-75: oblique reformats and *Snap to beam*.
+
+    use sigiledit_model::graphics::oblique::{beam_axis, plane_contains_axis};
+
+    /// The beam axis of `session`'s plan beam `index` at its first control
+    /// point, and its isocentre.
+    fn axis_of(session: &crate::Session, index: usize) -> (Vec3, Vec3) {
+        let state = session.graphics();
+        let geometry = state.beams()[index].points[0].geometry.unwrap();
+        (geometry.axis, geometry.isocentre)
+    }
+
+    /// Presses the key of `key` in view `view` with Ctrl, and Shift when
+    /// `shift`; gives whether the view took it.
+    fn control_key(window: &AppWindow, view: i32, key: slint::platform::Key, shift: bool) -> bool {
+        window.invoke_graphics_view_key(view, SharedString::from(key), shift, true, false, false)
+    }
+
+    // With no beam selected, no plan of the series' frame, or a beam that
+    // cannot be snapped to, *Snap to beam* is disabled and says why.
+    #[test]
+    fn snap_to_beam_is_disabled_with_its_reason() {
+        let (_dir, session) = contour_session("graphics-snap-disabled");
+        let window = session.window();
+        let tooltip = || window.get_graphics_snap_tooltip().to_string();
+        assert!(window.get_graphics_oblique_enabled());
+        // The corpus plan, on the CT's frame: no beam selected.
+        assert!(!window.get_graphics_snap_enabled());
+        assert_eq!(tooltip(), SNAP_NO_BEAM);
+        // Its beams have no couch angle or isocentre.
+        window.invoke_graphics_beam_chosen(0);
+        assert!(!window.get_graphics_snap_enabled());
+        assert_eq!(tooltip(), SNAP_NO_GEOMETRY);
+        // A gantry-40° beam with its isocentre in the CT: ready.
+        let at = crosshair_point(&session);
+        show_made_plan(
+            &session,
+            vec![
+                made_beam("G40", &[40.0], at, None),
+                made_beam("FAR", &[40.0], [500.0, 0.0, 0.0], None),
+            ],
+        );
+        // Beam 0 is still the one selected.
+        assert_eq!(
+            session.graphics().beam_layers().selection().map(|s| s.beam),
+            Some(0)
+        );
+        assert!(window.get_graphics_snap_enabled());
+        assert_eq!(tooltip(), SNAP_TOOLTIP);
+        // One whose isocentre is outside the series.
+        window.invoke_graphics_beam_chosen(1);
+        assert!(!window.get_graphics_snap_enabled());
+        assert_eq!(tooltip(), SNAP_OUTSIDE);
+        assert!(session.graphics_mut().snap_to_beam().is_empty());
+        assert_eq!(session.graphics().native().unwrap().viewer.oblique(), None);
+        // A CT given another frame of reference: no plan to snap to, said
+        // before the selection, which the mismatch clears.
+        let ct = files_of(&session, "CT-Sim");
+        set_value(
+            &session,
+            &ct,
+            &sigiledit_model::ElementPath::top(0x0020_0052),
+            "1.2.826.0.1.3680043.2.1125.9",
+        );
+        assert!(!window.get_graphics_snap_enabled());
+        assert_eq!(tooltip(), SNAP_NO_PLAN);
+        // With no series loaded: nothing to tilt.
+        assert_eq!(
+            GraphicsState::new().snap_state(),
+            SnapState::Disabled(SNAP_NO_STACK)
+        );
+    }
+
+    // Story 845: Snap puts the plane through the isocentre exactly. An
+    // isocentre at the stack's last voxel centre snaps, and the crosshair
+    // is on it; one a quarter voxel further out, where the crosshair cannot
+    // go, is not snapped to, as the plane would miss it.
+    #[test]
+    fn snap_to_beam_at_the_stacks_edge_is_exact_or_disabled() {
+        let (_dir, session) = contour_session("graphics-snap-edge");
+        let window = session.window();
+        let (edge, outside) = {
+            let state = session.graphics();
+            let stack = state.native().unwrap().viewer.stack().unwrap();
+            let along = stack.row_direction;
+            let far = sigiledit_model::graphics::volume::add_scaled(
+                crosshair_point(&session),
+                along,
+                1e6,
+            );
+            let edge = stack.clamp(far);
+            // Between columns, along the row direction.
+            (
+                edge,
+                sigiledit_model::graphics::volume::add_scaled(
+                    edge,
+                    along,
+                    stack.pixel_spacing[1] / 4.0,
+                ),
+            )
+        };
+        show_made_plan(
+            &session,
+            vec![
+                made_beam("EDGE", &[40.0], edge, None),
+                made_beam("OUT", &[40.0], outside, None),
+            ],
+        );
+        window.invoke_graphics_view_focused(1);
+        window.invoke_graphics_beam_chosen(1);
+        assert_eq!(
+            session.graphics().snap_state(),
+            SnapState::Disabled(SNAP_OUTSIDE)
+        );
+        assert!(!window.get_graphics_snap_enabled());
+        assert_eq!(window.get_graphics_snap_tooltip(), SNAP_OUTSIDE);
+        window.invoke_graphics_snap_to_beam();
+        assert_eq!(session.graphics().native().unwrap().viewer.oblique(), None);
+
+        window.invoke_graphics_beam_chosen(0);
+        assert_eq!(session.graphics().snap_state(), SnapState::Ready);
+        window.invoke_graphics_snap_to_beam();
+        let (axis, isocentre) = axis_of(&session, 0);
+        assert_eq!(isocentre, edge);
+        let state = session.graphics();
+        let viewer = &state.native().unwrap().viewer;
+        assert_eq!(viewer.oblique_view(), Some(1));
+        let at = viewer.crosshair().unwrap().point;
+        assert!(
+            (0..3).all(|i| (at[i] - edge[i]).abs() < 1e-9),
+            "the crosshair is on the isocentre: {at:?} vs {edge:?}"
+        );
+        let plane = viewer.frame(1).unwrap();
+        assert!(plane_contains_axis(&plane, isocentre, axis, 1e-6));
+    }
+
+    // One click on *Snap to beam* makes the active view's plane contain the
+    // selected beam's central axis, through its isocentre; nothing is
+    // edited.
+    #[test]
+    fn snap_to_beam_puts_the_beams_axis_in_the_active_view() {
+        let (_dir, session) = contour_session("graphics-snap");
+        let window = session.window();
+        let at = crosshair_point(&session);
+        show_made_plan(&session, vec![made_beam("G40", &[40.0], at, None)]);
+        window.invoke_graphics_beam_chosen(0);
+        let (axis, isocentre) = axis_of(&session, 0);
+        let g40 = beam_axis(sigiledit_model::graphics::beam_geometry::Angles {
+            gantry: 40.0,
+            collimator: 0.0,
+            couch: 0.0,
+        });
+        assert!((0..3).all(|i| (axis[i] - g40[i]).abs() < 1e-9));
+        for view in 0..VIEWS {
+            window.invoke_graphics_view_focused(view as i32);
+            let before = session
+                .graphics()
+                .native()
+                .unwrap()
+                .viewer
+                .frame(view)
+                .unwrap();
+            // A beam at couch 0 lies in the axial plane already; not in
+            // the coronal or sagittal.
+            assert_eq!(
+                plane_contains_axis(&before, isocentre, axis, 1e-3),
+                view == NATIVE,
+                "view {view}"
+            );
+            window.invoke_graphics_snap_to_beam();
+            let state = session.graphics();
+            let viewer = &state.native().unwrap().viewer;
+            assert_eq!(viewer.oblique_view(), Some(view));
+            let plane = viewer.frame(view).unwrap();
+            assert!(
+                plane_contains_axis(&plane, isocentre, axis, 1e-6),
+                "view {view}"
+            );
+            assert_eq!(viewer.crosshair().unwrap().point, isocentre);
+            drop(state);
+            assert_eq!(window.get_graphics_oblique_view(), view as i32);
+            assert!(window.get_graphics_oblique());
+        }
+        // The Sagittal view, snapped: its title and readout say so, and its
+        // slider follows the plane.
+        assert_eq!(
+            window.get_graphics_sagittal_title(),
+            "Sagittal \u{00B7} oblique"
+        );
+        assert!(
+            window.get_graphics_sagittal_position().starts_with("d "),
+            "{}",
+            window.get_graphics_sagittal_position()
+        );
+        assert!(window.get_graphics_oblique_slice_count() > 1);
+        // Turned off: the orthogonal plane again.
+        window.invoke_graphics_oblique_toggled();
+        assert_eq!(window.get_graphics_oblique_view(), -1);
+        let state = session.graphics();
+        let viewer = &state.native().unwrap().viewer;
+        assert_eq!(viewer.frame(2), viewer.orthogonal_frame(2));
+        drop(state);
+        assert_eq!(window.get_graphics_sagittal_title(), "Sagittal");
+        assert!(session.workspace().pending().is_empty(), "nothing edited");
+    }
+
+    // *Oblique (active view)*: the active view tilts by its handles, keys,
+    // fields and slider; the others stay orthogonal; R resets it.
+    #[test]
+    fn the_oblique_toggle_tilts_the_active_view_by_handle_key_and_field() {
+        use slint::platform::Key;
+        let (_dir, session) = contour_session("graphics-oblique");
+        let window = session.window();
+        let tilt = || {
+            session
+                .graphics()
+                .native()
+                .unwrap()
+                .viewer
+                .oblique()
+                .map(|(_, tilt)| tilt)
+        };
+        assert!(!window.get_graphics_oblique());
+        assert!(
+            !control_key(window, 0, Key::UpArrow, false),
+            "not oblique: not taken"
+        );
+        window.invoke_graphics_view_focused(0);
+        window.invoke_graphics_oblique_toggled();
+        assert!(window.get_graphics_oblique());
+        assert_eq!(window.get_graphics_oblique_view(), 0);
+        assert_eq!(window.get_graphics_native_title(), "Axial \u{00B7} oblique");
+        assert!(
+            window
+                .get_graphics_position_text()
+                .ends_with("H 0.0° V 0.0°")
+        );
+        let orthogonal = session
+            .graphics()
+            .native()
+            .unwrap()
+            .viewer
+            .orthogonal_frame(1);
+        // Ctrl + ↑ tilts the oblique view 1°, Shift 5°; another view does
+        // not take it.
+        assert!(control_key(window, 0, Key::UpArrow, false));
+        assert!(control_key(window, 0, Key::RightArrow, true));
+        assert_eq!(tilt(), Some(Tilt::new(1.0, 5.0)));
+        assert_eq!(window.get_graphics_tilt_right(), "1.0");
+        assert_eq!(window.get_graphics_tilt_down(), "5.0");
+        assert!(
+            window
+                .get_graphics_position_text()
+                .ends_with("H 1.0° V 5.0°")
+        );
+        assert!(!control_key(window, 1, Key::UpArrow, false));
+        assert_eq!(
+            session.graphics().native().unwrap().viewer.frame(1),
+            orthogonal
+        );
+        // The fields set it, with either minus; text that is no angle does
+        // nothing.
+        window.invoke_graphics_tilt_set(0, "\u{2212}12.5".into());
+        window.invoke_graphics_tilt_set(1, "abc".into());
+        assert_eq!(tilt(), Some(Tilt::new(-12.5, 5.0)));
+        assert_eq!(window.get_graphics_tilt_right(), "\u{2212}12.5");
+        // A drag on the horizontal line's handle, a quarter turn clockwise
+        // round the centre, by mouse: about the vertical axis.
+        let (handles, centre) = {
+            let state = session.graphics();
+            let viewer = &state.native().unwrap().viewer;
+            (
+                viewer.tilt_handles(0).unwrap(),
+                viewer.crosshair_on_screen(0).unwrap(),
+            )
+        };
+        let (axis, handle) = handles[0];
+        assert_eq!(axis, Axis::Horizontal);
+        let arm = handle.x - centre.x;
+        let image = window.get_graphics_native_image();
+        let pointer = |kind: i32, at: Point| {
+            window.invoke_graphics_view_pointer(
+                0, kind, 0, at.x, at.y, false, false, false, false, false,
+            );
+        };
+        pointer(0, handle);
+        pointer(2, Point::new(centre.x + arm, centre.y + arm.abs()));
+        pointer(1, Point::new(centre.x + arm, centre.y + arm.abs()));
+        let turned = tilt().unwrap();
+        assert!(
+            (turned.about_down.abs() - 50.0).abs() < 1e-3,
+            "5° + 45°: {turned:?}"
+        );
+        assert_eq!(turned.about_right, -12.5);
+        if image.size().width > 0 {
+            assert!(
+                window.get_graphics_native_image() != image,
+                "redrawn at the new angle"
+            );
+        }
+        // Its handles are drawn in the crosshair's colour.
+        let rings = session
+            .graphics_lines()
+            .into_iter()
+            .filter(|line| line.view == 0 && line.colour == HANDLE_RING)
+            .count();
+        assert_eq!(rings, 2);
+        // The slider moves the plane along its normal.
+        let position = window.get_graphics_position_text();
+        window.invoke_graphics_oblique_slice_moved(0);
+        assert_ne!(window.get_graphics_position_text(), position);
+        // R puts it back level.
+        assert!(key(window, 0, "r"));
+        assert_eq!(tilt(), Some(Tilt::default()));
+        assert!(!key(window, 1, "R"), "not in another view");
+        // Off: the Axial view shows its native slice again.
+        window.invoke_graphics_oblique_toggled();
+        assert!(!window.get_graphics_oblique());
+        assert_eq!(window.get_graphics_native_title(), "Axial");
+        assert!(session.workspace().pending().is_empty(), "nothing edited");
+    }
+
+    #[test]
+    fn angles_read_with_either_minus_and_an_optional_degree_sign() {
+        assert_eq!(parse_angle("12.5"), Some(12.5));
+        assert_eq!(parse_angle(" \u{2212}30° "), Some(-30.0));
+        assert_eq!(parse_angle("-7"), Some(-7.0));
+        assert_eq!(parse_angle(""), None);
+        assert_eq!(parse_angle("NaN"), None);
+        assert_eq!(parse_angle("north"), None);
+        assert_eq!(angle_text(-12.5), "\u{2212}12.5");
+        assert_eq!(angle_text(-0.01), "0.0");
+    }
+
+    // The toggle, *Snap to beam* and the angle fields fit the header at the
+    // minimum window, in both themes, clear of each other.
+    #[test]
+    fn the_oblique_controls_fit_the_header_in_both_themes_at_the_minimum_window() {
+        let (_dir, session) = contour_session("graphics-oblique-layout");
+        let window = session.window();
+        window.invoke_graphics_oblique_toggled();
+        let rect = |element: &i_slint_backend_testing::ElementHandle| {
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.x, at.y, at.x + size.width, at.y + size.height)
+        };
+        let width = window
+            .window()
+            .size()
+            .to_logical(window.window().scale_factor())
+            .width;
+        for dark in [false, true] {
+            window.global::<Tokens>().set_dark(dark);
+            let shown: Vec<_> = [
+                "Window/level",
+                "Oblique (active view)",
+                "Snap to beam",
+                "Tilt about the horizontal axis, degrees",
+                "Tilt about the vertical axis, degrees",
+            ]
+            .map(|label| (label, rect(&find(window, label))))
+            .to_vec();
+            for pair in shown.windows(2) {
+                let ((a, first), (b, second)) = (pair[0], pair[1]);
+                assert!(first.2 <= second.0, "{a} before {b}, dark {dark}");
+                assert!(second.1 < 120.0, "{b} in the header");
+            }
+            let (label, last) = shown[shown.len() - 1];
+            assert!(last.2 <= width, "{label} within the window, dark {dark}");
+            let toggle = find(window, "Oblique (active view)");
+            assert_eq!(toggle.accessible_checked(), Some(true));
+            assert_eq!(
+                toggle.accessible_description().unwrap_or_default(),
+                "Tilt the active 2D view to any angle"
+            );
+            assert_eq!(
+                find(window, "Snap to beam")
+                    .accessible_description()
+                    .unwrap_or_default(),
+                SNAP_NO_BEAM
+            );
+        }
+        window.global::<Tokens>().set_dark(false);
+    }
 }

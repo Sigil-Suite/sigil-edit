@@ -4,9 +4,13 @@
 
 # Verifies the Authenticode signature of each file given: it must be valid,
 # have a signer certificate issued by Microsoft (Azure Artifact Signing's
-# certificate authority) and carry a timestamp. Fails if any file does not.
-# Prints each file's status and the signer's subject and issuer, which are
-# public parts of the signature; nothing secret.
+# certificate authority) and carry a timestamp, and every file must have
+# one signer, by the certificate's subject. Fails if any file does not.
+# The subject, not the thumbprint: Artifact Signing's certificates last a
+# few days and are renewed, so files signed minutes apart can carry two
+# certificates with one subject. Prints each file's status and the
+# signer's subject and issuer, which are public parts of the signature;
+# nothing secret.
 #
 #   ./ci/windows/verify-signatures.ps1 <file> [<file> ...]
 
@@ -17,6 +21,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $failed = 0
+$subjects = [ordered]@{}
 foreach ($file in $Files) {
     $signature = Get-AuthenticodeSignature -LiteralPath $file
     $problems = @()
@@ -33,6 +38,9 @@ foreach ($file in $Files) {
     }
 
     $name = Split-Path -Leaf $file
+    if ($signature.SignerCertificate) {
+        $subjects[$name] = $signature.SignerCertificate.Subject
+    }
     if ($problems.Count -eq 0) {
         Write-Output "${name}: Valid, signed by $($signature.SignerCertificate.Subject), issued by $($signature.SignerCertificate.Issuer), timestamped"
     } else {
@@ -41,7 +49,19 @@ foreach ($file in $Files) {
     }
 }
 
+$signers = @($subjects.Values | Sort-Object -Unique)
+if ($signers.Count -gt 1) {
+    Write-Output "##[error]the files have $($signers.Count) signers: $(($subjects.GetEnumerator() | ForEach-Object { "$($_.Key) by $($_.Value)" }) -join '; ')"
+}
+
+$reasons = @()
 if ($failed -gt 0) {
-    Write-Error "$failed of $($Files.Count) files are not validly signed"
+    $reasons += "$failed of $($Files.Count) files are not validly signed"
+}
+if ($signers.Count -gt 1) {
+    $reasons += "the files have $($signers.Count) signers, not one"
+}
+if ($reasons.Count -gt 0) {
+    Write-Error ($reasons -join '; ')
     exit 1
 }

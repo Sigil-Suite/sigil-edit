@@ -48,7 +48,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use sigiledit_dicom::{DicomFile, EditError, Element, ElementPath, Item, Value, pad_value};
+use sigiledit_dicom::{
+    DicomFile, EditError, Element, ElementPath, Item, PathStep, Value, pad_value,
+};
 
 use crate::diff::item_place;
 use crate::references::{TargetKind, follow_change, scan_references};
@@ -1656,6 +1658,24 @@ impl Workspace {
             .is_some_and(|paths| paths.contains_key(path))
     }
 
+    /// Whether a pending command changed any element inside the item that
+    /// `steps` lead to in `file`, at any depth, or removed one there: an
+    /// edit anywhere in a beam's or a control point's item (SE-78), where
+    /// [`Workspace::is_pending`] asks of one element only. With no steps,
+    /// whether `file` has any pending change.
+    pub fn has_pending_under(&self, file: FileId, steps: &[PathStep]) -> bool {
+        let under = |path: &ElementPath| path.steps.starts_with(steps);
+        self.history
+            .pending
+            .get(&file)
+            .is_some_and(|paths| paths.keys().any(under))
+            || self
+                .history
+                .removals
+                .get(&file)
+                .is_some_and(|removals| removals.iter().any(|(path, _, _)| under(path)))
+    }
+
     /// Whether the latest pending change to the element at `path` of `file`
     /// was written against a warning (8.4): its value is shown in red.
     pub fn is_overridden(&self, file: FileId, path: &ElementPath) -> bool {
@@ -1691,7 +1711,7 @@ mod tests {
     use crate::open::{LoadBatch, Loaded};
     use crate::tags::path::tests::{file as tree_file, sq, text};
     use crate::workspace::Location;
-    use sigiledit_dicom::{LoadMode, PathStep, parse_bytes};
+    use sigiledit_dicom::{LoadMode, parse_bytes};
 
     const PATIENTS_NAME: u32 = 0x0010_0010;
     const PATIENT_ID: u32 = 0x0010_0020;
@@ -2519,6 +2539,50 @@ mod tests {
         assert!(workspace.is_pending(FileId(0), &path));
         assert!(!workspace.is_pending(FileId(1), &path));
         assert!(!workspace.is_pending(FileId(0), &ElementPath::top(PATIENT_ID)));
+    }
+
+    // SE-78: a pending edit anywhere in a beam's item, at any depth, marks
+    // the beam; one elsewhere does not.
+    #[test]
+    fn pending_under_an_item_counts_every_depth_below_it() {
+        // Two beams: the first with a control point holding a Gantry Angle,
+        // the second with only its Beam Number.
+        let mut workspace = workspace(vec![("plan.dcm", tree_file())]);
+        let beam = |item| PathStep {
+            sequence: 0x300A_00B0,
+            item,
+        };
+        let point = PathStep {
+            sequence: 0x300A_0111,
+            item: 0,
+        };
+        assert!(!workspace.has_pending_under(FileId(0), &[beam(0)]));
+        set(
+            &mut workspace,
+            vec![Edit::set_value(
+                FileId(0),
+                ElementPath::nested(vec![beam(0), point], 0x300A_011E),
+                "10",
+            )],
+            Source::Agent,
+        );
+        assert!(workspace.has_pending_under(FileId(0), &[beam(0)]));
+        assert!(workspace.has_pending_under(FileId(0), &[beam(0), point]));
+        assert!(workspace.has_pending_under(FileId(0), &[]));
+        assert!(!workspace.has_pending_under(FileId(0), &[beam(1)]));
+        assert!(!workspace.has_pending_under(FileId(1), &[beam(0)]));
+        workspace.undo().unwrap();
+        assert!(!workspace.has_pending_under(FileId(0), &[beam(0)]));
+        // A deletion inside the second beam counts too.
+        delete(
+            &mut workspace,
+            vec![Edit::delete_element(
+                FileId(0),
+                ElementPath::nested(vec![beam(1)], 0x300A_00C0),
+            )],
+        );
+        assert!(workspace.has_pending_under(FileId(0), &[beam(1)]));
+        assert!(!workspace.has_pending_under(FileId(0), &[beam(0)]));
     }
 
     #[test]

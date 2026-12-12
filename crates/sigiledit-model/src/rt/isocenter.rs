@@ -21,12 +21,16 @@
 //!   written as 0.3, and must be written as DS ([`crate::ds`]).
 //! - [`distinct`]: the isocenters of the plan, each once, in the order of
 //!   first appearance, for the dialog's preview.
+//! - [`in_force`]: the Isocenter Position in force at each control point
+//!   of a beam, by the plan's rule for values in force ([`Held`]): its own,
+//!   else the nearest earlier control point's own. A position that is not
+//!   three numbers is not held, as a value that is not a number is not.
 
 use std::fmt;
 
 use sigiledit_dicom::{DicomFile, Value};
 
-use super::plan::{beams, parse};
+use super::plan::{Beam, Held, beams, parse};
 use super::values;
 use crate::commands::ApplyError;
 use crate::ds::ds_text;
@@ -158,6 +162,28 @@ pub fn isocenters(file: &DicomFile) -> Vec<BeamIsocenter> {
                 number: beam.number,
                 points,
             }
+        })
+        .collect()
+}
+
+/// The Isocenter Position in force at each control point of `beam`, in
+/// order: see the module documentation. `own` is the beam's entry of
+/// [`isocenters`] for the same file.
+pub fn in_force(beam: &Beam, own: &BeamIsocenter) -> Vec<Held<[f64; 3]>> {
+    let mut last: Option<[f64; 3]> = None;
+    beam.control_points
+        .iter()
+        .map(|point| {
+            let position = own
+                .points
+                .iter()
+                .find(|held| held.point == point.path)
+                .and_then(|held| held.position);
+            let held = Held::from(position, &last);
+            if position.is_some() {
+                last = position;
+            }
+            held
         })
         .collect()
 }

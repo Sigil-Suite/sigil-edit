@@ -1087,6 +1087,7 @@ fn ui_row(
         can_switch_charset: false,
         can_edit,
         can_delete,
+        can_open_beam: in_beam(&open.file, &row.path),
         issue_label: row
             .issue
             .as_ref()
@@ -1102,6 +1103,21 @@ fn ui_row(
         inside_count: row.inside as i32,
         inside_label: inside_label(row.inside).into(),
     }
+}
+
+/// (300A,00B0) Beam Sequence.
+const BEAM_SEQUENCE: u32 = 0x300A_00B0;
+
+/// Whether `path` is an item of the Beam Sequence of a photon or electron
+/// RT Plan, or lies in one: its row's context menu opens the beam's-eye
+/// view on that beam (SE-78).
+fn in_beam(file: &sigiledit_dicom::DicomFile, path: &NodePath) -> bool {
+    path.part == Part::Body
+        && path
+            .levels
+            .first()
+            .is_some_and(|level| level.tag == BEAM_SEQUENCE && level.item.is_some())
+        && sigiledit_model::rt::plan::is_editable(file)
 }
 
 /// What the marker of a closed sequence or item with `count` warnings

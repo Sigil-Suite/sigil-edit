@@ -195,8 +195,16 @@ fn each_known_bad_file_raises_exactly_its_manifest_finding() {
             entry.file
         );
         assert_eq!(tag_path(finding), manifest.path, "{}", entry.file);
+        // What is wrong first, the rule's source last.
         assert!(
-            finding.message.starts_with("DICOM PS3.3 "),
+            !finding.message.starts_with("DICOM "),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .message
+                .ends_with(&format!(". DICOM {}.", finding.citation)),
             "{}",
             finding.message
         );
@@ -308,7 +316,12 @@ fn mmro_iii_warns_on_the_registrations_own_tag_without_showing_it() {
             .any(|f| f.rule.as_str() == id)
     );
     assert!(
-        finding.message.starts_with("IHE-RO MMRO-III · RO TF-3 § "),
+        finding.message.starts_with("Not met: "),
+        "{}",
+        finding.message
+    );
+    assert!(
+        finding.message.contains(". IHE-RO MMRO-III · RO TF-3 § "),
         "{}",
         finding.message
     );

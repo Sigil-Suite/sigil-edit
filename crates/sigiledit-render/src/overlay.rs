@@ -7,7 +7,8 @@
 //! the dashed #F2B36B lines along each edge of a reformat's missing-slice
 //! band, and the RT overlays: a structure's contours as lines
 //! ([`Polyline`]) and as fill ([`FillSpans`]), and a dose's colour wash
-//! ([`Wash`]), whose isodose lines are polylines too.
+//! ([`Wash`]), whose isodose lines are polylines too; and, for the beam's-
+//! eye view (SE-78), filled rectangles ([`FilledRect`]), its MLC's leaves.
 //!
 //! Everything is drawn onto the [`RgbaImage`] the renderer read back, from
 //! plain numbers in the image's pixels, so it needs no second draw on the
@@ -35,7 +36,8 @@ pub struct DashedLine {
     /// Where it is across it: the line covers the pixels whose centres are
     /// within half its `width` of `at`.
     pub at: f32,
-    /// Its thickness, in pixels; at least one pixel is always drawn.
+    /// Its thickness, in pixels; at least one pixel is always drawn, a line
+    /// thinner than that as faint as it is thin ([`ink`]).
     pub width: f32,
     /// A dash's length, then a gap's, in pixels. Dashes start at the
     /// image's edge, so a line's pattern does not move as it moves.
@@ -74,7 +76,8 @@ pub fn draw_dashed_line(image: &mut RgbaImage, line: &DashedLine) {
     } else {
         (first, last)
     };
-    let alpha = f32::from(line.colour[3]) / 255.0;
+    let colour = ink(line.colour, line.width);
+    let alpha = f32::from(colour[3]) / 255.0;
     for a in first as u32..last as u32 {
         for b in 0..along {
             if !in_dash(b, line.dash, line.gap) {
@@ -88,12 +91,7 @@ pub fn draw_dashed_line(image: &mut RgbaImage, line: &DashedLine) {
             let Some(pixel) = image.pixels.get_mut(index..index + 4) else {
                 continue;
             };
-            for channel in 0..3 {
-                let under = f32::from(pixel[channel]);
-                let over = f32::from(line.colour[channel]);
-                pixel[channel] = (under * (1.0 - alpha) + over * alpha).round() as u8;
-            }
-            pixel[3] = 255;
+            blend_pixel(pixel, colour, alpha);
         }
     }
 }
@@ -107,10 +105,22 @@ pub struct Polyline {
     pub points: Vec<(f32, f32)>,
     /// Whether the last point joins the first.
     pub closed: bool,
-    /// Its thickness, in pixels; at least one pixel is always drawn.
+    /// Its thickness, in pixels; at least one pixel is always drawn, a line
+    /// thinner than that as faint as it is thin ([`ink`]).
     pub width: f32,
     /// Its colour: red, green, blue, alpha.
     pub colour: [u8; 4],
+}
+
+/// `colour` as a line `width` pixels thick draws it: as it is, or, a line
+/// thinner than a pixel being drawn one pixel thick, with its alpha times
+/// its width, so that it lays as much colour as it would at its width.
+pub fn ink(colour: [u8; 4], width: f32) -> [u8; 4] {
+    if width >= 1.0 || width.is_nan() {
+        return colour;
+    }
+    let alpha = (f32::from(colour[3]) * width.max(0.0)).round() as u8;
+    [colour[0], colour[1], colour[2], alpha]
 }
 
 /// The interior of a shape, row by row: each row of the image, from the
@@ -237,7 +247,7 @@ pub fn draw_wash(image: &mut RgbaImage, wash: &Wash) {
 }
 
 /// Blends `colour`, by its alpha, over the pixel at `x`, `y` of `image`.
-fn blend(image: &mut RgbaImage, x: u32, y: u32, colour: [u8; 4]) {
+pub(crate) fn blend(image: &mut RgbaImage, x: u32, y: u32, colour: [u8; 4]) {
     if x >= image.width || y >= image.height {
         return;
     }
@@ -245,17 +255,38 @@ fn blend(image: &mut RgbaImage, x: u32, y: u32, colour: [u8; 4]) {
     let Some(pixel) = image.pixels.get_mut(index..index + 4) else {
         return;
     };
-    let alpha = f32::from(colour[3]) / 255.0;
-    for channel in 0..3 {
-        let under = f32::from(pixel[channel]);
-        let over = f32::from(colour[channel]);
-        pixel[channel] = (under * (1.0 - alpha) + over * alpha).round() as u8;
+    blend_pixel(pixel, colour, f32::from(colour[3]) / 255.0);
+}
+
+/// Lays `colour`, at `alpha`, over one RGBA `pixel`. Over an opaque pixel
+/// the result is opaque; over a transparent or translucent one (the
+/// beam's-eye view's picture over its DRR, SE-79) it keeps what shows
+/// through: the alphas add as one layer over another.
+fn blend_pixel(pixel: &mut [u8], colour: [u8; 4], alpha: f32) {
+    let under_alpha = f32::from(pixel[3]) / 255.0;
+    if under_alpha >= 1.0 {
+        for channel in 0..3 {
+            let under = f32::from(pixel[channel]);
+            let over = f32::from(colour[channel]);
+            pixel[channel] = (under * (1.0 - alpha) + over * alpha).round() as u8;
+        }
+        pixel[3] = 255;
+        return;
     }
-    pixel[3] = 255;
+    let out = alpha + under_alpha * (1.0 - alpha);
+    if out <= 0.0 {
+        return;
+    }
+    for channel in 0..3 {
+        let under = f32::from(pixel[channel]) * under_alpha * (1.0 - alpha);
+        let over = f32::from(colour[channel]) * alpha;
+        pixel[channel] = ((under + over) / out).round().clamp(0.0, 255.0) as u8;
+    }
+    pixel[3] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
 /// How far `p` is from the segment `a`–`b`.
-fn distance_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+pub(crate) fn distance_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let length = dx * dx + dy * dy;
     let t = if length > 0.0 {
@@ -301,12 +332,13 @@ pub fn draw_polyline(image: &mut RgbaImage, line: &Polyline) {
     covered.sort_unstable();
     covered.dedup();
     let width = image.width as usize;
+    let colour = ink(line.colour, line.width);
     for index in covered {
         blend(
             image,
             (index % width) as u32,
             (index / width) as u32,
-            line.colour,
+            colour,
         );
     }
 }
@@ -400,6 +432,47 @@ pub fn draw_fill(image: &mut RgbaImage, fill: &FillSpans) {
     }
 }
 
+/// A filled, axis-aligned rectangle, in the image's pixels, such as one of
+/// the beam's-eye view's MLC leaves: a pixel is inside when its centre is,
+/// from `left` up to and not at `right`, and from `top` up to and not at
+/// `bottom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilledRect {
+    /// Its left edge.
+    pub left: f32,
+    /// Its top edge.
+    pub top: f32,
+    /// Its right edge.
+    pub right: f32,
+    /// Its bottom edge.
+    pub bottom: f32,
+    /// Its colour: red, green, blue, alpha.
+    pub colour: [u8; 4],
+}
+
+/// Fills `rect` over `image`, blending its colour by its alpha; the part
+/// outside the image, and a rectangle with an edge that is not a number, is
+/// left out.
+pub fn draw_rect(image: &mut RgbaImage, rect: &FilledRect) {
+    let edges = [rect.left, rect.top, rect.right, rect.bottom];
+    if edges.iter().any(|edge| !edge.is_finite()) {
+        return;
+    }
+    // Pixel x is inside when left <= x + 0.5 < right.
+    let first_x = (rect.left - 0.5).ceil().max(0.0);
+    let last_x = (rect.right - 0.5).ceil().min(image.width as f32);
+    let first_y = (rect.top - 0.5).ceil().max(0.0);
+    let last_y = (rect.bottom - 0.5).ceil().min(image.height as f32);
+    if first_x >= last_x || first_y >= last_y {
+        return;
+    }
+    for y in first_y as u32..last_y as u32 {
+        for x in first_x as u32..last_x as u32 {
+            blend(image, x, y, rect.colour);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +491,48 @@ mod tests {
     }
 
     const PINK: [u8; 4] = [0xDB, 0x8F, 0xDB, 255];
+
+    // Second review of PR 449: a view drawn coarse draws its lines at a
+    // quarter of a pixel, which used to be drawn a whole coarse pixel
+    // wide, four times their width once shown. Now such a line is drawn
+    // one pixel thick and a quarter as strong, as much colour as it lays
+    // at full size.
+    #[test]
+    fn a_line_thinner_than_a_pixel_is_drawn_one_pixel_thick_and_as_faint() {
+        assert_eq!(ink(PINK, 1.5), PINK);
+        assert_eq!(ink(PINK, 1.0), PINK);
+        assert_eq!(ink(PINK, 0.25), [0xDB, 0x8F, 0xDB, 64]);
+        assert_eq!(ink([255, 255, 255, 128], 0.5), [255, 255, 255, 64]);
+        assert_eq!(ink(PINK, -1.0)[3], 0);
+        assert_eq!(ink(PINK, f32::NAN), PINK);
+        let mut image = black(6, 6);
+        draw_polyline(
+            &mut image,
+            &Polyline {
+                points: vec![(0.0, 2.5), (6.0, 2.5)],
+                closed: false,
+                width: 0.25,
+                colour: [200, 200, 200, 255],
+            },
+        );
+        assert_eq!(pixel(&image, 3, 2), [50, 50, 50, 255]);
+        assert_eq!(pixel(&image, 3, 1), [0, 0, 0, 255]);
+        assert_eq!(pixel(&image, 3, 3), [0, 0, 0, 255]);
+        let mut image = black(6, 6);
+        draw_dashed_line(
+            &mut image,
+            &DashedLine {
+                axis: LineAxis::Vertical,
+                at: 2.5,
+                width: 0.25,
+                dash: 10.0,
+                gap: 0.0,
+                colour: [200, 200, 200, 255],
+            },
+        );
+        assert_eq!(pixel(&image, 2, 3), [50, 50, 50, 255]);
+        assert_eq!(pixel(&image, 1, 3), [0, 0, 0, 255]);
+    }
 
     #[test]
     fn a_dashed_line_alternates_dash_and_gap_from_the_edge() {
@@ -484,6 +599,34 @@ mod tests {
         );
         assert_eq!(pixel(&image, 0, 0), [100, 50, 0, 255]);
         assert_eq!(pixel(&image, 1, 1), [100, 50, 0, 255], "two pixels thick");
+    }
+
+    // The beam's-eye view's picture over its DRR (SE-79): over a clear
+    // pixel a translucent colour stays translucent, so the layer under it
+    // shows through; an opaque one is opaque, and a second layer adds.
+    #[test]
+    fn a_colour_over_a_clear_pixel_keeps_its_alpha() {
+        let mut image = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0; 8],
+        };
+        blend(&mut image, 0, 0, [200, 100, 0, 128]);
+        assert_eq!(pixel(&image, 0, 0), [200, 100, 0, 128]);
+        blend(&mut image, 1, 0, [10, 20, 30, 255]);
+        assert_eq!(pixel(&image, 1, 0), [10, 20, 30, 255]);
+        blend(&mut image, 0, 0, [0, 0, 200, 128]);
+        let twice = pixel(&image, 0, 0);
+        assert_eq!(twice[3], 192, "{twice:?}");
+        assert_eq!(twice[..3], [66, 33, 134], "{twice:?}");
+        // A clear colour changes nothing.
+        let mut clear = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+        };
+        blend(&mut clear, 0, 0, [255, 255, 255, 0]);
+        assert_eq!(pixel(&clear, 0, 0), [0, 0, 0, 0]);
     }
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -689,6 +832,57 @@ mod tests {
         assert!((0..6).all(|x| pixel(&image, x, 3) == red));
         assert!((0..6).all(|x| pixel(&image, x, 0) == grey));
         assert!((0..6).all(|x| pixel(&image, x, 5) == grey));
+    }
+
+    #[test]
+    fn a_filled_rect_covers_the_pixels_whose_centres_are_inside() {
+        let mut image = black(6, 5);
+        let blue = [0x4A, 0x6A, 0x86, 255];
+        // Columns 1 to 3 (centres 1.5 to 3.5 are in [1.2, 4.0)), rows 2
+        // and 3.
+        draw_rect(
+            &mut image,
+            &FilledRect {
+                left: 1.2,
+                top: 1.6,
+                right: 4.0,
+                bottom: 4.0,
+                colour: blue,
+            },
+        );
+        let inside: Vec<(u32, u32)> = (0..5)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .filter(|(x, y)| pixel(&image, *x, *y) == blue)
+            .collect();
+        assert_eq!(inside, [(1, 2), (2, 2), (3, 2), (1, 3), (2, 3), (3, 3)]);
+        // Off the image, empty, or not a number: nothing; half off: the
+        // part on it, blended by its alpha.
+        let before = image.clone();
+        for (left, right) in [(10.0, 20.0), (3.0, 3.0), (f32::NAN, 2.0)] {
+            draw_rect(
+                &mut image,
+                &FilledRect {
+                    left,
+                    top: 0.0,
+                    right,
+                    bottom: 5.0,
+                    colour: blue,
+                },
+            );
+        }
+        assert_eq!(image, before);
+        draw_rect(
+            &mut image,
+            &FilledRect {
+                left: -4.0,
+                top: -4.0,
+                right: 1.0,
+                bottom: 1.0,
+                colour: [255, 255, 255, 51],
+            },
+        );
+        assert_eq!(pixel(&image, 0, 0), [51, 51, 51, 255]);
+        assert_eq!(pixel(&image, 1, 1), [0, 0, 0, 255]);
     }
 
     #[test]

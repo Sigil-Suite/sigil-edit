@@ -53,24 +53,62 @@
 //!   volume, the dose at a point and on any plane, the levels in % of a
 //!   reference or Gy, the RELATIVE rule, the isodose lines, the colour
 //!   wash and the scale bar.
+//! - [`beam_geometry`]: a beam's source, central axis, isocentre and
+//!   beam's-eye axes in patient space (IEC 61217, LPS), from an RT Plan's
+//!   angles, at each control point (F15's shared helper).
+//! - [`beams`]: an RT Plan's beams on each 2D view (SE-75a): which show,
+//!   the beam and control point selected, and where each axis crosses or
+//!   lies in a view's plane, with its isocentre.
+//! - [`oblique`]: oblique reformats (11.3, SE-75): a view's plane tilted
+//!   to any angle, a beam's central axis, whether a plane contains it, and
+//!   the tilt that snaps a plane to it.
+//! - [`scene3d`]: the 3D view (11.4, 11.5, 11.7, 11.9, 11.10, SE-76): the
+//!   volume placed in patient coordinates with the current slice's plane,
+//!   the volume on a regular grid for the GPU and its slab (MIP, MinIP,
+//!   Average), structures as stacked contours and surfaces, the dose's
+//!   isodose surface, the plan's beams, the camera and the orientation
+//!   figure.
+//! - [`aperture`]: a beam's MLC leaves and the opening they leave within
+//!   its jaws at a control point (SE-78), the one aperture the beam's-eye
+//!   view and the 3D view's field outlines both draw.
+//! - [`bev`]: the beam's-eye view (11.12, SE-78): points and structures
+//!   projected from the beam's source onto the isocentre's plane, the
+//!   crosshair's ticks, the fit that stays while stepping, and its texts.
+//! - [`stepping`]: control-point stepping (11.11, SE-77): the selected
+//!   beam's previous and next control point, stopping at its first and
+//!   last, the stepper's label, and the gantry, jaws and MLC in force at
+//!   the control point shown.
+//! - [`drr`]: the beam's-eye view's DRR background (11.13, SE-79): the HU
+//!   presets and the side panel's controls, each pixel's ray from the
+//!   beam's source at the plan's Source-Axis Distance, the grey a ray's
+//!   weighed path gives, the redraw-rate readout, and why the DRR cannot
+//!   run.
 //!
 //! Nothing here changes a file.
 
+pub mod aperture;
+pub mod beam_geometry;
+pub mod beams;
+pub mod bev;
 pub mod contours;
 pub mod crosshair;
 pub mod cursor;
 pub mod dose;
+pub mod drr;
 pub mod frames;
 pub mod geometry;
 pub mod input;
 pub mod keymap;
 pub mod link;
 pub mod nm;
+pub mod oblique;
 pub mod overlay;
 pub mod reformat;
 pub mod sample;
+pub mod scene3d;
 pub mod series;
 pub mod shortcuts;
+pub mod stepping;
 pub mod units;
 pub mod view;
 pub mod viewer;

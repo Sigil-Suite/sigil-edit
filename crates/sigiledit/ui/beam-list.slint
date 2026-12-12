@@ -1,0 +1,182 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The beam list (SE-75a): the RT Plan's beams drawn on the chosen series, in
+// the menu each 2D view's toolbar opens with its *B* button. SE-75's Snap to
+// beam lists the same rows. On a `MenuCard`, in the themed colours, so it
+// reads in both themes.
+//
+// The first row, *Show beams*, shows or hides every beam in every view.
+// Under it, a row per beam: a checkbox that shows or hides that beam, its
+// name, cut with an ellipsis, and its gantry and couch angles at the
+// control point drawn, muted, in IBM Plex Mono. A click on the name selects
+// the beam, which the views then draw thicker over a white halo; a click on
+// the selected beam selects none. Every control takes a left click or a tap
+// alone. On a series of another Frame of Reference nothing takes clicks,
+// the rows are dimmed, and a note says why.
+
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { MenuRow } from "compliance-view.slint";
+import { CheckBox } from "find-view.slint";
+
+// One beam's row in the beam list.
+export struct BeamRow {
+    name: string,
+    // Its gantry and couch angles at the control point drawn, such as
+    // *G 90.0° T 0.0°*; empty when it has none.
+    angles: string,
+    // Whether it shows in the views.
+    visible: bool,
+    // Whether it is the beam selected.
+    selected: bool,
+}
+
+// A beam's row: the checkbox, then its name and angles, which select it.
+component BeamListRow inherits Rectangle {
+    in property <BeamRow> data;
+    in property <bool> enabled;
+
+    callback toggled();
+    callback chosen();
+
+    height: 28px;
+    background: root.data.selected ? Tokens.accentbg : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 16px;
+            accessible-role: checkbox;
+            accessible-label: "Show beam " + root.data.name;
+            accessible-checkable: true;
+            accessible-checked: root.data.visible;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.toggled();
+                }
+            }
+
+            CheckBox {
+                checked: root.data.visible;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            accessible-role: button;
+            accessible-label: "Select beam " + root.data.name;
+            accessible-value: root.data.angles;
+            accessible-checkable: true;
+            accessible-checked: root.data.selected;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.chosen();
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    text: root.data.name;
+                    color: Tokens.fg;
+                    font-weight: root.data.selected ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+
+                Text {
+                    text: root.data.angles;
+                    color: Tokens.muted;
+                    font-family: Tokens.mono-font;
+                    font-size: Tokens.small-size;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    root.chosen();
+                }
+            }
+        }
+    }
+}
+
+// The list: *Show beams*, the note on another Frame of Reference, and a row
+// per beam, which scrolls past eight.
+export component BeamList inherits VerticalLayout {
+    in property <[BeamRow]> beams;
+    // Whether beams show at all, and whether the list takes clicks.
+    in property <bool> shown;
+    in property <bool> enabled;
+
+    callback shown-toggled();
+    callback beam-toggled(int);
+    callback beam-chosen(int);
+
+    padding: 4px;
+    accessible-role: list;
+    accessible-label: "Beams";
+
+    MenuRow {
+        text: "Show beams";
+        checked: root.shown;
+        clickable: root.enabled;
+        activated => {
+            root.shown-toggled();
+        }
+    }
+
+    if !root.enabled: Text {
+        text: "Beams can't be drawn on this series: it has its own frame of reference.";
+        color: Tokens.muted;
+        font-size: Tokens.small-size;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-label: self.text;
+    }
+
+    Rectangle {
+        height: 1px;
+        background: Tokens.line;
+    }
+
+    ScrollView {
+        height: min(root.beams.length * 28px, 8 * 28px);
+
+        VerticalLayout {
+            for beam[index] in root.beams: BeamListRow {
+                data: beam;
+                enabled: root.enabled;
+                toggled => {
+                    root.beam-toggled(index);
+                }
+                chosen => {
+                    root.beam-chosen(index);
+                }
+            }
+        }
+    }
+}

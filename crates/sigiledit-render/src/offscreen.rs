@@ -144,6 +144,100 @@ impl SliceImage {
         }
     }
 
+    /// The slice `factor` times coarser, `ceil(width / factor)` ×
+    /// `ceil(height / factor)` values, for a draw at fewer pixels than the
+    /// slice has, as uploading it costs by its size. Each value stands for
+    /// an equal share of the slice across and down, so the coarse slice
+    /// spans the same source pixels as the slice, edges included, and is
+    /// the mean of the pixels whose centres are in its share, so fine
+    /// structure does not shimmer as the share moves; [`BLANK`] pixels are
+    /// left out of it, and a share of them alone is blank. `factor` 0 is
+    /// taken as 1. See [`SliceImage::decimated_view`] for the view to draw
+    /// it in.
+    pub fn decimated(&self, factor: u32) -> SliceImage {
+        let factor = factor.max(1);
+        let (width, height) = (self.width.div_ceil(factor), self.height.div_ceil(factor));
+        // The source pixels of coarse pixel `coarse`'s share, along one
+        // axis: never empty, as there are no more coarse pixels than
+        // source ones.
+        let share = |coarse: u32, coarse_size: u32, size: u32| {
+            let edge =
+                |at: u32| (u64::from(at) * u64::from(size) / u64::from(coarse_size)) as usize;
+            edge(coarse)..edge(coarse + 1).max(edge(coarse) + 1)
+        };
+        let columns: Vec<_> = (0..width).map(|x| share(x, width, self.width)).collect();
+        let rows: Vec<_> = (0..height).map(|y| share(y, height, self.height)).collect();
+        let stride = self.width as usize;
+        let samples = match &self.samples {
+            Samples::U16(values) => Samples::U16(
+                rows.iter()
+                    .flat_map(|rows| {
+                        columns.iter().map(move |columns| {
+                            let (mut sum, mut count) = (0u64, 0u64);
+                            for row in rows.clone() {
+                                for &value in &values
+                                    [row * stride + columns.start..row * stride + columns.end]
+                                {
+                                    sum += u64::from(value);
+                                    count += 1;
+                                }
+                            }
+                            ((sum + count / 2) / count) as u16
+                        })
+                    })
+                    .collect(),
+            ),
+            Samples::F32(values) => Samples::F32(
+                rows.iter()
+                    .flat_map(|rows| {
+                        columns.iter().map(move |columns| {
+                            let (mut sum, mut count) = (0f64, 0u32);
+                            for row in rows.clone() {
+                                for &value in &values
+                                    [row * stride + columns.start..row * stride + columns.end]
+                                {
+                                    if !is_blank(value) {
+                                        sum += f64::from(value);
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            if count == 0 {
+                                BLANK
+                            } else {
+                                (sum / f64::from(count)) as f32
+                            }
+                        })
+                    })
+                    .collect(),
+            ),
+        };
+        SliceImage {
+            width,
+            height,
+            samples,
+        }
+    }
+
+    /// For a coarse draw of the slice in `view`: the slice as coarse as
+    /// [`decimation`] lets it be, and the view that draws it over the same
+    /// output pixels as `view` draws the slice, its edges where the
+    /// slice's are, so that overlays drawn for `view` lie on it. None when
+    /// `view` draws at least one pixel per value already.
+    pub fn decimated_view(&self, view: &ViewParams) -> Option<(SliceImage, ViewParams)> {
+        let factor = decimation(view);
+        if factor <= 1 {
+            return None;
+        }
+        let coarse = self.decimated(factor);
+        let ratio = [
+            self.width as f32 / coarse.width as f32,
+            self.height as f32 / coarse.height as f32,
+        ];
+        let scale = [view.scale[0] * ratio[0], view.scale[1] * ratio[1]];
+        Some((coarse, ViewParams { scale, ..*view }))
+    }
+
     /// Why it cannot be drawn, if it cannot.
     fn check(&self) -> Result<(), RenderError> {
         if self.width == 0 || self.height == 0 {
@@ -352,6 +446,23 @@ pub struct ViewParams {
     pub invert: bool,
 }
 
+/// The [`SliceImage::decimated`] factor a coarse draw of `view` can take
+/// without drawing fewer values than pixels: how many slice pixels one
+/// output pixel spans along the axis it spans fewer, at least 1.
+pub fn decimation(view: &ViewParams) -> u32 {
+    if !view
+        .scale
+        .iter()
+        .all(|scale| scale.is_finite() && *scale > 0.0)
+    {
+        return 1;
+    }
+    let finest = view.scale[0].max(view.scale[1]);
+    // A little over, so that a third, which 32 bits keep a hair over a
+    // third, still gives 3.
+    ((1.0 / finest + 1e-3).floor() as u32).max(1)
+}
+
 /// Where the centre of the output pixel at `x`, `y` falls in `view` on a
 /// slice of `width` × `height`, in slice pixels (pixel `c` covering `c` to
 /// `c + 1`), or `None` outside the slice, which is drawn black. The value
@@ -438,13 +549,19 @@ impl RendererOptions {
     }
 }
 
-/// A wgpu device and the pipeline that draws slices.
+/// A wgpu device, the pipeline that draws slices, the 3D view's slab
+/// pipeline ([`crate::scene3d`]) and the beam's-eye view's DRR pipeline
+/// ([`crate::drr`]).
 pub struct Renderer {
     adapter: AdapterCandidate,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    pub(crate) slab_pipeline: wgpu::RenderPipeline,
+    pub(crate) slab_layout: wgpu::BindGroupLayout,
+    pub(crate) drr_pipeline: wgpu::RenderPipeline,
+    pub(crate) drr_layout: wgpu::BindGroupLayout,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -480,6 +597,30 @@ impl Renderer {
             }
         }
         Err(last_error)
+    }
+
+    /// The Direct3D 12 adapter of a GPU, if one is offered: what the app's
+    /// window asks Skia to draw with on Windows (story 892). The software
+    /// adapter, WARP, does not count, and none counts if wgpu does not
+    /// answer within the desktop's deadline.
+    #[cfg(windows)]
+    pub fn direct3d_12_gpu() -> Option<AdapterCandidate> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapters = crate::block_on_until(
+            instance.enumerate_adapters(wgpu::Backends::DX12),
+            crate::DEADLINE,
+        )
+        .ok()?;
+        let candidates: Vec<_> = adapters
+            .iter()
+            .map(|adapter| AdapterCandidate::from_info(&adapter.get_info()))
+            .collect();
+        match crate::adapter::select_adapter(&candidates, AdapterPreference::Gpu) {
+            crate::adapter::Selection::Gpu(index) => candidates.into_iter().nth(index),
+            _ => None,
+        }
     }
 
     /// The adapters to try, best first.
@@ -539,8 +680,15 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("sigiledit-render"),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits {
+                    // The 3D view's volume texture (SE-76): as large as the
+                    // adapter takes, up to WebGPU's default.
+                    max_texture_dimension_3d: adapter
+                        .limits()
+                        .max_texture_dimension_3d
+                        .min(crate::scene3d::TEXTURE_3D_LIMIT),
+                    ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+                },
                 ..wgpu::DeviceDescriptor::default()
             })
             .await
@@ -608,12 +756,23 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let (slab_pipeline, slab_layout) = crate::scene3d::slab_pipeline(&device, OUTPUT_FORMAT);
+        let (drr_pipeline, drr_layout) = crate::scene3d::volume_pipeline(
+            &device,
+            OUTPUT_FORMAT,
+            "drr",
+            concat!(include_str!("volume_sample.wgsl"), include_str!("drr.wgsl")),
+        );
         Ok(Renderer {
             adapter: AdapterCandidate::from_info(&info),
             device,
             queue,
             pipeline,
             layout,
+            slab_pipeline,
+            slab_layout,
+            drr_pipeline,
+            drr_layout,
         })
     }
 
@@ -724,7 +883,17 @@ impl Renderer {
         if let Some(error) = out_of_memory.or(invalid) {
             return Err(RenderError::Render(error.to_string()));
         }
+        self.read_back(buffer, width, height).await
+    }
 
+    /// The pixels of `buffer`, a readback of `width` × `height` RGBA pixels
+    /// in padded rows, once the device has written them.
+    pub(crate) async fn read_back(
+        &self,
+        buffer: wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) -> Result<RgbaImage, RenderError> {
         let padded_row = padded_bytes_per_row(width);
         let (sender, receiver) = oneshot();
         buffer
@@ -852,6 +1021,20 @@ impl Renderer {
             ],
         });
 
+        self.encode_pass(&self.pipeline, &bind_group, width, height)
+    }
+
+    /// Records and submits one full-screen pass of `pipeline` with
+    /// `bind_group` into an RGBA8 target of `width` × `height`, cleared to
+    /// transparent black, and its copy into a readback buffer; gives the
+    /// buffer.
+    pub(crate) fn encode_pass(
+        &self,
+        pipeline: &wgpu::RenderPipeline,
+        bind_group: &wgpu::BindGroup,
+        width: u32,
+        height: u32,
+    ) -> wgpu::Buffer {
         let extent = wgpu::Extent3d {
             width,
             height,
@@ -889,7 +1072,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -898,8 +1081,8 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         encoder.copy_texture_to_buffer(
@@ -977,6 +1160,144 @@ mod tests {
         center: 40.0,
         width: 400.0,
     };
+
+    fn ramp(width: u32, height: u32) -> SliceImage {
+        SliceImage {
+            width,
+            height,
+            samples: Samples::F32((0..width * height).map(|i| i as f32).collect()),
+        }
+    }
+
+    fn view_at(scale: [f32; 2]) -> ViewParams {
+        ViewParams {
+            scale,
+            pan: [0.0, 0.0],
+            colormap: Colormap::Gray,
+            invert: false,
+        }
+    }
+
+    // Story 937: a coarse draw uploads a slice a quarter as wide, one value
+    // of each block, the one nearest the block's middle.
+    #[test]
+    fn a_decimated_slice_is_the_mean_of_each_block() {
+        let coarse = ramp(8, 4).decimated(4);
+        assert_eq!((coarse.width, coarse.height), (2, 1));
+        // Rows of 8: the first block is columns 0 to 3 of rows 0 to 3,
+        // whose mean is 13.5; the second, 4 to 7, 17.5.
+        assert_eq!(coarse.samples, Samples::F32(vec![13.5, 17.5]));
+    }
+
+    // Second review of PR 449: blank pixels are left out of the mean, and a
+    // block of them alone stays blank.
+    #[test]
+    fn blank_pixels_are_left_out_of_the_mean() {
+        let mut values = vec![BLANK; 8];
+        values[1] = 10.0;
+        values[4] = 20.0;
+        let slice = SliceImage {
+            width: 4,
+            height: 2,
+            samples: Samples::F32(values),
+        };
+        assert_eq!(slice.decimated(2).samples, Samples::F32(vec![15.0, BLANK]));
+    }
+
+    // Second review of PR 449: a slice that is not a multiple of the
+    // factor is shared out equally, 5 pixels as two shares, of the pixels
+    // whose centres are in 0 to 2.5 and 2.5 to 5: columns and rows 0 to 1,
+    // and 2 to 4. So the coarse slice ends where the slice does.
+    #[test]
+    fn a_slice_not_a_multiple_of_the_factor_is_shared_out_equally() {
+        let coarse = ramp(5, 5).decimated(4);
+        assert_eq!((coarse.width, coarse.height), (2, 2));
+        // Rows of 5: (0+1+5+6)/4, (2+3+4+7+8+9)/6, and so on.
+        assert_eq!(coarse.samples, Samples::F32(vec![3.0, 5.5, 15.5, 18.0]));
+        let u16s = SliceImage {
+            width: 3,
+            height: 1,
+            samples: Samples::U16(vec![1, 2, 4]),
+        };
+        // Shares of 1.5: column 0, then 1 and 2, whose mean 3 is kept.
+        assert_eq!(u16s.decimated(2).samples, Samples::U16(vec![1, 3]));
+    }
+
+    #[test]
+    fn a_factor_of_one_or_none_keeps_the_slice() {
+        assert_eq!(ramp(3, 2).decimated(1), ramp(3, 2));
+        assert_eq!(ramp(3, 2).decimated(0), ramp(3, 2));
+    }
+
+    // As many values as pixels, by the axis drawn finer: a slice drawn at
+    // a quarter of a pixel across and a third down keeps every third.
+    #[test]
+    fn the_decimation_keeps_a_value_for_each_pixel_drawn() {
+        assert_eq!(decimation(&view_at([0.25, 1.0 / 3.0])), 3);
+        assert_eq!(decimation(&view_at([0.26, 0.26])), 3);
+        assert_eq!(decimation(&view_at([0.25, 0.25])), 4);
+        assert_eq!(decimation(&view_at([1.0, 0.1])), 1);
+        assert_eq!(decimation(&view_at([4.0, 4.0])), 1);
+        assert_eq!(decimation(&view_at([f32::NAN, 0.5])), 1);
+    }
+
+    // Second review of PR 449: the coarse slice is drawn over the same
+    // output pixels as the slice, its right and bottom edges where the
+    // slice's are, whether or not the slice is a multiple of the factor,
+    // so that overlays, drawn from the slice's geometry, lie on it.
+    #[test]
+    fn the_decimated_view_draws_the_coarse_slice_edge_to_edge_over_the_slice() {
+        for (width, height) in [(64, 64), (65, 63), (510, 300)] {
+            let slice = ramp(width, height);
+            let view = ViewParams {
+                pan: [3.0, -5.0],
+                ..view_at([0.25, 0.3])
+            };
+            let (coarse, coarse_view) = slice.decimated_view(&view).expect("coarser");
+            for axis in 0..2 {
+                let (size, coarse_size) = [(width, coarse.width), (height, coarse.height)][axis];
+                let edge = view.pan[axis] + size as f32 * view.scale[axis];
+                let coarse_edge =
+                    coarse_view.pan[axis] + coarse_size as f32 * coarse_view.scale[axis];
+                assert!(
+                    (edge - coarse_edge).abs() < 1e-3,
+                    "{width} × {height}, axis {axis}: {coarse_edge}, not {edge}"
+                );
+            }
+        }
+    }
+
+    // Each output pixel of the coarse draw shows the value of the share
+    // holding the slice pixel the full draw shows there.
+    #[test]
+    fn the_decimated_view_shows_at_each_pixel_the_share_holding_the_slices() {
+        let slice = ramp(65, 63);
+        let view = ViewParams {
+            pan: [3.0, -5.0],
+            ..view_at([0.25, 0.25])
+        };
+        let (coarse, coarse_view) = slice.decimated_view(&view).expect("coarser");
+        assert_eq!((coarse.width, coarse.height), (17, 16));
+        for (x, y) in [(3u32, 0u32), (5, 7), (14, 9), (18, 9)] {
+            let (cx, cy) = view_to_texel(x, y, &coarse_view, coarse.width, coarse.height)
+                .expect("on the coarse slice");
+            let (sx, sy) =
+                view_to_texel(x, y, &view, slice.width, slice.height).expect("on the slice");
+            assert_eq!(
+                (cx, cy),
+                (
+                    sx * coarse.width / slice.width,
+                    sy * coarse.height / slice.height
+                ),
+                "at {x}, {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_view_with_a_pixel_per_value_is_not_decimated() {
+        assert!(ramp(8, 8).decimated_view(&view_at([0.6, 2.0])).is_none());
+    }
 
     #[test]
     fn window_level_maps_the_window_linearly_from_black_to_white() {
@@ -1263,6 +1584,56 @@ mod tests {
         let (sender, receiver) = oneshot();
         sender.send(7);
         assert_eq!(crate::block_on_until(receiver, crate::DEADLINE), Ok(7));
+    }
+
+    /// A future that counts its polls, and is ready once `ready` is set.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Counted {
+        polls: Arc<std::sync::atomic::AtomicU32>,
+        ready: Arc<Mutex<OneshotState<()>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Future for Counted {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Pin::new(&mut Receiver(self.ready.clone())).poll(cx)
+        }
+    }
+
+    // Second review of PR 449: blocking on a device's answer sleeps until
+    // the answer wakes it, rather than polling in a loop; a future that
+    // never wakes it is polled every REPOLL, not thousands of times.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn blocking_on_a_future_sleeps_until_it_is_woken() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let polls = Arc::new(AtomicU32::new(0));
+        let (sender, receiver) = oneshot::<()>();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            sender.send(());
+        });
+        let future = Counted {
+            polls: polls.clone(),
+            ready: receiver.0,
+        };
+        assert_eq!(crate::block_on_until(future, crate::DEADLINE), Ok(()));
+        answer.join().expect("the answer is sent");
+        // Once, then every 10 ms at most until woken at 100 ms.
+        let woken = polls.load(Ordering::SeqCst);
+        assert!((2..=13).contains(&woken), "{woken} polls");
+        polls.store(0, Ordering::SeqCst);
+        let never = Counted {
+            polls: polls.clone(),
+            ready: oneshot::<()>().1.0,
+        };
+        let deadline = std::time::Duration::from_millis(50);
+        assert!(crate::block_on_until(never, deadline).is_err());
+        let polled = polls.load(Ordering::SeqCst);
+        assert!((2..=7).contains(&polled), "{polled} polls");
     }
 
     // PR 411's review: a device that never answers fails the call once the

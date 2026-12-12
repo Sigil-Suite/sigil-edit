@@ -8,7 +8,7 @@
 //! NOT RUN for the nightly run's report (`gate.rs`, `tools/gate-report`)
 //! before it asserts.
 //!
-//! The gate's four measurements:
+//! The gate's measurements:
 //!
 //! 1. Every file of the test corpus (the synthetic corpus and
 //!    `corpus/third-party`), opened and written without edits, is
@@ -26,6 +26,11 @@
 //!    forced: on a pipeline agent, the stand-in for a hospital PC over
 //!    remote desktop. macOS has no software adapter (Metal has none), and
 //!    the remote-desktop target is a Windows PC, so it is NOT RUN there.
+//! 5. The beam's-eye view's DRR background (11.13, SE-79) redraws while the
+//!    arc is stepped for 10 s over the pilot CT: measured and reported,
+//!    with no minimum, as its target is still open. Like the reformats'
+//!    frame rate it needs a GPU outside the pipeline: elsewhere it is NOT
+//!    RUN, and the owner measures it by hand on the reference GPU.
 //!
 //! Beside them, three figures the owner asked for with the speed fixes are
 //! reported and never fail the run: a reformat drag step, a tag edit with a
@@ -57,7 +62,7 @@ use crate::gate::{
 /// The note of the software-adapter test on a pipeline agent.
 const STAND_IN: &str = "ran on a CI runner as a stand-in for a remote-desktop session";
 
-/// The frame rate's measurement window.
+/// The frame rates' measurement window: the reformats' and the DRR's.
 const DRAG_SECONDS: f64 = 10.0;
 
 /// The pointer events a second the frame-rate test gives, as a mouse does.
@@ -362,6 +367,106 @@ fn e2e_gate_reformats_stay_at_30_fps() {
     let measurement = measurement.judged(fps, fps >= 30.0).with_note(&format!(
         "{frames} frames in {elapsed:.1} s, {step} pointer moves at {POINTER_HZ} Hz; \
          the app's own draw path, headless"
+    ));
+    record_and_check(&measurement);
+}
+
+// Requirement 11.13 (SE-79): the DRR background's redraw rate, about 10 a
+// second hoped for on a mid-range GPU but not yet a limit. The arc's
+// control points are stepped through and back over the pilot CT for 10 s,
+// the beam's-eye view drawn with the DRR on at each, and every DRR the
+// renderer draws is counted: reported, with no minimum. On a software
+// adapter or none, or in the pipeline, it is NOT RUN, as the reformats'
+// frame rate is, unless `SIGILEDIT_GATE_REQUIRE_GPU=1`.
+#[test]
+#[ignore = "e2e"]
+fn e2e_gate_drr_frame_rate() {
+    let measurement = Measurement::of_gate(&gate_report::DRR_FRAME_RATE);
+    let require_gpu = std::env::var(gate_report::REQUIRE_GPU_ENV).is_ok_and(|v| v == "1");
+    if let Some(not_run) = timing_not_run(&measurement, timing_valid()) {
+        record(&not_run);
+        assert!(!require_gpu, "{}", not_run.note);
+        return;
+    }
+    let gpu = Renderer::new(RendererOptions::default())
+        .ok()
+        .map(|renderer| {
+            let adapter = renderer.adapter().clone();
+            (
+                adapter_text(&adapter.name, adapter.kind),
+                renderer.is_software(),
+            )
+        });
+    let in_pipeline = measurement.ci.is_some();
+    let failed_without_gpu = |not_run: Measurement| {
+        if require_gpu {
+            Measurement {
+                state: State::Fail,
+                ..not_run
+            }
+        } else {
+            not_run
+        }
+    };
+    let measurement = match gpu {
+        Some((name, false)) if require_gpu || !in_pipeline => measurement.on_adapter(&name),
+        Some((name, false)) => {
+            // A pipeline agent's GPU, if it has one, is not the reference.
+            let not_run = measurement
+                .on_adapter(&name)
+                .not_run("no GPU runner: a pipeline agent is not the reference GPU");
+            return record(&not_run);
+        }
+        Some((name, true)) => {
+            let not_run = measurement.on_adapter(&name).not_run("no GPU runner");
+            return record_and_check(&failed_without_gpu(not_run));
+        }
+        None => {
+            let not_run = measurement.not_run("no GPU runner: no adapter");
+            return record_and_check(&failed_without_gpu(not_run));
+        }
+    };
+
+    let dir = TempDir::new("drr-frame-rate");
+    test_corpus::write_files(
+        test_corpus::bev_session_of(DEFAULT_SEED, &SessionSpec::PILOT_CT),
+        &dir.0,
+    )
+    .expect("the pilot CT and its arc are written");
+    let session = open_window();
+    session.open_paths(vec![dir.0.clone()]);
+    let window = session.window();
+    window.invoke_open_beams_eye();
+    window.invoke_bev_choose_beam(2);
+    window.invoke_bev_drr_show(true);
+    let view = window.get_bev();
+    if !view.drr_shown {
+        let failed = measurement
+            .judged(0.0, false)
+            .with_note(&format!("the DRR was not drawn: {}", view.drr_reason));
+        return record_and_check(&failed);
+    }
+    let adapter = session.graphics_adapter().expect("the app renders");
+    assert_ne!(adapter.kind, AdapterKind::Software, "the app chose the GPU");
+    let renders_before = session.drr_renders();
+    let start = Instant::now();
+    let mut forward = true;
+    let mut steps = 0u32;
+    while start.elapsed().as_secs_f64() < DRAG_SECONDS {
+        let view = window.get_bev();
+        if (forward && !view.can_next) || (!forward && !view.can_previous) {
+            forward = !forward;
+        }
+        window.invoke_bev_step(forward);
+        steps += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let renders = session.drr_renders() - renders_before;
+    let fps = renders as f64 / elapsed;
+    let measurement = measurement.judged(fps, true).with_note(&format!(
+        "{renders} DRRs in {elapsed:.1} s, {steps} control-point steps, the header reading \"{}\"; \
+         the app's whole redraw path, headless",
+        window.get_bev().drr_rate
     ));
     record_and_check(&measurement);
 }

@@ -242,7 +242,14 @@ fn the_compliance_report_lists_each_rule_per_file() {
         assert!(row.has_link, "{}", row.accessible);
         let section = row.section.to_string();
         if row.origin == "DICOM" {
-            assert!(section.starts_with("PS3.3 "), "{section}");
+            // A VR rule cites PS3.5, and one of the File Meta Information's
+            // VM rules PS3.10.
+            assert!(
+                ["PS3.3 ", "PS3.5 ", "PS3.10 "]
+                    .iter()
+                    .any(|part| section.starts_with(part)),
+                "{section}"
+            );
         } else {
             assert!(section.starts_with("IHE-RO BRTO-II"), "{section}");
         }
@@ -251,7 +258,7 @@ fn the_compliance_report_lists_each_rule_per_file() {
         assert!(!row.object.is_empty());
     }
     for row in &report.rows {
-        assert!(row.rule.url.starts_with("https://"), "{}", row.rule.url);
+        assert!(row.url().starts_with("https://"), "{}", row.url());
     }
 
     // The summary's counts are the rows'.

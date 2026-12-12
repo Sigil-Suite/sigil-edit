@@ -35,6 +35,12 @@
 //! bank A first and then bank B. Where one control point has several items
 //! of one kind, the first is taken.
 //!
+//! The MLC's layout comes from the beam's Beam Limiting Device Sequence
+//! (300A,00B6) ([`Beam::mlc`], SE-78): the first item whose RT Beam
+//! Limiting Device Type is `MLCX` or `MLCY`, with its Leaf Position
+//! Boundaries (300A,00BE), when they are numbers, at least two, and in
+//! ascending order.
+//!
 //! Cumulative MU is Cumulative Meterset Weight (300A,0134) ÷ Final
 //! Cumulative Meterset Weight (300A,010E) × Beam Meterset, and `None` when
 //! any of them is missing or not a number, or the final weight is 0.
@@ -61,6 +67,8 @@ const REFERENCED_BEAM_NUMBER: u32 = 0x300C_0006;
 const BEAM_METERSET: u32 = 0x300A_0086;
 /// (300A,00B0) Beam Sequence.
 const BEAM_SEQUENCE: u32 = 0x300A_00B0;
+/// (300A,00B4) Source-Axis Distance.
+const SOURCE_AXIS_DISTANCE: u32 = 0x300A_00B4;
 /// (300A,00C0) Beam Number.
 const BEAM_NUMBER: u32 = 0x300A_00C0;
 /// (300A,00C2) Beam Name.
@@ -75,6 +83,10 @@ const FINAL_WEIGHT: u32 = 0x300A_010E;
 const CONTROL_POINTS: u32 = 0x300A_0111;
 /// (300A,0112) Control Point Index.
 const CONTROL_POINT_INDEX: u32 = 0x300A_0112;
+/// (300A,00B6) Beam Limiting Device Sequence.
+const DEVICE_SEQUENCE: u32 = 0x300A_00B6;
+/// (300A,00BE) Leaf Position Boundaries.
+const LEAF_BOUNDARIES: u32 = 0x300A_00BE;
 /// (300A,011A) Beam Limiting Device Position Sequence.
 const DEVICE_POSITIONS: u32 = 0x300A_011A;
 /// (300A,00B8) RT Beam Limiting Device Type.
@@ -185,7 +197,7 @@ impl<T> Held<T> {
 impl<T: Clone> Held<T> {
     /// What one control point shows: its own value, or `last`, the value in
     /// force before it, as inherited.
-    fn from(own: Option<T>, last: &Option<T>) -> Self {
+    pub(crate) fn from(own: Option<T>, last: &Option<T>) -> Self {
         match (own, last) {
             (Some(value), _) => Held::Own(value),
             (None, Some(value)) => Held::Inherited(value.clone()),
@@ -209,6 +221,9 @@ pub struct ControlPoint {
     /// The meterset delivered up to this control point, in MU: see the
     /// module documentation.
     pub cumulative_mu: Option<f64>,
+    /// Cumulative Meterset Weight (300A,0134), as the control point holds
+    /// it; `None` when absent or not a number.
+    pub cumulative_weight: Option<f64>,
     /// The jaws X1, X2, Y1 and Y2, in mm.
     pub jaws: [Held<f64>; 4],
     /// The MLC's leaf positions, in mm: bank A, then bank B.
@@ -233,6 +248,9 @@ pub struct Beam {
     /// is this beam's number; the first such item. `None` when there is
     /// none, or its value is not a number.
     pub meterset: Option<f64>,
+    /// Source-Axis Distance (300A,00B4), in mm; `None` when absent or not
+    /// a number.
+    pub sad: Option<f64>,
     /// Gantry Rotation Direction (300A,011F) of its first control point,
     /// without padding: `CW`, `CC` or `NONE`; `None` when absent or empty,
     /// or when the beam has no control point.
@@ -241,6 +259,29 @@ pub struct Beam {
     pub control_points: Vec<ControlPoint>,
     /// Its item of the Beam Sequence (300A,00B0).
     pub path: NodePath,
+    /// Its MLC, as its Beam Limiting Device Sequence describes it; `None`
+    /// when it lists none (SE-78).
+    pub mlc: Option<MlcDevice>,
+}
+
+/// Which way an MLC's leaves move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlcKind {
+    /// `MLCX`: along the beam limiting device's X.
+    X,
+    /// `MLCY`: along its Y.
+    Y,
+}
+
+/// A beam's MLC, from its Beam Limiting Device Sequence (300A,00B6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MlcDevice {
+    /// Which way its leaves move.
+    pub kind: MlcKind,
+    /// Its Leaf Position Boundaries (300A,00BE), in mm at the isocentre's
+    /// plane, one more than its leaf pairs, ascending; `None` when absent,
+    /// fewer than two, not numbers or not ascending.
+    pub boundaries: Option<Vec<f64>>,
 }
 
 impl Beam {
@@ -316,12 +357,14 @@ pub fn beams(file: &DicomFile) -> BeamPlan {
                 .filter(|direction| !direction.is_empty());
             let control_points = control_points(data_set, &path, meterset);
             Beam {
+                mlc: mlc_device(data_set),
                 rotation,
                 name: text_value(data_set, BEAM_NAME, &charset),
                 beam_type: text_value(data_set, BEAM_TYPE, &charset),
                 radiation_type: text_value(data_set, RADIATION_TYPE, &charset),
                 number,
                 meterset,
+                sad: number_of(data_set, SOURCE_AXIS_DISTANCE),
                 control_points,
                 path,
             }
@@ -371,6 +414,23 @@ pub(super) fn parse(text: &str) -> Option<f64> {
 /// The first value of `tag` of `data_set` as a number.
 fn number_of(data_set: &DataSet, tag: u32) -> Option<f64> {
     parse(&plain(data_set, tag)?)
+}
+
+/// The MLC of the beam item `beam`: see the module documentation.
+fn mlc_device(beam: &DataSet) -> Option<MlcDevice> {
+    items_of(beam, DEVICE_SEQUENCE).iter().find_map(|item| {
+        let kind = match plain(&item.data_set, DEVICE_TYPE)?.as_str() {
+            "MLCX" => MlcKind::X,
+            "MLCY" => MlcKind::Y,
+            _ => return None,
+        };
+        let boundaries = values(&item.data_set, LEAF_BOUNDARIES)
+            .and_then(|values| values.iter().map(|value| parse(value)).collect())
+            .filter(|bounds: &Vec<f64>| {
+                bounds.len() >= 2 && bounds.windows(2).all(|pair| pair[0] < pair[1])
+            });
+        Some(MlcDevice { kind, boundaries })
+    })
 }
 
 /// What one control point holds of each beam-limiting device: X jaws, Y
@@ -463,11 +523,8 @@ fn control_points(beam: &DataSet, path: &NodePath, meterset: Option<f64>) -> Vec
         if devices.mlc.is_some() {
             mlc = devices.mlc;
         }
-        let cumulative_mu = match (
-            number_of(data_set, CUMULATIVE_WEIGHT),
-            final_weight,
-            meterset,
-        ) {
+        let cumulative_weight = number_of(data_set, CUMULATIVE_WEIGHT);
+        let cumulative_mu = match (cumulative_weight, final_weight, meterset) {
             (Some(weight), Some(total), Some(meterset)) => Some(weight / total * meterset),
             _ => None,
         };
@@ -477,6 +534,7 @@ fn control_points(beam: &DataSet, path: &NodePath, meterset: Option<f64>) -> Vec
             collimator: collimator_held,
             couch: couch_held,
             cumulative_mu,
+            cumulative_weight,
             jaws: jaws_held,
             mlc: mlc_held,
             path,
@@ -629,9 +687,14 @@ mod tests {
             sq(
                 BEAM_SEQUENCE,
                 vec![
-                    beam("1", "ARC1", vec![], vec![point(0, vec![])]),
+                    beam(
+                        "1",
+                        "ARC1",
+                        vec![ds(SOURCE_AXIS_DISTANCE, "1000")],
+                        vec![point(0, vec![])],
+                    ),
                     beam("2", "NOMU", vec![], vec![]),
-                    beam("3", "BAD", vec![], vec![]),
+                    beam("3", "BAD", vec![ds(SOURCE_AXIS_DISTANCE, "far")], vec![]),
                 ],
             ),
         ]);
@@ -647,6 +710,8 @@ mod tests {
         // "01" is beam 1.
         assert_eq!(first.meterset, Some(250.0));
         assert_eq!(first.control_points.len(), 1);
+        assert_eq!(first.sad, Some(1000.0));
+        assert_eq!(third.sad, None, "not a number");
         // No Referenced Beam item for beam 2; beam 3's is not a number.
         assert_eq!(second.meterset, None);
         assert_eq!(third.meterset, None);
@@ -778,6 +843,76 @@ mod tests {
         // A position that is not a number: the device is not held.
         let beam = one_beam(vec![point(0, vec![positions(vec![device("X", "-1\\a")])])]);
         assert_eq!(beam.control_points[0].jaws[0], Held::Absent);
+    }
+
+    /// The MLC of a beam whose Beam Limiting Device Sequence holds `items`.
+    fn mlc_of(items: Vec<Vec<Element>>) -> Option<MlcDevice> {
+        let file = plan(vec![sq(
+            BEAM_SEQUENCE,
+            vec![beam("1", "B", vec![sq(DEVICE_SEQUENCE, items)], vec![])],
+        )]);
+        beams(&file).beams.remove(0).mlc
+    }
+
+    fn layout(kind: &str, boundaries: Option<&str>) -> Vec<Element> {
+        let mut kind = kind.as_bytes().to_vec();
+        if kind.len() % 2 == 1 {
+            kind.push(b' ');
+        }
+        let mut item = vec![text(DEVICE_TYPE, b"CS", &kind)];
+        if let Some(value) = boundaries {
+            item.push(ds(LEAF_BOUNDARIES, value));
+        }
+        item
+    }
+
+    // SE-78: the MLC's type and leaf boundaries, which the beam's-eye view
+    // and the 3D field outline need.
+    #[test]
+    fn the_mlc_layout_comes_from_the_beam_limiting_device_sequence() {
+        assert_eq!(
+            mlc_of(vec![
+                layout("ASYMX", None),
+                layout("MLCX", Some("-20\\-10\\0\\10\\20")),
+            ]),
+            Some(MlcDevice {
+                kind: MlcKind::X,
+                boundaries: Some(vec![-20.0, -10.0, 0.0, 10.0, 20.0]),
+            })
+        );
+        assert_eq!(
+            mlc_of(vec![layout("MLCY", Some("-5\\5"))]).map(|mlc| mlc.kind),
+            Some(MlcKind::Y)
+        );
+        // No boundaries, too few, not numbers or not ascending: none.
+        for bad in [None, Some("5"), Some("-5\\x"), Some("5\\-5")] {
+            assert_eq!(
+                mlc_of(vec![layout("MLCX", bad)]),
+                Some(MlcDevice {
+                    kind: MlcKind::X,
+                    boundaries: None,
+                }),
+                "{bad:?}"
+            );
+        }
+        // Jaws only, or no sequence: no MLC.
+        assert_eq!(mlc_of(vec![layout("X", None), layout("Y", None)]), None);
+        assert_eq!(one_beam(vec![]).mlc, None);
+    }
+
+    #[test]
+    fn each_control_point_keeps_its_own_cumulative_weight() {
+        let beam = one_beam(vec![
+            point(0, vec![ds(CUMULATIVE_WEIGHT, "0")]),
+            point(1, vec![ds(CUMULATIVE_WEIGHT, "0.25")]),
+            point(2, vec![]),
+        ]);
+        let weights: Vec<_> = beam
+            .control_points
+            .iter()
+            .map(|p| p.cumulative_weight)
+            .collect();
+        assert_eq!(weights, [Some(0.0), Some(0.25), None]);
     }
 
     fn mu(final_weight: Option<&str>, weight: Option<&str>, meterset: Option<&str>) -> Option<f64> {

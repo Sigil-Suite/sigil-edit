@@ -239,6 +239,118 @@ pub fn dose_session(seed: u64, dose: AnalyticDose) -> Vec<CorpusFile> {
         .collect()
 }
 
+/// The beam [`scene3d_session`] adds to [`DOSE_PLAN`].
+pub const SCENE3D_BEAM: &str = "G40C30T10";
+
+/// Its Gantry Angle (300A,011E), Beam Limiting Device Angle (300A,0120)
+/// and Patient Support Angle (300A,0122), in degrees.
+pub const SCENE3D_ANGLES: [f64; 3] = [40.0, 30.0, 10.0];
+
+/// Its Isocenter Position (300A,012C), in mm: the planning CT's middle
+/// slice, at its centre.
+pub const SCENE3D_ISOCENTRE: [f64; 3] = [0.0, 0.0, 2.0];
+
+/// Its jaws, X1, X2, Y1 and Y2, in mm at the isocentre's plane.
+pub const SCENE3D_JAWS: [f64; 4] = [-4.0, 4.0, -3.0, 5.0];
+
+/// The planning CT's stored value on row `row` in [`scene3d_session`]: a
+/// ramp down the rows (Anterior to Posterior), so a ray from the front
+/// meets values that differ and MIP, MinIP and Average, and a thinner
+/// slab, each draw differently.
+pub fn scene3d_ct_value(row: u16) -> u16 {
+    1000 + 16 * row
+}
+
+/// [`dose_session`] with the gradient dose ([`AnalyticDose::Gradient`]),
+/// for the 3D view (11.4 to 11.10): its plan ([`DOSE_PLAN`]) given a third
+/// static photon beam, [`SCENE3D_BEAM`], at its first control point, of
+/// two, the angles [`SCENE3D_ANGLES`], the Isocenter Position
+/// [`SCENE3D_ISOCENTRE`] and the X and Y jaws [`SCENE3D_JAWS`]; and the
+/// planning CT's pixels a ramp down each slice's rows
+/// ([`scene3d_ct_value`]) in place of a constant. Its other files are
+/// [`dose_session`]'s.
+pub fn scene3d_session(seed: u64) -> Vec<CorpusFile> {
+    let [gantry, collimator, couch] = SCENE3D_ANGLES;
+    let [x, y, z] = SCENE3D_ISOCENTRE;
+    let [x1, x2, y1, y2] = SCENE3D_JAWS;
+    let beam = vec![
+        t(0x300A_00C0, "IS", "3"),
+        t(0x300A_00C2, "LO", SCENE3D_BEAM),
+        t(0x300A_00C4, "CS", "STATIC"),
+        t(0x300A_00C6, "CS", "PHOTON"),
+        t(0x300A_0110, "IS", "2"),
+        seq(
+            0x300A_0111,
+            vec![
+                vec![
+                    t(0x300A_0112, "IS", "0"),
+                    seq(
+                        0x300A_011A,
+                        vec![
+                            vec![
+                                t(0x300A_00B8, "CS", "ASYMX"),
+                                t(0x300A_011C, "DS", &format!("{x1}\\{x2}")),
+                            ],
+                            vec![
+                                t(0x300A_00B8, "CS", "ASYMY"),
+                                t(0x300A_011C, "DS", &format!("{y1}\\{y2}")),
+                            ],
+                        ],
+                    ),
+                    t(0x300A_011E, "DS", &gantry.to_string()),
+                    t(0x300A_0120, "DS", &collimator.to_string()),
+                    t(0x300A_0122, "DS", &couch.to_string()),
+                    t(0x300A_012C, "DS", &format!("{x}\\{y}\\{z}")),
+                    t(0x300A_0134, "DS", "0"),
+                ],
+                vec![t(0x300A_0112, "IS", "1"), t(0x300A_0134, "DS", "1")],
+            ],
+        ),
+    ];
+    let crate::encode::Value::Sequence { items: added, .. } = seq(0x300A_00B0, vec![beam]).value
+    else {
+        unreachable!("a sequence");
+    };
+    session_objects(seed, &SessionSpec::SMALL)
+        .map(|(name, mut object)| {
+            if name.starts_with("ct/") {
+                let size = SessionSpec::SMALL.image_size;
+                let ramp = (0..size)
+                    .flat_map(|row| std::iter::repeat_n(scene3d_ct_value(row), usize::from(size)))
+                    .collect();
+                object.elements.retain(|e| e.tag != 0x7FE0_0010);
+                object.elements.push(native_pixels(ramp));
+                object.sort_by_tag();
+            } else if name == DOSE_FILE {
+                AnalyticDose::Gradient.apply(&mut object);
+            } else if name == DOSE_PLAN {
+                for element in &mut object.elements {
+                    if element.tag != 0x300A_00B0 {
+                        continue;
+                    }
+                    if let crate::encode::Value::Sequence { items, .. } = &mut element.value {
+                        items.extend(added.iter().cloned());
+                    }
+                }
+                object.elements.push(seq(
+                    0x300A_0010,
+                    vec![vec![
+                        t(0x300A_0012, "IS", "1"),
+                        t(0x300A_0014, "CS", "SITE"),
+                        t(0x300A_0020, "CS", "TARGET"),
+                        t(0x300A_0026, "DS", &DOSE_PRESCRIPTION.to_string()),
+                    ]],
+                ));
+                object.sort_by_tag();
+            }
+            CorpusFile {
+                bytes: encode(&object, &EXPLICIT_LE),
+                name,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +460,48 @@ mod tests {
                 "{name}: a voxel centre"
             );
         }
+    }
+
+    #[test]
+    fn the_3d_session_is_the_gradient_dose_session_with_a_beam_added() {
+        let plain = dose_session(crate::DEFAULT_SEED, AnalyticDose::Gradient);
+        let three_d = scene3d_session(crate::DEFAULT_SEED);
+        assert_eq!(three_d.len(), plain.len());
+        for (file, before) in three_d.iter().zip(&plain) {
+            assert_eq!(file.name, before.name);
+            if file.name != DOSE_PLAN && !file.name.starts_with("ct/") {
+                assert_eq!(file.bytes, before.bytes, "{}", file.name);
+            }
+        }
+        // The planning CT's pixels ramp down its rows.
+        let ct = three_d.iter().find(|f| f.name.starts_with("ct/")).unwrap();
+        let ct = parse_bytes(&ct.bytes, LoadMode::Full).unwrap();
+        let values = stored(&ct);
+        assert_eq!(values.len(), 16 * 16);
+        assert_eq!((values[0], values[16], values[255]), (1000, 1016, 1240));
+        let plan = parsed(&three_d, DOSE_PLAN);
+        let sequence = |data_set: &DataSet, tag: u32| -> Vec<DataSet> {
+            match &data_set.get(tag).expect("the sequence").value {
+                Value::Sequence(sequence) => sequence
+                    .items
+                    .iter()
+                    .map(|item| item.data_set.clone())
+                    .collect(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let beams = sequence(&plan.body, 0x300A_00B0);
+        assert_eq!(beams.len(), 3);
+        assert_eq!(text(&beams[2], 0x300A_00C2), SCENE3D_BEAM);
+        let first = &sequence(&beams[2], 0x300A_0111)[0];
+        assert_eq!(text(first, 0x300A_011E), "40");
+        assert_eq!(text(first, 0x300A_0120), "30");
+        assert_eq!(text(first, 0x300A_0122), "10");
+        assert_eq!(text(first, 0x300A_012C), "0\\0\\2");
+        let jaws = sequence(first, 0x300A_011A);
+        assert_eq!(text(&jaws[0], 0x300A_011C), "-4\\4");
+        assert_eq!(text(&jaws[1], 0x300A_011C), "-3\\5");
+        assert_eq!(text(&plan.body, 0x300A_0002), "PLAN01");
+        assert_eq!(sequence(&plan.body, 0x300A_0010).len(), 1);
     }
 }

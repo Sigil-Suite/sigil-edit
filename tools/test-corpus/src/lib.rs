@@ -119,8 +119,12 @@
 //! | [`plans_session`] | The small session and four RT plans for the plan view, each in a series of its own: [`PHOTON_PLAN`], with an arc beam of [`ARC_CONTROL_POINTS`] control points, a static beam and a beam with no meterset, holding collimator, couch, MU, jaw and MLC values; [`ELECTRON_PLAN`]; [`ION_PLAN`], an RT Ion Plan; and [`BRACHY_PLAN`], a brachytherapy plan. [`photon_plan_beams`], [`electron_plan_beams`], [`ion_plan_summary`] and [`brachy_plan_summary`] are their known answers |
 //! | [`codecs::codec_image`] | A CT image whose Pixel Data is one of the [`codecs::FIXTURES`], reference streams for each display decoder (requirement 8.3) checked in under `data/codecs`, in as many frames and fragments as asked |
 //! | [`mu_session`] | [`plans_session`] and, for MU scaling and the stale-dose flag, [`PHOTON_DOSE`] and [`ELECTRON_DOSE`], an RT Dose of each of the photon and electron plans, and [`TWO_GROUP_PLAN`], a photon plan of two Fraction Groups whose Beam Metersets [`TWO_GROUP_METERSETS`] gives |
+//! | [`oblique_session`] | The small session with a third beam in its RT Plan ([`OBLIQUE_PLAN`]), [`OBLIQUE_BEAM`], at Gantry Angle [`OBLIQUE_GANTRY`], collimator and couch 0, its isocentre at [`OBLIQUE_ISOCENTRE`] in the planning CT, for oblique reformats and *Snap to beam* (11.3) |
+//! | [`bev_session`] | [`stepping_session`], its arc given a Beam Limiting Device Sequence whose MLCX has the Leaf Position Boundaries [`BEV_LEAF_BOUNDARIES`], for the beam's-eye view (11.12); [`bev_session_of`] the same over another session, such as the pilot CT for the DRR's frame rate (11.13) |
+//! | [`stepping_session`] | The small session with a third beam in its RT Plan ([`STEPPING_PLAN`]), [`STEPPING_BEAM`], an arc of one control point per [`STEPPING_GANTRY`], its collimator, couch, isocentre, jaws and MLC held at its first control point and some changed at its third, every other value inherited, for control-point stepping (11.11) |
 //! | [`structure_session`] | [`mu_session`] with [`LABELLED_RTSTRUCT`]'s RT ROI Observations item labelled [`LABELLED_ROI`], its structure's name, for renaming and recolouring a structure |
 //! | [`dose_session`] | The small session with its RT Dose ([`DOSE_FILE`]) replaced by an [`AnalyticDose`], one linear field ([`dose_field`]) whose value is known at every point: on the planning CT's grid, on another grid of uneven frames, or with Dose Units RELATIVE; its plan ([`DOSE_PLAN`]) prescribes [`DOSE_PRESCRIPTION`]. [`DOSE_TEST_POINTS`] names points to read it at, for the dose on images |
+//! | [`scene3d_session`] | [`dose_session`] with the gradient dose, its plan given a third beam, [`SCENE3D_BEAM`], at the angles [`SCENE3D_ANGLES`] (gantry, collimator, couch), its isocentre at [`SCENE3D_ISOCENTRE`] and its jaws [`SCENE3D_JAWS`], and its planning CT's pixels a ramp down the rows ([`scene3d_ct_value`]), for the 3D view (11.4 to 11.10) |
 //! | [`replace_session`] | The small session with Study Description [`REPLACE_STUDY_DESCRIPTION`] in every planning CT file and its RT Structure Set's ROI named [`REPLACE_OLD`], for find and replace |
 //!
 //! Tests write these to a temporary folder of their own and remove it; they
@@ -150,8 +154,9 @@ pub use compare::{
     COMPARE_PLAN_DESCRIPTION, compare_session,
 };
 pub use dose::{
-    AnalyticDose, DOSE_FILE, DOSE_PLAN, DOSE_PRESCRIPTION, DOSE_TEST_POINTS, dose_field,
-    dose_session,
+    AnalyticDose, DOSE_FILE, DOSE_PLAN, DOSE_PRESCRIPTION, DOSE_TEST_POINTS, SCENE3D_ANGLES,
+    SCENE3D_BEAM, SCENE3D_ISOCENTRE, SCENE3D_JAWS, dose_field, dose_session, scene3d_ct_value,
+    scene3d_session,
 };
 pub use editing::{
     EDITING_FILE, EDITING_STATION_NAME, EDITING_STUDY_DESCRIPTION, INJECTED_STUDY_DESCRIPTION,
@@ -175,11 +180,13 @@ pub use patients::{
     SECOND_PATIENT, copy_at, patient_session,
 };
 pub use plans::{
-    ARC_CONTROL_POINTS, BRACHY_PLAN, ELECTRON_DOSE, ELECTRON_PLAN, ION_PLAN, KnownBeam,
-    KnownControlPoint, KnownPlanSummary, KnownValue, LABELLED_ROI, LABELLED_RTSTRUCT, MLC_PAIRS,
-    PHOTON_DOSE, PHOTON_PLAN, TWO_GROUP_METERSETS, TWO_GROUP_PLAN, brachy_plan_summary,
-    electron_plan_beams, ion_plan_summary, mu_session, photon_plan_beams, plans_session,
-    structure_session,
+    ARC_CONTROL_POINTS, BEV_LEAF_BOUNDARIES, BRACHY_PLAN, ELECTRON_DOSE, ELECTRON_PLAN, ION_PLAN,
+    KnownBeam, KnownControlPoint, KnownPlanSummary, KnownValue, LABELLED_ROI, LABELLED_RTSTRUCT,
+    MLC_PAIRS, OBLIQUE_BEAM, OBLIQUE_GANTRY, OBLIQUE_ISOCENTRE, OBLIQUE_PLAN, PHOTON_DOSE,
+    PHOTON_PLAN, STEPPING_BEAM, STEPPING_GANTRY, STEPPING_PLAN, TWO_GROUP_METERSETS,
+    TWO_GROUP_PLAN, bev_session, bev_session_of, brachy_plan_summary, electron_plan_beams,
+    ion_plan_summary, mu_session, oblique_session, photon_plan_beams, plans_session,
+    stepping_session, structure_session,
 };
 pub use session::{
     DICOMDIR_CLASS_UID, FILE_SET_ID, INNER_ZIP_NAME, SessionSpec, dicomdir, nested_zip, session,

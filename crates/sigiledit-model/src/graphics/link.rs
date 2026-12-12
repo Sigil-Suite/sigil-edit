@@ -6,8 +6,8 @@
 //! 11.14; Graphics page, Linked tags panel), as pure rules.
 //!
 //! - [`Selected`]: what is selected in the views: a structure, one of its
-//!   contours, or the dose. Beams and control points are not drawn in F14,
-//!   so they cannot be selected here.
+//!   contours, or the dose. A beam and its control point are selected apart
+//!   from these ([`BeamSelection`], SE-75a).
 //! - [`hit_test`]: what a click at a point of a view selects, from the
 //!   lines the view drew there, in the view's mm: the nearest contour line
 //!   within the hit zone, else the nearest isodose line within it, else
@@ -25,11 +25,19 @@
 //!   Linked tags panel lists are its elements ([`StructureLinks::listed`]).
 //! - The dose is its RT Dose file: its row is Dose Units (3004,0002), and
 //!   any row of the file selects it ([`dose_row`], [`dose_listed`]).
+//! - A beam's row is its Beam Sequence item, and a control point's its
+//!   Control Point Sequence item. Any row inside a control point's item
+//!   selects that control point of its beam; any other row inside a beam's
+//!   item selects the beam at its first control point
+//!   ([`beam_selected_by`], [`beam_row`]). The Linked tags panel lists the
+//!   elements of the control point's item ([`beam_listed`], SE-77).
 //!
 //! Nothing here changes a file.
 
 use sigiledit_dicom::DicomFile;
 
+use super::beam_geometry::PlanBeam;
+use super::beams::BeamSelection;
 use super::contours::{ViewPath, ViewPoint};
 use crate::rt::same_number;
 use crate::rt::structures::{ROI_CONTOUR, ROI_DISPLAY_COLOR, structures};
@@ -204,6 +212,67 @@ pub fn selection_text(selected: &Selected, name: Option<&str>, slice: Option<usi
         (Selected::Dose, _) => "dose".to_owned(),
     };
     format!("Selected in view: {what}")
+}
+
+/// What selecting row `node` of a plan's tag tree selects among `beams`,
+/// the plan's: see the module's description. `None` for a row in no beam.
+pub fn beam_selected_by(beams: &[PlanBeam], node: &NodePath) -> Option<BeamSelection> {
+    let (beam, entry) = beams
+        .iter()
+        .enumerate()
+        .find(|(_, beam)| node.is_within(&beam.path))?;
+    let control_point = entry
+        .points
+        .iter()
+        .position(|point| node.is_within(&point.path))
+        .unwrap_or(0);
+    Some(BeamSelection {
+        beam,
+        control_point,
+    })
+}
+
+/// The tag-tree row of `selection` among `beams`: its control point's item,
+/// else its beam's item; `None` when the plan has no such beam.
+pub fn beam_row(beams: &[PlanBeam], selection: BeamSelection) -> Option<NodePath> {
+    let beam = beams.get(selection.beam)?;
+    Some(
+        beam.points
+            .get(selection.control_point)
+            .map_or_else(|| beam.path.clone(), |point| point.path.clone()),
+    )
+}
+
+/// The rows the Linked tags panel lists for `selection` among `beams`, the
+/// plan `file`'s (SE-77): the elements of its control point's item, else of
+/// its beam's item; none when the plan has no such beam.
+pub fn beam_listed(
+    file: &DicomFile,
+    beams: &[PlanBeam],
+    selection: BeamSelection,
+) -> Vec<NodePath> {
+    beam_row(beams, selection).map_or_else(Vec::new, |item| elements_of(file, &item))
+}
+
+/// The Linked tags panel's selection line for a beam: *Selected in view:
+/// ARC1, control point 3*, `control_point` counted from 0; *Selected in
+/// view: ARC1* without one.
+pub fn beam_selection_text(label: &str, control_point: Option<usize>) -> String {
+    match control_point {
+        Some(index) => format!("Selected in view: {label}, control point {}", index + 1),
+        None => format!("Selected in view: {label}"),
+    }
+}
+
+/// The Linked tags panel's path line for a beam: *RTPLAN › Beam Sequence
+/// [2] › Control Point Sequence [3]*, items counted from 1; only the Beam
+/// Sequence item without a control point.
+pub fn beam_path_text(beam: usize, control_point: Option<usize>) -> String {
+    let beam = format!("RTPLAN \u{203A} Beam Sequence [{}]", beam + 1);
+    match control_point {
+        Some(index) => format!("{beam} \u{203A} Control Point Sequence [{}]", index + 1),
+        None => beam,
+    }
 }
 
 /// One structure's places in the tag tree.
@@ -758,5 +827,112 @@ mod tests {
             Some(NodePath::top(Part::Body, 0, 0x0008_0016))
         );
         assert_eq!(dose_row(&file_of(Vec::new())), None);
+    }
+
+    #[test]
+    fn a_beam_or_control_point_row_selects_it_and_back() {
+        use crate::graphics::beam_geometry::plan_beams;
+        use crate::graphics::beam_geometry::tests::{plan_file, point};
+
+        let file = plan_file(vec![
+            ("A", vec![point(Some("0"), None, Some("0"), None)]),
+            (
+                "B",
+                vec![
+                    point(Some("0"), None, Some("0"), None),
+                    point(Some("90"), None, None, None),
+                ],
+            ),
+        ]);
+        let beams = plan_beams(&file);
+        let second = BeamSelection {
+            beam: 1,
+            control_point: 1,
+        };
+        let row = beam_row(&beams, second).expect("a row");
+        assert_eq!(row, beams[1].points[1].path);
+        assert_eq!(beam_selected_by(&beams, &row), Some(second));
+        // An element inside the control point's item selects it too.
+        let gantry = row.element_at(0, 0x300A_011E).unwrap();
+        assert_eq!(beam_selected_by(&beams, &gantry), Some(second));
+        // The beam's own item, or an element of it: its first control point.
+        let first = BeamSelection {
+            beam: 1,
+            control_point: 0,
+        };
+        assert_eq!(beam_selected_by(&beams, &beams[1].path), Some(first));
+        let name = beams[1].path.element_at(1, 0x300A_00C2).unwrap();
+        assert_eq!(beam_selected_by(&beams, &name), Some(first));
+        // A control point the beam does not have: the beam's row.
+        let past = BeamSelection {
+            beam: 0,
+            control_point: 4,
+        };
+        assert_eq!(beam_row(&beams, past), Some(beams[0].path.clone()));
+        // Outside every beam, or no such beam.
+        let class = NodePath::top(Part::Body, 0, 0x0008_0016);
+        assert_eq!(beam_selected_by(&beams, &class), None);
+        assert_eq!(
+            beam_row(
+                &beams,
+                BeamSelection {
+                    beam: 2,
+                    control_point: 0
+                }
+            ),
+            None
+        );
+    }
+
+    // SE-77: the Linked tags panel for a beam's control point.
+    #[test]
+    fn a_control_point_lists_its_items_elements_and_names_its_path() {
+        use crate::graphics::beam_geometry::plan_beams;
+        use crate::graphics::beam_geometry::tests::{plan_file, point};
+
+        let file = plan_file(vec![(
+            "ARC",
+            vec![
+                point(Some("0"), Some("30"), Some("0"), None),
+                point(Some("90"), None, None, None),
+            ],
+        )]);
+        let beams = plan_beams(&file);
+        let tags = |paths: Vec<NodePath>| -> Vec<u32> {
+            paths
+                .iter()
+                .map(|path| path.levels.last().unwrap().tag)
+                .collect()
+        };
+        let second = BeamSelection {
+            beam: 0,
+            control_point: 1,
+        };
+        let listed = beam_listed(&file, &beams, second);
+        assert_eq!(tags(listed.clone()), [0x300A_011E]);
+        assert!(
+            listed
+                .iter()
+                .all(|path| path.is_within(&beams[0].points[1].path))
+        );
+        assert_eq!(
+            tags(beam_listed(&file, &beams, BeamSelection::default())),
+            [0x300A_011E, 0x300A_0120, 0x300A_0122]
+        );
+        let none = BeamSelection {
+            beam: 3,
+            control_point: 0,
+        };
+        assert!(beam_listed(&file, &beams, none).is_empty());
+        assert_eq!(
+            beam_selection_text("ARC1", Some(2)),
+            "Selected in view: ARC1, control point 3"
+        );
+        assert_eq!(beam_selection_text("ARC1", None), "Selected in view: ARC1");
+        assert_eq!(
+            beam_path_text(1, Some(2)),
+            "RTPLAN \u{203A} Beam Sequence [2] \u{203A} Control Point Sequence [3]"
+        );
+        assert_eq!(beam_path_text(0, None), "RTPLAN \u{203A} Beam Sequence [1]");
     }
 }

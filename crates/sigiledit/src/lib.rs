@@ -65,6 +65,8 @@ pub mod value_editor;
 pub mod web;
 pub mod web_fs;
 pub mod web_support;
+#[cfg(windows)]
+pub mod windows_renderer;
 
 #[cfg(test)]
 mod test_support;
@@ -689,8 +691,9 @@ mod tests {
 
     // @req-1.16 @req-1.18: View › Graphics and Ctrl+2 show the Graphics
     // tab, with the Layers panel and the four viewports, at the minimum
-    // window in both themes; Beam's-Eye View stays disabled; its Tag tree
-    // tab goes back. The renderer is a fake that draws a 3 × 2 image, so
+    // window in both themes; Beam's-Eye View is disabled with no plan open
+    // (the beam's-eye view's own tests open one); its Tag tree tab goes
+    // back. The renderer is a fake that draws a 3 × 2 image, so
     // the unit tier opens no real adapter; real rendering is the smoke
     // tier's.
     // The desktop's renderer start; the web build starts it otherwise.
@@ -735,6 +738,14 @@ mod tests {
             assert!(!exists(&window, "No WebGPU"), "no panel on the desktop");
             let axial = find(&window, "Axial view");
             assert!(axial.size().height >= 260.0, "{:?}", axial.size());
+            // The 3D view too (SE-76), on its own background in both
+            // themes.
+            let three_d = find(&window, "3D view");
+            assert!(three_d.size().height >= 260.0, "{:?}", three_d.size());
+            assert_eq!(
+                window.global::<Tokens>().get_viewport_3d(),
+                slint::Color::from_rgb_u8(0x06, 0x07, 0x0A)
+            );
             let layers = find(&window, "Layers");
             assert_eq!(layers.size().width, 260.0);
             assert!(

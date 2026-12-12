@@ -13,7 +13,7 @@
 //! not known, it remembers the tab it last showed. `?` again, → and ←
 //! cycle the tabs.
 
-use super::input::{ACTIONS, ActionKind};
+use super::input::{ACTIONS, ACTIONS_3D, ActionKind};
 
 /// One of the card's tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +100,32 @@ pub fn rows(tab: Tab) -> Vec<Row> {
         .iter()
         .map(|spec| Row {
             kind: spec.kind,
+            name: spec.name,
+            text: match tab {
+                Tab::Mouse => spec.mouse,
+                Tab::Keys => spec.keys,
+                Tab::Touch => spec.touch,
+            },
+        })
+        .collect()
+}
+
+/// One row of a tab of the 3D view's card: an action and how that tab's
+/// input gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row3d {
+    /// Its name, such as *Orbit*.
+    pub name: &'static str,
+    /// How the tab's input gives it.
+    pub text: &'static str,
+}
+
+/// The rows of `tab` for the 3D view: one per action of [`ACTIONS_3D`], in
+/// its order.
+pub fn rows_3d(tab: Tab) -> Vec<Row3d> {
+    ACTIONS_3D
+        .iter()
+        .map(|spec| Row3d {
             name: spec.name,
             text: match tab {
                 Tab::Mouse => spec.mouse,
@@ -248,5 +274,28 @@ mod tests {
         card.close();
         card.open(Some(InputKind::Touch));
         assert_eq!(card.tab(), Tab::Touch);
+    }
+
+    #[test]
+    fn the_3d_card_lists_the_3d_actions_on_each_tab() {
+        for tab in Tab::ALL {
+            let rows = rows_3d(tab);
+            assert_eq!(rows.len(), ACTIONS_3D.len());
+            assert!(rows.iter().all(|row| !row.text.is_empty()));
+        }
+        let names: Vec<&str> = rows_3d(Tab::Mouse).iter().map(|r| r.name).collect();
+        for name in [
+            "Orbit",
+            "Roll",
+            "Move slab",
+            "Standard view",
+            "Reset to anterior",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(
+            rows_3d(Tab::Keys)[1].text,
+            "Ctrl/⌘ + arrows (1°; Shift: 5°); ⋯ menu"
+        );
     }
 }

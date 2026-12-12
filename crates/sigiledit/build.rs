@@ -46,6 +46,7 @@ fn main() {
     // host (`cfg!(windows)`), so a cross build gets it right.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_resources(&icon_dir.join(icon_gen::ICO_FILE));
+        export_gpu_request();
     }
 
     // The UI tests find elements through Slint's testing API, which needs
@@ -60,6 +61,25 @@ fn main() {
         .with_library_paths(HashMap::from([(ICON_LIBRARY.to_string(), icon_dir)]))
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
     slint_build::compile_with_config("ui/app-window.slint", config).expect("the Slint UI compiles");
+}
+
+/// Exports the two variables that ask the NVIDIA and AMD drivers for the
+/// high-performance GPU (`src/gpu_hint.rs`) from `sigiledit.exe`. Rust
+/// exports nothing from an executable by itself, so the linker is told to.
+/// The binaries only (`sigiledit.exe` is the crate's one): the library and
+/// the test binaries do not define them. `/EXPORT` is the MSVC linker's
+/// syntax, which `link.exe` and `rust-lld.exe` both take; a GNU Windows
+/// target would need another, and the app is not built for one.
+fn export_gpu_request() {
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    for symbol in [
+        "NvOptimusEnablement",
+        "AmdPowerXpressRequestHighPerformance",
+    ] {
+        println!("cargo::rustc-link-arg-bins=/EXPORT:{symbol},DATA");
+    }
 }
 
 /// Compiles the app icon and the version info into the Windows executable.

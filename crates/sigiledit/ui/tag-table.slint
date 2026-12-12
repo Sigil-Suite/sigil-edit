@@ -70,9 +70,12 @@ export struct TagTableRow {
     // For the editor entry: the file's character set cannot hold the value
     // (8.5), and *Switch file to UTF-8 (ISO_IR 192)…* is offered.
     can-switch-charset: bool,
-    // The row's context menu: Edit Value and Delete Element are enabled.
+    // The row's context menu: Edit Value and Delete Element are enabled;
+    // Beam's-Eye View is, for a row in a beam of a photon or electron RT
+    // Plan (SE-78).
     can-edit: bool,
     can-delete: bool,
+    can-open-beam: bool,
     // A compliance warning (13.2): the short label at the right of the Value
     // cell, such as *VR* or *Missing*, and the full rules with their
     // sources, its tooltip. Empty without one.
@@ -163,7 +166,8 @@ component Cell inherits Text {
 // carries a warning (the Transfer Syntax UID), and its Value cell is left
 // for the table's field. A double-click on the Value cell raises
 // `value-double-clicked`; elsewhere it opens the card. A right-click opens
-// the context menu, Edit Value and Delete Element.
+// the context menu, Edit Value and Delete Element, and Beam's-Eye View,
+// which a row in a beam's item also has, the item's own row included.
 component TagRowView inherits Rectangle {
     in property <TagTableRow> data;
     in property <bool> show-keywords;
@@ -174,6 +178,7 @@ component TagRowView inherits Rectangle {
     callback value-double-clicked();
     callback context-edit();
     callback context-delete();
+    callback context-beams-eye();
     // The pointer moved onto or off the compliance warning, or the marker
     // of the warnings inside: whether it is on it, and the tooltip.
     callback issue-hovered(bool, string);
@@ -212,9 +217,10 @@ component TagRowView inherits Rectangle {
         root.clicked();
     }
 
-    // Right-click: the row's context menu, for elements that are there.
+    // Right-click: the row's context menu, for elements that are there,
+    // and for the items of a beam.
     ContextMenuArea {
-        enabled: !root.data.deleted && !root.is-item;
+        enabled: !root.data.deleted && (!root.is-item || root.data.can-open-beam);
 
         Menu {
             MenuItem {
@@ -230,6 +236,16 @@ component TagRowView inherits Rectangle {
                 enabled: root.data.can-delete;
                 activated => {
                     root.context-delete();
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                title: "Beam's-Eye View";
+                enabled: root.data.can-open-beam;
+                activated => {
+                    root.context-beams-eye();
                 }
             }
         }
@@ -594,6 +610,7 @@ component TagListEntry inherits VerticalLayout {
     callback switch-charset();
     callback context-edit();
     callback context-delete();
+    callback context-beams-eye();
     callback issue-hovered(bool, string);
 
     if root.data.kind != TagRowKind.card && root.data.kind != TagRowKind.editor: TagRowView {
@@ -617,6 +634,9 @@ component TagListEntry inherits VerticalLayout {
         }
         context-delete => {
             root.context-delete();
+        }
+        context-beams-eye => {
+            root.context-beams-eye();
         }
         issue-hovered(hovered, tooltip) => {
             root.issue-hovered(hovered, tooltip);
@@ -699,6 +719,8 @@ export component TagTable inherits Rectangle {
     callback switch-charset();
     callback row-context-edit(int);
     callback row-context-delete(int);
+    // The row's context menu's Beam's-Eye View (SE-78).
+    callback row-context-beams-eye(int);
     // The value being edited: its row's index in `rows`, or -1, the text
     // the edit starts from, whether the value is blocked, whether the edit
     // carries a warning (the Transfer Syntax UID, 8.6), and the field's
@@ -1038,6 +1060,9 @@ export component TagTable inherits Rectangle {
                 }
                 context-delete => {
                     root.row-context-delete(row.index);
+                }
+                context-beams-eye => {
+                    root.row-context-beams-eye(row.index);
                 }
                 issue-hovered(hovered, tooltip) => {
                     if hovered {

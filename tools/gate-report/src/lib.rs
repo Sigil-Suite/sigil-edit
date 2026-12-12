@@ -16,13 +16,14 @@
 //!
 //! NOT RUN is a state of its own: neither a pass nor a failure. A timing
 //! is valid only in a release build ([`timing_valid`]), so a debug build
-//! records its timings as NOT RUN; the frame rate needs a GPU, which the
-//! pipeline's agents do not have, so it is NOT RUN there and the owner
-//! measures it by hand.
+//! records its timings as NOT RUN; the frame rates need a GPU, which the
+//! pipeline's agents do not have, so they are NOT RUN there and the owner
+//! measures them by hand.
 //!
-//! Only the four measurements of requirement 1.15 are the gate
-//! ([`Measurement::gated`]); the other figures are reported beside them
-//! and never fail the run. The report holds no path, so it reads the same
+//! Only the gate's measurements ([`GATED`]: the four of requirement 1.15,
+//! and the DRR's redraw rate, 11.13, which F15 measures the same way) are
+//! the gate ([`Measurement::gated`]); the other figures are reported beside
+//! them and never fail the run. The report holds no path, so it reads the same
 //! on every platform.
 
 use std::fmt::Write as _;
@@ -102,13 +103,23 @@ pub const SOFTWARE_ADAPTER: Gated = Gated {
     limit: "≥ 3 shades in a reformat (the series renders)",
 };
 
-/// The gate's four measurements: the report has a row for each, FAIL with
+/// The beam's-eye view's DRR redraws while the arc plays (11.13, SE-79):
+/// measured and reported, with no minimum, as its target is still open.
+pub const DRR_FRAME_RATE: Gated = Gated {
+    id: "5-drr-frame-rate",
+    name: "The beam's-eye view's DRR redraws while the arc is stepped for 10 s",
+    unit: "fps",
+    limit: "reported, no minimum",
+};
+
+/// The gate's measurements: the report has a row for each, FAIL with
 /// [`NOT_RECORDED_NOTE`] when its test wrote none.
-pub const GATED: [Gated; 4] = [
+pub const GATED: [Gated; 5] = [
     ROUND_TRIP,
     SESSION_HEADERS,
     REFORMAT_FRAME_RATE,
     SOFTWARE_ADAPTER,
+    DRR_FRAME_RATE,
 ];
 
 /// A measurement's outcome.
@@ -717,7 +728,7 @@ mod tests {
         // FAIL, not an empty report.
         let missing = temp("missing");
         let md = write_report(&missing).unwrap();
-        assert!(md.contains("Gate: 0 passed, 4 failed, 0 not run."), "{md}");
+        assert!(md.contains("Gate: 0 passed, 5 failed, 0 not run."), "{md}");
         let _ = std::fs::remove_dir_all(&missing);
     }
 
@@ -729,9 +740,10 @@ mod tests {
             Measurement::of_gate(&REFORMAT_FRAME_RATE).not_run("no GPU runner"),
             Measurement::of_gate(&SOFTWARE_ADAPTER).judged(40.0, true),
             Measurement::new("5-drag", "Drag step", "ms", "16 ms target", false).reported(12.0),
+            Measurement::of_gate(&DRR_FRAME_RATE).not_run("no GPU runner"),
         ];
         let rows = with_missing_gated(recorded.clone());
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 6);
         assert_eq!(rows[0].id, ROUND_TRIP.id, "in id order");
         assert_eq!(
             (rows[0].state, rows[0].gated, rows[0].note.as_str()),
@@ -743,7 +755,7 @@ mod tests {
             "recorded rows are kept as they are"
         );
         let md = markdown(&rows);
-        assert!(md.contains("Gate: 2 passed, 1 failed, 1 not run."), "{md}");
+        assert!(md.contains("Gate: 2 passed, 1 failed, 2 not run."), "{md}");
         assert!(
             md.contains(&format!(
                 "| {} | — | 100 % | FAIL | — | {NOT_RECORDED_NOTE} |",

@@ -51,15 +51,23 @@
 // top with its label (*105%* or *73.50 Gy*) and *0* at the bottom, in the
 // fixed viewport colours. The value readout then adds the dose at the
 // cursor on a second line.
+//
+// SE-75a adds, while the patient has an RT Plan with beams, the toolbar's
+// *B* button between Fit and ⋯: on, in the accent, while beams show, it
+// opens the beam list (`beam-list.slint`) under the toolbar. The beams
+// themselves are drawn into the image by Rust, under the crosshair.
 
 import { ComboBox } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { MenuCard, MenuRow } from "compliance-view.slint";
+import { BeamList, BeamRow } from "beam-list.slint";
+
+export { BeamRow }
 
 // A 28 px toolbar button: a light glyph on a dark translucent button, in
 // the fixed viewport colours. A checkable one shows the accent while on.
 // `clicked` says whether a finger clicked it.
-component ToolButton inherits Rectangle {
+export component ToolButton inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <bool> checkable;
@@ -204,7 +212,7 @@ export struct ViewChip {
 }
 
 // A small text readout in the viewport, in IBM Plex Mono 11 px, muted.
-component Readout inherits Text {
+export component Readout inherits Text {
     font-family: Tokens.mono-font;
     font-size: 11px;
     color: Tokens.viewport-muted;
@@ -221,6 +229,10 @@ export component Viewport inherits Rectangle {
     in property <string> caption;
     // What the renderer drew; empty draws nothing.
     in property <image> source;
+    // What is drawn over `source` apart from it, see-through, at the view's
+    // full size, when `source` was drawn at fewer pixels while the window
+    // is resized (story 937): fitted as `source` is. Empty draws nothing.
+    in property <image> overlay;
     // Whether `source` was drawn at the view's own size, zoomed and panned
     // already, so it is shown as it is; otherwise it is scaled to fit.
     in property <bool> fill;
@@ -330,6 +342,15 @@ export component Viewport inherits Rectangle {
     callback stack-chosen(int);
     // The context menu's *Move crosshair here*, at `x`, `y` in the view.
     callback move-crosshair(x: length, y: length);
+    // The beam list (SE-75a): the plan's beams, none without a plan; whether
+    // beams show, and whether the list takes clicks. *Show beams*, a beam's
+    // checkbox, or a beam's name was clicked.
+    in property <[BeamRow]> beams;
+    in property <bool> beams-shown;
+    in property <bool> beams-enabled;
+    callback beams-toggled();
+    callback beam-toggled(int);
+    callback beam-chosen(int);
 
     background: Tokens.viewport-black;
     clip: true;
@@ -375,13 +396,39 @@ export component Viewport inherits Rectangle {
         accessible-role: none;
     }
 
-    Image {
+    // The image and the overlay drawn apart over it, dimmed together, so
+    // that the image does not show through the lines.
+    pictures := Rectangle {
         width: parent.width;
         height: parent.height;
-        source: root.source;
-        image-fit: root.fill ? ImageFit.fill : ImageFit.contain;
         opacity: root.dimmed ? 0.45 : 1;
-        accessible-role: none;
+        // Where the overlay lies when fitted at its own aspect: the image,
+        // a little off that aspect as its pixels are rounded, is stretched
+        // into the same place, so that the lines lie on it.
+        property <bool> apart: root.overlay.width > 0 && root.overlay.height > 0;
+        property <length> fit: min(self.width / max(root.overlay.width, 1), self.height / max(root.overlay.height, 1));
+        property <length> fitted-width: root.fill || !self.apart ? self.width : root.overlay.width * self.fit;
+        property <length> fitted-height: root.fill || !self.apart ? self.height : root.overlay.height * self.fit;
+
+        picture := Image {
+            x: (parent.width - parent.fitted-width) / 2;
+            y: (parent.height - parent.fitted-height) / 2;
+            width: parent.fitted-width;
+            height: parent.fitted-height;
+            source: root.source;
+            image-fit: root.fill || parent.apart ? ImageFit.fill : ImageFit.contain;
+            accessible-role: none;
+        }
+
+        drawn-apart := Image {
+            x: (parent.width - parent.fitted-width) / 2;
+            y: (parent.height - parent.fitted-height) / 2;
+            width: parent.fitted-width;
+            height: parent.fitted-height;
+            source: root.overlay;
+            image-fit: ImageFit.fill;
+            accessible-role: none;
+        }
     }
 
     focus := FocusScope {
@@ -724,7 +771,7 @@ export component Viewport inherits Rectangle {
     toolbar-area := TouchArea {
         x: parent.width - self.width - 8px;
         y: 6px;
-        width: 6 * 28px + 5 * 2px;
+        width: (root.beams.length > 0 ? 7 : 6) * 28px + (root.beams.length > 0 ? 6 : 5) * 2px;
         height: 28px;
         enabled: root.interactive;
 
@@ -766,6 +813,17 @@ export component Viewport inherits Rectangle {
                 clicked => {
                     focus.focus();
                     root.fit();
+                }
+            }
+
+            if root.beams.length > 0: ToolButton {
+                text: "B";
+                label: "Beams";
+                checkable: true;
+                checked: root.beams-shown && root.beams-enabled;
+                clicked => {
+                    focus.focus();
+                    beam-menu.show();
                 }
             }
 
@@ -835,6 +893,32 @@ export component Viewport inherits Rectangle {
                     root.fit();
                     menu.close();
                 }
+            }
+        }
+    }
+
+    // The beam list, under the toolbar's right end. It stays open while its
+    // rows are clicked, and closes on a click outside it.
+    beam-menu := PopupWindow {
+        x: clamp(toolbar-area.x + toolbar-area.width - 260px, 0px, max(0px, root.width - 260px));
+        y: toolbar-area.y + toolbar-area.height + 4px;
+        width: 260px;
+        close-policy: close-on-click-outside;
+
+        MenuCard { }
+
+        BeamList {
+            beams: root.beams;
+            shown: root.beams-shown;
+            enabled: root.beams-enabled;
+            shown-toggled => {
+                root.beams-toggled();
+            }
+            beam-toggled(index) => {
+                root.beam-toggled(index);
+            }
+            beam-chosen(index) => {
+                root.beam-chosen(index);
             }
         }
     }

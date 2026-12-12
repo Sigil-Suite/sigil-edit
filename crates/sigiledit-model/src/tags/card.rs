@@ -196,6 +196,8 @@ pub struct TermResult {
     pub kind: ValueKind,
     /// Whether the value is one of them.
     pub listed: bool,
+    /// The value's number among the element's values, from 1.
+    pub number: u32,
 }
 
 impl TermResult {
@@ -908,6 +910,7 @@ pub fn term_check(values: &[String], terms: &[Term]) -> Option<TermCheck> {
             value: value.clone(),
             kind,
             listed,
+            number,
         });
     }
     (!results.is_empty()).then_some(TermCheck { results })
@@ -1063,6 +1066,34 @@ pub fn section_link(pin: &Pin, section: &str) -> Link {
             "{}output/html/part03.html#sect_{section}",
             edition_base(pin)
         ),
+    }
+}
+
+/// The link to the section of PS3.5 numbered `section` of the pinned
+/// edition `pin`, where the rules of the VRs are: *PS3.5 2026c · 9.1* for
+/// UIDs, *PS3.5 2026c · 6.2.1* for person names, and for `6.2` Table 6.2-1,
+/// which holds the rule of each VR: *PS3.5 2026c · 6.2, Table 6.2-1*.
+pub fn ps35_link(pin: &Pin, section: &str) -> Link {
+    let base = edition_base(pin);
+    if section == "6.2" {
+        return Link {
+            label: format!("PS3.5 {} · 6.2, Table 6.2-1", pin.edition),
+            url: format!("{base}output/html/part05.html#table_6.2-1"),
+        };
+    }
+    Link {
+        label: format!("PS3.5 {} · {section}", pin.edition),
+        url: format!("{base}output/html/part05.html#sect_{section}"),
+    }
+}
+
+/// The link to the PS3.10 table labelled `table`, such as `7.1-1`, the
+/// File Meta Information, of the pinned edition `pin`: *PS3.10 2026c ·
+/// Table 7.1-1*.
+pub fn ps10_table_link(pin: &Pin, table: &str) -> Link {
+    Link {
+        label: format!("PS3.10 {} · Table {table}", pin.edition),
+        url: format!("{}output/html/part10.html#table_{table}", edition_base(pin)),
     }
 }
 
@@ -1706,7 +1737,13 @@ mod tests {
             warned.compliance_lines(),
             std::slice::from_ref(&finding.message)
         );
-        assert!(warned.compliance_lines()[0].starts_with("DICOM PS3.3 Table "));
+        // What is wrong first, the source last.
+        let line = &warned.compliance_lines()[0];
+        assert!(
+            line.starts_with("Referring Physician's Name is missing. "),
+            "{line}"
+        );
+        assert!(line.contains(" DICOM PS3.3 2026c · Table "), "{line}");
         assert!(warned.compliance_warns());
         let entry = &warned.compliance.as_ref().unwrap()[0];
         assert_eq!(entry.label, "Missing");
@@ -1746,7 +1783,8 @@ mod tests {
             .with_profiles(options.profile_ids());
         assert!(warned.compliance_warns());
         let line = &warned.compliance_lines()[0];
-        assert!(line.starts_with("IHE-RO TPPC · RO TF-3 § "), "{line}");
+        assert!(line.starts_with("Not met: "), "{line}");
+        assert!(line.contains(". IHE-RO TPPC · RO TF-3 § "), "{line}");
         assert!(line.contains("RT Plan Label"), "{line}");
         let entry = &warned.compliance.as_ref().unwrap()[0];
         assert_eq!(entry.label, "Profile rule");

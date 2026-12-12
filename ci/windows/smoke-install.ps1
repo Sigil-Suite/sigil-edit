@@ -18,10 +18,16 @@
 #     Program Files, the shortcut in the all-users Start menu, and the
 #     entry under HKLM.
 #
+# With -VerifySigned, a signing run's check: the installed sigiledit.exe
+# and uninstaller, unins000.exe, must pass verify-signatures.ps1, one signer
+# for both, before it uninstalls. The uninstaller exists only once
+# installed, so this is where it is checked.
+#
 #   ./ci/windows/smoke-install.ps1 -Installer <setup.exe> -InstallDir <folder>
 #   ./ci/windows/smoke-install.ps1 -Check Upgrade -Installer <setup.exe> `
 #       -OlderInstaller <old-setup.exe> -InstallDir <folder>
 #   ./ci/windows/smoke-install.ps1 -Check AllUsers -Installer <setup.exe>
+#   ./ci/windows/smoke-install.ps1 -Installer <setup.exe> -InstallDir <folder> -VerifySigned
 #
 # With -CleanUpOnly it only removes what an earlier, failed run left: it
 # uninstalls what is in -InstallDir and in Program Files\Sigil Edit, then
@@ -34,6 +40,7 @@ param(
     [string] $Installer,
     [string] $OlderInstaller,
     [string] $InstallDir,
+    [switch] $VerifySigned,
     [switch] $CleanUpOnly
 )
 
@@ -230,6 +237,15 @@ if ($before.Count -gt 0) {
             }
         }
         $failures += @(Test-Installed $dir $scope $meta.Version)
+        if ($VerifySigned) {
+            # In a process of its own, which prints what it found, so its
+            # failure is counted here rather than ending this script.
+            $installed = @((Join-Path $dir $meta.ExeName), (Join-Path $dir 'unins000.exe'))
+            & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'verify-signatures.ps1') @installed
+            if ($LASTEXITCODE -ne 0) {
+                $failures += 'the installed sigiledit.exe and unins000.exe are not both validly signed, by one signer'
+            }
+        }
     } finally {
         Uninstall $dir $scope
     }

@@ -174,7 +174,7 @@ pub const MENU_BAR: &[Menu] = &[
             &[
                 later("Tag Tree", "Ctrl+1"),
                 built("Graphics", "Ctrl+2"),
-                later("Beam's-Eye View", "Ctrl+3"),
+                when_available("Beam's-Eye View", "Ctrl+3"),
                 built("Compliance", "Ctrl+4"),
             ],
             &[
@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn save_write_copies_dry_run_change_log_export_de_identify_undo_redo_the_edit_commands_bulk_edit_the_utf8_switch_the_reference_graph_the_reference_check_and_the_patient_commands_are_the_items_enabled_by_state()
+    fn save_write_copies_dry_run_change_log_export_de_identify_undo_redo_the_edit_commands_bulk_edit_the_utf8_switch_the_beams_eye_view_the_reference_graph_the_reference_check_and_the_patient_commands_are_the_items_enabled_by_state()
      {
         let stateful: Vec<_> = MENU_BAR
             .iter()
@@ -525,6 +525,7 @@ mod tests {
                 "Edit › Move Item Down",
                 "Edit › Bulk Edit Selection…",
                 "Edit › Switch File to UTF-8…",
+                "View › Beam's-Eye View",
                 "View › Reference Graph",
                 "Tools › Check References…",
                 "Tools › Regenerate UIDs…",

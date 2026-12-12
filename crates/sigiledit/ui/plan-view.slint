@@ -104,6 +104,42 @@ component Caret inherits Rectangle {
     }
 }
 
+// The small *BEV* button of a beam or control-point row (SE-78): opens the
+// beam's-eye view on that beam, at that control point. Its accessible name
+// is *Beam's-eye view*.
+component BevButton inherits Rectangle {
+    callback clicked();
+
+    width: label.preferred-width + 12px;
+    height: Rows.line;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Tokens.line2;
+    background: touch.has-hover ? Tokens.bg : transparent;
+    accessible-role: button;
+    accessible-label: "Beam's-eye view";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: "BEV";
+        color: Tokens.accent;
+        font-size: Tokens.heading-size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
 // One field of a control point: a muted label and a mono value, muted
 // too when the value is inherited.
 component Field inherits HorizontalLayout {
@@ -261,6 +297,8 @@ component PlanRowView inherits Rectangle {
 
     callback clicked();
     callback toggled();
+    // Its *BEV* button was clicked.
+    callback beams-eye();
     // Angle `field` (0 gantry, 1 collimator, 2 couch) was clicked; the
     // angle edited in place was entered as the text, or given up.
     callback angle-clicked(int);
@@ -340,6 +378,16 @@ component PlanRowView inherits Rectangle {
                 accessible-role: none;
             }
         }
+
+        VerticalLayout {
+            alignment: start;
+
+            BevButton {
+                clicked => {
+                    root.beams-eye();
+                }
+            }
+        }
     }
 
     if root.data.kind == PlanRowKind.point: HorizontalLayout {
@@ -383,6 +431,12 @@ component PlanRowView inherits Rectangle {
                     label: "MLC";
                     value: root.data.detail;
                     inherited: root.data.mlc-inherited;
+                }
+
+                BevButton {
+                    clicked => {
+                        root.beams-eye();
+                    }
                 }
             }
 
@@ -571,6 +625,9 @@ export component PlanView inherits Rectangle {
     callback row-clicked(int);
     // A row's caret was clicked: open or close it.
     callback row-toggled(int);
+    // A beam or control-point row's *BEV* was clicked: open the beam's-eye
+    // view on it (SE-78).
+    callback row-beams-eye(int);
 
     changed scroll-request => {
         if (root.scroll-top < -list.content-y) {
@@ -635,6 +692,9 @@ export component PlanView inherits Rectangle {
                 }
                 toggled => {
                     root.row-toggled(row.index);
+                }
+                beams-eye => {
+                    root.row-beams-eye(row.index);
                 }
                 angle-clicked(field) => {
                     root.angle-clicked(row.index, field);
