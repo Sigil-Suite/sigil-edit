@@ -31,9 +31,14 @@ export struct ColumnWidths {
 
 export global LayoutRules {
     // The panel widths for a window `window-width` wide, given the side
-    // panels' preferred widths and whether each is collapsed.
+    // panels' preferred widths and whether each is collapsed, and whether
+    // the user opened the inspector from its rail at the minimum window,
+    // where it otherwise folds.
     pure callback fit(window-width: length, patient-width: length, patient-collapsed: bool,
-        inspector-width: length, inspector-collapsed: bool) -> PanelWidths;
+        inspector-width: length, inspector-collapsed: bool, inspector-unfolded: bool) -> PanelWidths;
+    // Whether the inspector folds to its rail, open or not, in a window
+    // `window-width` wide: at the minimum window.
+    pure callback inspector-folded(window-width: length) -> bool;
     // A side panel's new width after its splitter is dragged by `dx`.
     pure callback drag-width(side: PanelSide, start-width: length, dx: length,
         window-width: length, other-panel-width: length) -> length;

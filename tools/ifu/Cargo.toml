@@ -1,0 +1,37 @@
+[package]
+name = "ifu"
+description = "Builds SigilEdit's Instructions for Use from docs/ifu: fills the parts generated from the code, checks them for drift, and renders one self-contained HTML file and the Typst input for the PDF. A build-time tool; not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The parts generated from the code (`ifu update` and `ifu check`): the
+# menus and shortcuts and the statement from `sigiledit-facts`, and the
+# DICOM objects from `sigiledit-standard`. The app's build script renders
+# the committed sources only, so it takes the library without them.
+default = ["generate"]
+generate = ["dep:sigiledit-facts", "dep:sigiledit-standard"]
+
+# Every dependency is permissively licensed, and all of them were already in
+# Cargo.lock through Slint.
+[dependencies]
+# Parses the Markdown sources (CommonMark with tables). MIT. Without its
+# default features, which add its own HTML writer and a command line: the
+# HTML and Typst writers here are the tool's own.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Inlines the screenshots into the single HTML file as data URLs. MIT OR
+# Apache-2.0.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+sigiledit-facts = { path = "../../crates/sigiledit-facts", optional = true }
+sigiledit-standard = { path = "../../crates/sigiledit-standard", default-features = false, optional = true }
+
+# The command line writes the generated parts, so it needs them.
+[[bin]]
+name = "ifu"
+path = "src/main.rs"
+required-features = ["generate"]
+
+[lints]
+workspace = true

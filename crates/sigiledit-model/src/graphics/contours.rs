@@ -29,6 +29,10 @@
 //!   contour's plane, as the contour stands for its slice. Nothing is
 //!   interpolated or extruded from one contour to the next, so a
 //!   missing-slice band stays blank except for a contour that lies in it.
+//! - [`plane_outline`]: on a reformat, one structure's cuts on neighbouring
+//!   slices joined into its outline where the plane cuts it (bug 1034), in
+//!   place of a stripe a slice, which with dozens of structures hid the
+//!   image.
 //! - [`fill_spans`]: the interior of polygons along one scanline, even-odd,
 //!   so a contour inside another is a hole.
 //!
@@ -36,6 +40,7 @@
 
 use sigiledit_dicom::{DataSet, DicomFile};
 
+use super::geometry::{spacings, usual_spacing};
 use super::reformat::ViewFrame;
 use super::volume::{Vec3, add_scaled, dot, sub};
 use crate::rt::structures::{CONTOUR_DATA, ROI_CONTOUR, contour_items, matching, structures};
@@ -72,6 +77,9 @@ pub struct StructureContours {
     pub name: Option<String>,
     /// Its ROI Display Color (3006,002A); `None` draws nothing.
     pub color: Option<[u8; 3]>,
+    /// Whether it is the patient's outline ([`is_external`]): drawn so that
+    /// it never hides the anatomy inside it.
+    pub external: bool,
     /// Its contours that can be drawn.
     pub contours: Vec<Contour>,
     /// The index, from 0, of each of `contours` among its Contour Sequence
@@ -94,12 +102,33 @@ pub fn structure_contours(file: &DicomFile) -> Vec<StructureContours> {
             StructureContours {
                 contours,
                 items,
+                external: is_external(
+                    structure.interpreted_type.as_deref(),
+                    structure.name.as_deref(),
+                ),
                 roi_number: structure.roi_number,
                 name: structure.name,
                 color: structure.color,
             }
         })
         .collect()
+}
+
+/// Whether a structure of RT ROI Interpreted Type (3006,00A4)
+/// `interpreted_type` and ROI Name `name` is the patient's outline: its
+/// type is EXTERNAL; or, with no type given, it is named *Body* or
+/// *External*, in any case.
+pub fn is_external(interpreted_type: Option<&str>, name: Option<&str>) -> bool {
+    match interpreted_type
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    {
+        Some(kind) => kind.eq_ignore_ascii_case("EXTERNAL"),
+        None => name.is_some_and(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("body") || name.eq_ignore_ascii_case("external")
+        }),
+    }
 }
 
 /// The contours of the structure `roi_number` of `file` that can be drawn:
@@ -235,70 +264,21 @@ fn add_whole(section: &mut Section, contour: &Contour, frame: &ViewFrame) {
 /// four times that on a plane that cuts it at a slant). See the module's
 /// description.
 pub fn plane_section(contours: &[Contour], frame: &ViewFrame, half_thickness: f64) -> Section {
-    let normal = frame.normal();
     let mut section = Section::default();
     for contour in contours {
-        let distances: Vec<f64> = contour
-            .points
-            .iter()
-            .map(|p| dot(sub(*p, frame.origin), normal))
-            .collect();
-        if distances.iter().all(|d| d.abs() <= IN_PLANE_MM) {
+        let Cut {
+            whole,
+            edges,
+            crossings,
+        } = cut(contour, frame);
+        if whole {
             add_whole(&mut section, contour, frame);
             continue;
         }
-        let count = contour.points.len();
-        let edges = if contour.closed { count } else { count - 1 };
-        let mut crossings: Vec<ViewPoint> = Vec::new();
-        for i in 0..edges {
-            let j = (i + 1) % count;
-            let (a, b) = (contour.points[i], contour.points[j]);
-            let (da, db) = (distances[i], distances[j]);
-            let (a_on, b_on) = (da.abs() <= IN_PLANE_MM, db.abs() <= IN_PLANE_MM);
-            if a_on && b_on {
-                // An edge in the plane is drawn as it is.
-                section.lines.push(ViewPath {
-                    points: vec![frame.to_view(a), frame.to_view(b)],
-                    closed: false,
-                });
-                continue;
-            }
-            // A point on the plane counts as below it, so a vertex on the
-            // plane is crossed once, by whichever of its edges leaves it
-            // to the other side.
-            let (a_above, b_above) = (da > IN_PLANE_MM, db > IN_PLANE_MM);
-            if a_above == b_above {
-                continue;
-            }
-            let point = if a_on {
-                a
-            } else if b_on {
-                b
-            } else {
-                add_scaled(a, sub(b, a), da / (da - db))
-            };
-            crossings.push(frame.to_view(point));
-        }
+        section.lines.extend(edges);
         if !contour.closed || crossings.len() < 2 {
             continue;
         }
-        // The crossings of a planar contour lie on one line: in order
-        // along whichever axis of the view they spread along most.
-        let spread = |axis: fn(&ViewPoint) -> f64| {
-            let (low, high) = crossings
-                .iter()
-                .map(axis)
-                .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-            high - low
-        };
-        let across = spread(|p| p.0) >= spread(|p| p.1);
-        crossings.sort_by(|p, q| {
-            if across {
-                p.0.total_cmp(&q.0)
-            } else {
-                p.1.total_cmp(&q.1)
-            }
-        });
         let slab = slab_offset(contour, frame, half_thickness);
         for &[start, end] in crossings.as_chunks::<2>().0 {
             section.lines.push(ViewPath {
@@ -317,6 +297,305 @@ pub fn plane_section(contours: &[Contour], frame: &ViewFrame, half_thickness: f6
     }
     section
 }
+
+/// What a reformat's plane makes of one contour.
+struct Cut {
+    /// Whether the contour lies wholly in the plane: drawn as it is.
+    whole: bool,
+    /// Its edges that lie in the plane, each drawn as it is.
+    edges: Vec<ViewPath>,
+    /// Where its other edges cross the plane, in the view's mm, in order
+    /// along the line the contour's plane shares with it.
+    crossings: Vec<ViewPoint>,
+}
+
+/// `contour` cut by the reformat plane `frame`: see [`plane_section`].
+fn cut(contour: &Contour, frame: &ViewFrame) -> Cut {
+    let normal = frame.normal();
+    let distances: Vec<f64> = contour
+        .points
+        .iter()
+        .map(|p| dot(sub(*p, frame.origin), normal))
+        .collect();
+    let mut cut = Cut {
+        whole: distances.iter().all(|d| d.abs() <= IN_PLANE_MM),
+        edges: Vec::new(),
+        crossings: Vec::new(),
+    };
+    if cut.whole {
+        return cut;
+    }
+    let count = contour.points.len();
+    let edges = if contour.closed { count } else { count - 1 };
+    for i in 0..edges {
+        let j = (i + 1) % count;
+        let (a, b) = (contour.points[i], contour.points[j]);
+        let (da, db) = (distances[i], distances[j]);
+        let (a_on, b_on) = (da.abs() <= IN_PLANE_MM, db.abs() <= IN_PLANE_MM);
+        if a_on && b_on {
+            // An edge in the plane is drawn as it is.
+            cut.edges.push(ViewPath {
+                points: vec![frame.to_view(a), frame.to_view(b)],
+                closed: false,
+            });
+            continue;
+        }
+        // A point on the plane counts as below it, so a vertex on the
+        // plane is crossed once, by whichever of its edges leaves it to
+        // the other side.
+        let (a_above, b_above) = (da > IN_PLANE_MM, db > IN_PLANE_MM);
+        if a_above == b_above {
+            continue;
+        }
+        let point = if a_on {
+            a
+        } else if b_on {
+            b
+        } else {
+            add_scaled(a, sub(b, a), da / (da - db))
+        };
+        cut.crossings.push(frame.to_view(point));
+    }
+    // The crossings of a planar contour lie on one line: in order along
+    // whichever axis of the view they spread along most.
+    let crossings = &mut cut.crossings;
+    let spread = |crossings: &[ViewPoint], axis: fn(&ViewPoint) -> f64| {
+        let (low, high) = crossings
+            .iter()
+            .map(axis)
+            .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        high - low
+    };
+    let across = spread(crossings, |p| p.0) >= spread(crossings, |p| p.1);
+    crossings.sort_by(|p, q| {
+        if across {
+            p.0.total_cmp(&q.0)
+        } else {
+            p.1.total_cmp(&q.1)
+        }
+    });
+    cut
+}
+
+/// How near two contours' cuts must lie, in the view's mm across them, to
+/// be on one slice.
+const SAME_LEVEL_MM: f64 = 0.05;
+
+/// One slice's cuts of a structure, for [`plane_outline`]: where they lie
+/// across the cuts' direction, how far its slab reaches either side, and
+/// its spans along the cuts.
+struct Level {
+    at: f64,
+    reach: f64,
+    crossings: Vec<f64>,
+    spans: Vec<(f64, f64)>,
+}
+
+/// One structure's outline where the reformat plane `frame` cuts it, in
+/// the view's mm: on a reformat, each contour is cut along one line, its
+/// slice's, and `plane_section` draws those cuts as they are, a stripe a
+/// slice. Here the cuts on neighbouring slices are joined into the
+/// structure's outline instead:
+///
+/// - each slice's cuts, from all its contours, are spans along their line,
+///   even-odd, so a contour inside another is a hole;
+/// - a span joins the span of the next slice it overlaps, when each is the
+///   other's only one; a run of joined spans is one closed outline, its
+///   left ends down one side and its right ends up the other, each end
+///   closed `half_thickness` mm out from its slice across the cuts (as far
+///   as `plane_section`'s fill reaches);
+/// - a slice further from its neighbour than 1.5 of the structure's usual
+///   spacing starts a new run, so an outline never bridges a gap, and
+///   where a span splits or two merge, each run ends there;
+/// - a contour wholly in the plane, an edge in it, and a cut not parallel
+///   to the rest are drawn as `plane_section` draws them.
+pub fn plane_outline(
+    contours: &[Contour],
+    frame: &ViewFrame,
+    half_thickness: f64,
+) -> Vec<ViewPath> {
+    let mut paths = Vec::new();
+    let cuts: Vec<(&Contour, Cut)> = contours
+        .iter()
+        .map(|contour| (contour, cut(contour, frame)))
+        .collect();
+    // The cuts' direction along their line, and across it: from the first
+    // cut that has a length, as one that only touches the plane at a
+    // vertex has none; (1, 0) only if no cut has any.
+    let chord = |crossings: &[ViewPoint]| {
+        let (first, last) = (crossings[0], crossings[crossings.len() - 1]);
+        let (du, dv) = (last.0 - first.0, last.1 - first.1);
+        (du, dv, du.hypot(dv))
+    };
+    let mut along: Option<ViewPoint> = None;
+    for (contour, cut) in &cuts {
+        if cut.whole || !contour.closed || cut.crossings.len() < 2 {
+            continue;
+        }
+        let (du, dv, length) = chord(&cut.crossings);
+        if length > 1e-9 {
+            along = Some((du / length, dv / length));
+            break;
+        }
+        along = Some((1.0, 0.0));
+    }
+    let direction = along.unwrap_or((1.0, 0.0));
+    let across = (-direction.1, direction.0);
+    let mut levels: Vec<Level> = Vec::new();
+    for (
+        contour,
+        Cut {
+            whole,
+            edges,
+            crossings,
+        },
+    ) in cuts
+    {
+        if whole {
+            paths.push(ViewPath {
+                points: contour.points.iter().map(|p| frame.to_view(*p)).collect(),
+                closed: contour.closed,
+            });
+            continue;
+        }
+        paths.extend(edges);
+        if !contour.closed || crossings.len() < 2 {
+            continue;
+        }
+        let first = crossings[0];
+        let (du, dv, length) = chord(&crossings);
+        if length > 1e-9 && (du * across.0 + dv * across.1).abs() > 1e-3 * length {
+            // Not parallel to the others: drawn as it is.
+            for &[start, end] in crossings.as_chunks::<2>().0 {
+                paths.push(ViewPath {
+                    points: vec![start, end],
+                    closed: false,
+                });
+            }
+            continue;
+        }
+        let at = first.0 * across.0 + first.1 * across.1;
+        let reach = slab_offset(contour, frame, half_thickness)
+            .map_or(0.0, |(u, v)| (u * across.0 + v * across.1).abs());
+        let positions = crossings
+            .iter()
+            .map(|p| p.0 * direction.0 + p.1 * direction.1);
+        match levels
+            .iter_mut()
+            .find(|level| (level.at - at).abs() <= SAME_LEVEL_MM)
+        {
+            Some(level) => {
+                level.crossings.extend(positions);
+                level.reach = level.reach.max(reach);
+            }
+            None => levels.push(Level {
+                at,
+                reach,
+                crossings: positions.collect(),
+                spans: Vec::new(),
+            }),
+        }
+    }
+    if along.is_none() {
+        return paths;
+    }
+    levels.sort_by(|a, b| a.at.total_cmp(&b.at));
+    for level in &mut levels {
+        level.crossings.sort_by(f64::total_cmp);
+        level.spans = level
+            .crossings
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[start, end]| (start, end))
+            .filter(|(start, end)| end > start)
+            .collect();
+    }
+    let ats: Vec<f64> = levels.iter().map(|level| level.at).collect();
+    let usual = usual_spacing(&spacings(&ats));
+    let neighbours = |k: usize| {
+        usual.is_some_and(|usual| ats[k + 1] - ats[k] <= OUTLINE_GAP_FACTOR * usual + 1e-6)
+    };
+    // Each span's links to the overlapping spans of the next slice and of
+    // the one before it.
+    let overlaps = |a: (f64, f64), b: (f64, f64)| a.0 <= b.1 && b.0 <= a.1;
+    let links = |k: usize, i: usize, next: bool| -> Vec<usize> {
+        let other = if next { k + 1 } else { k.wrapping_sub(1) };
+        let joined = if next {
+            k + 1 < levels.len() && neighbours(k)
+        } else {
+            k > 0 && neighbours(k - 1)
+        };
+        if !joined {
+            return Vec::new();
+        }
+        let span = levels[k].spans[i];
+        (0..levels[other].spans.len())
+            .filter(|j| overlaps(span, levels[other].spans[*j]))
+            .collect()
+    };
+    // The span a span carries on into, if it is each other's only one.
+    let carries = |k: usize, i: usize| -> Option<usize> {
+        match links(k, i, true)[..] {
+            [j] if links(k + 1, j, false) == [i] => Some(j),
+            _ => None,
+        }
+    };
+    let point = |position: f64, at: f64| {
+        (
+            direction.0 * position + across.0 * at,
+            direction.1 * position + across.1 * at,
+        )
+    };
+    for k in 0..levels.len() {
+        for i in 0..levels[k].spans.len() {
+            // A run starts at a span that no span before carries on into.
+            let continued = k > 0
+                && match links(k, i, false)[..] {
+                    [j] => carries(k - 1, j) == Some(i),
+                    _ => false,
+                };
+            if continued {
+                continue;
+            }
+            let mut run = vec![(k, i)];
+            while let Some(&(level, span)) = run.last() {
+                match carries(level, span) {
+                    Some(next) => run.push((level + 1, next)),
+                    None => break,
+                }
+            }
+            let (first, last) = (run[0], run[run.len() - 1]);
+            let (top, bottom) = (&levels[first.0], &levels[last.0]);
+            let mut points = Vec::with_capacity(run.len() * 2 + 4);
+            let start = top.spans[first.1].0;
+            points.push(point(start, top.at - top.reach));
+            points.extend(
+                run.iter()
+                    .map(|&(level, span)| point(levels[level].spans[span].0, levels[level].at)),
+            );
+            let end = bottom.spans[last.1].1;
+            points.push(point(bottom.spans[last.1].0, bottom.at + bottom.reach));
+            points.push(point(end, bottom.at + bottom.reach));
+            points.extend(
+                run.iter()
+                    .rev()
+                    .map(|&(level, span)| point(levels[level].spans[span].1, levels[level].at)),
+            );
+            points.push(point(top.spans[first.1].1, top.at - top.reach));
+            points.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 1e-9);
+            paths.push(ViewPath {
+                points,
+                closed: true,
+            });
+        }
+    }
+    paths
+}
+
+/// Slices further apart than this many of a structure's usual spacings
+/// have a gap between them, which its outline does not bridge.
+const OUTLINE_GAP_FACTOR: f64 = 1.5;
 
 /// How far, in the view's mm, the slab `half_thickness` either side of
 /// `contour`'s plane reaches from the line where `frame` cuts it: along
@@ -822,5 +1101,216 @@ mod tests {
         assert_eq!(fill_spans(&[diamond], 5.0), [(0.0, 10.0)]);
         // Fewer than three points enclose nothing.
         assert!(fill_spans(&[vec![(0.0, 0.0), (5.0, 9.0)]], 5.0).is_empty());
+    }
+
+    /// A circle of `radius` about (`x`, `y`) on the axial plane `z`, of 32
+    /// points.
+    fn ring(x: f64, y: f64, z: f64, radius: f64) -> Contour {
+        Contour {
+            points: (0..32)
+                .map(|i| {
+                    let t = f64::from(i) / 32.0 * std::f64::consts::TAU;
+                    [x + radius * t.cos(), y + radius * t.sin(), z]
+                })
+                .collect(),
+            closed: true,
+        }
+    }
+
+    /// A sphere of `radius` about (`x`, 0, `z0`) as a planning system
+    /// contours it: a circle on each axial slice 2 mm apart that cuts it.
+    fn sphere(x: f64, z0: f64, radius: f64) -> Vec<Contour> {
+        (-10..=10)
+            .map(|i| z0 + f64::from(i) * 2.0)
+            .filter(|z| (z - z0).abs() < radius)
+            .map(|z| ring(x, 0.0, z, (radius * radius - (z - z0).powi(2)).sqrt()))
+            .collect()
+    }
+
+    /// A coronal reformat through y 0, wide enough for the tests' shapes:
+    /// x across from −40, z down from 40.
+    fn wide_coronal() -> ViewFrame {
+        ViewFrame {
+            origin: [-40.0, 0.0, 40.0],
+            right: X,
+            down: [0.0, 0.0, -1.0],
+            size: [80.0, 80.0],
+        }
+    }
+
+    // Bug 1034: a sphere's slices, cut by a coronal plane through it, are
+    // one closed outline round it, not a stripe a slice.
+    #[test]
+    fn a_spheres_slices_cut_by_a_reformat_are_one_outline() {
+        let contours = sphere(0.0, 0.0, 9.0);
+        assert_eq!(contours.len(), 9);
+        let frame = wide_coronal();
+        let stripes = plane_section(&contours, &frame, 1.0);
+        assert_eq!(stripes.lines.len(), 9, "a stripe a slice");
+        let outline = plane_outline(&contours, &frame, 1.0);
+        assert_eq!(outline.len(), 1, "{outline:?}");
+        let path = &outline[0];
+        assert!(path.closed);
+        // Its left and right edges through each slice's cut, and its ends
+        // half a slice past the first and last.
+        assert_eq!(path.points.len(), 2 * 9 + 4);
+        for (x, y) in &path.points {
+            // In the view: x across from −40, z down from 40.
+            let (px, pz) = (x - 40.0, 40.0 - y);
+            assert!(px.hypot(pz) <= 9.0 + 1.0 + 1e-6, "({px}, {pz}) round it");
+        }
+        let widest = path
+            .points
+            .iter()
+            .map(|(x, _)| x - 40.0)
+            .fold(0.0_f64, |most, x| most.max(x.abs()));
+        assert!(
+            (widest - 9.0).abs() < 0.1,
+            "as wide as the sphere: {widest}"
+        );
+        let (top, bottom) = path
+            .points
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), (_, y)| {
+                (lo.min(*y), hi.max(*y))
+            });
+        assert!(
+            (top - (40.0 - 9.0)).abs() < 1e-6,
+            "the top slice's slab: {top}"
+        );
+        assert!((bottom - (40.0 + 9.0)).abs() < 1e-6, "{bottom}");
+        // A plane that misses it: nothing.
+        let past = ViewFrame {
+            origin: [-40.0, 20.0, 40.0],
+            ..frame
+        };
+        assert!(plane_outline(&contours, &past, 1.0).is_empty());
+    }
+
+    // Two lobes on the same slices are an outline each; one that splits
+    // into two ends where it splits, and each lobe is an outline from
+    // there, so no outline bridges the space between them.
+    #[test]
+    fn two_lobes_are_two_outlines_and_a_split_ends_the_run() {
+        let frame = wide_coronal();
+        let mut lobes = sphere(-15.0, 0.0, 8.0);
+        lobes.extend(sphere(15.0, 0.0, 8.0));
+        let outlines = plane_outline(&lobes, &frame, 1.0);
+        assert_eq!(outlines.len(), 2, "{outlines:?}");
+        for outline in &outlines {
+            let xs: Vec<f64> = outline.points.iter().map(|(x, _)| x - 40.0).collect();
+            let all_left = xs.iter().all(|x| *x < -6.0);
+            let all_right = xs.iter().all(|x| *x > 6.0);
+            assert!(all_left || all_right, "one lobe each: {xs:?}");
+        }
+        // A trunk of three slices under the two lobes, which it joins: a
+        // trunk's top slice overlaps both lobes' bottom slices.
+        let mut forked: Vec<Contour> = (0..3)
+            .map(|i| {
+                let z = -20.0 - f64::from(i) * 2.0;
+                ring(0.0, 0.0, z, 25.0)
+            })
+            .collect();
+        for z in [-18.0, -16.0] {
+            forked.push(ring(-15.0, 0.0, z, 6.0));
+            forked.push(ring(15.0, 0.0, z, 6.0));
+        }
+        let outlines = plane_outline(&forked, &frame, 1.0);
+        assert_eq!(outlines.len(), 3, "the trunk, and each lobe: {outlines:?}");
+        // A hole: a ring inside another on each slice keeps its inside out.
+        let holed: Vec<Contour> = (0..4)
+            .flat_map(|i| {
+                let z = f64::from(i) * 2.0;
+                [ring(0.0, 0.0, z, 20.0), ring(0.0, 0.0, z, 8.0)]
+            })
+            .collect();
+        let outlines = plane_outline(&holed, &frame, 1.0);
+        assert_eq!(outlines.len(), 2, "either side of the hole");
+        for outline in &outlines {
+            assert!(
+                outline
+                    .points
+                    .iter()
+                    .all(|(x, _)| (x - 40.0).abs() >= 8.0 - 0.5),
+                "nothing drawn in the hole"
+            );
+        }
+    }
+
+    // A gap in a structure's slices, wider than its spacing, is not
+    // bridged; a contour wholly in the plane is drawn as it is.
+    #[test]
+    fn an_outline_never_bridges_a_gap_in_the_slices() {
+        let frame = wide_coronal();
+        let contours: Vec<Contour> = [0.0, 2.0, 4.0, 14.0, 16.0]
+            .iter()
+            .map(|z| ring(0.0, 0.0, *z, 5.0))
+            .collect();
+        assert_eq!(plane_outline(&contours, &frame, 1.0).len(), 2);
+        // A contour on the coronal plane itself.
+        let flat = Contour {
+            points: vec![[-2.0, 0.0, 1.0], [2.0, 0.0, 1.0], [2.0, 0.0, 3.0]],
+            closed: true,
+        };
+        let outline = plane_outline(std::slice::from_ref(&flat), &frame, 1.0);
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].points.len(), 3, "as it is");
+        // One slice alone: a box half a slice either side of it.
+        let one = plane_outline(&[ring(0.0, 0.0, 0.0, 5.0)], &frame, 1.0);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].points.len(), 6, "{:?}", one[0].points);
+    }
+
+    // On a reformat turned in its plane, the cuts are not level in the
+    // view. A first contour that only touches the plane at a vertex has a
+    // cut of no length, which must not set the cuts' direction: the
+    // sphere's slices are still one outline, not a stripe a slice.
+    #[test]
+    fn a_cut_of_no_length_does_not_set_the_direction() {
+        let turn = 20f64.to_radians();
+        let (c, s) = (turn.cos(), turn.sin());
+        let frame = ViewFrame {
+            origin: [0.0, 0.0, 0.0],
+            right: [c, 0.0, s],
+            down: [s, 0.0, -c],
+            size: [80.0, 80.0],
+        };
+        // A diamond on z 30 whose one corner touches y 0, the rest beyond.
+        let touching = Contour {
+            points: vec![
+                [0.0, 0.0, 30.0],
+                [4.0, 4.0, 30.0],
+                [0.0, 8.0, 30.0],
+                [-4.0, 4.0, 30.0],
+            ],
+            closed: true,
+        };
+        let mut contours = vec![touching];
+        contours.extend(sphere(0.0, 0.0, 9.0));
+        let outline = plane_outline(&contours, &frame, 1.0);
+        let closed: Vec<&ViewPath> = outline.iter().filter(|path| path.closed).collect();
+        assert_eq!(closed.len(), 1, "{outline:?}");
+        assert_eq!(closed[0].points.len(), 2 * 9 + 4);
+        assert!(
+            outline.iter().filter(|path| !path.closed).all(|path| {
+                let (a, b) = (path.points[0], path.points[path.points.len() - 1]);
+                close_point(a, b)
+            }),
+            "no stripes: {outline:?}"
+        );
+    }
+
+    #[test]
+    fn the_patients_outline_is_its_external_structure_or_body_by_name() {
+        assert!(is_external(Some("EXTERNAL"), Some("Skin")));
+        assert!(is_external(Some(" external "), None));
+        assert!(
+            !is_external(Some("ORGAN"), Some("Body")),
+            "the type decides"
+        );
+        assert!(is_external(None, Some("BODY")));
+        assert!(is_external(Some(""), Some(" External")));
+        assert!(!is_external(None, Some("Body_PRV")));
+        assert!(!is_external(None, None));
     }
 }

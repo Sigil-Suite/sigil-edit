@@ -114,16 +114,21 @@ impl Picker for FakePicker {
     }
 }
 
-/// A link opener that records the links it is asked to open, and opens
-/// none.
+/// A link opener that records the links it is asked to open, and the
+/// files to show in their folder, and opens none.
 #[derive(Default)]
 pub(crate) struct FakeLinks {
     pub(crate) opened: RefCell<Vec<String>>,
+    pub(crate) shown: RefCell<Vec<PathBuf>>,
 }
 
 impl LinkOpener for FakeLinks {
     fn open(&self, url: &str) {
         self.opened.borrow_mut().push(url.to_owned());
+    }
+
+    fn show_in_folder(&self, file: &std::path::Path) {
+        self.shown.borrow_mut().push(file.to_path_buf());
     }
 }
 
@@ -186,8 +191,22 @@ impl Drop for SessionDir {
     }
 }
 
+/// The narrowest window that shows the inspector open: one pixel wider
+/// than the minimum window, where it folds to its rail (bug 1035).
+pub(crate) const INSPECTOR_WINDOW_WIDTH: f32 = crate::layout::INSPECTOR_FOLD_WIDTH + 1.0;
+
+/// Widens `session`'s window to [`INSPECTOR_WINDOW_WIDTH`], at the minimum
+/// height, so the inspector is open: for the tests of what it shows.
+pub(crate) fn unfold_inspector(session: &Session) {
+    session
+        .window()
+        .window()
+        .set_size(LogicalSize::new(INSPECTOR_WINDOW_WIDTH, 700.0));
+}
+
 /// A headless session at 1024 × 700 that reads inline, with `picker`, and
-/// opens no links.
+/// opens no links. The inspector is folded to its rail there: see
+/// [`unfold_inspector`].
 pub(crate) fn open_session(picker: Rc<FakePicker>) -> Session {
     open_session_with_links(picker, Rc::new(NoLinks))
 }

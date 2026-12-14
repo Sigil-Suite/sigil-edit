@@ -108,6 +108,9 @@ fn smoke_agent_edit_waits_for_approved_save() {
     assert_eq!(card.badge, "AGENT");
     assert!(card.agent);
     assert_eq!(card.tool, "set_element");
+    // Pending changes are in the inspector, which folds to its rail at the
+    // minimum window (bug 1035): one pixel wider shows it.
+    slint::ComponentHandle::window(window).set_size(slint::LogicalSize::new(1025.0, 700.0));
     assert_eq!(
         find(window, "Agent tool").accessible_value().as_deref(),
         Some("set_element")

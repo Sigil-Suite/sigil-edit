@@ -26,6 +26,9 @@ export struct DeidValueRow {
     note: string,
     invalid: bool,
     removable: bool,
+    // Not typed in: Patient Name and Patient ID while the scope holds
+    // several patients, each given a pseudonym of its own (story 1044).
+    read-only: bool,
 }
 
 // One attribute *+ Add attribute…* offers.
@@ -101,6 +104,7 @@ component DeidField inherits Rectangle {
     in property <string> placeholder;
     in property <string> label;
     in property <bool> invalid;
+    in property <bool> read-only: false;
     callback edited(string);
 
     init => {
@@ -116,7 +120,7 @@ component DeidField inherits Rectangle {
     border-radius: 6px;
     border-width: 1px;
     border-color: root.invalid ? Tokens.err : (input.has-focus ? Tokens.accent : Tokens.line2);
-    background: Tokens.sunk;
+    background: root.read-only ? transparent : Tokens.sunk;
 
     if input.text == "": Text {
         x: 8px;
@@ -135,14 +139,16 @@ component DeidField inherits Rectangle {
         x: 8px;
         width: parent.width - 16px;
         height: parent.height;
-        color: Tokens.fg;
+        color: root.read-only ? Tokens.muted : Tokens.fg;
         selection-background-color: Tokens.accentbg;
         selection-foreground-color: Tokens.fg;
         font-family: Tokens.mono-font;
         font-size: Tokens.small-size;
         vertical-alignment: center;
         single-line: true;
+        read-only: root.read-only;
         accessible-role: text-input;
+        accessible-read-only: root.read-only;
         accessible-label: root.label;
         accessible-value: self.text;
         edited => {
@@ -162,12 +168,12 @@ component DeidLabel inherits Text {
 // opened by File › De-identify… for the current patient. A modal card on
 // `panel`, 1 px `line2` border, 12 px radius. Four parts: the title bar
 // (the title, the patient and *always written as copies*, the scope list,
-// ✕); the settings column, taking the free width; the 360 px *Before you
+// ×); the settings column, taking the free width; the 360 px *Before you
 // export* column on `sunk`; and the footer (the note, *Cancel*, and the
 // primary button). The columns sit side by side and each scrolls, so the
 // card fits the 1024 × 700 window.
 //
-// Rust works out everything shown (`src/deidentify.rs`). ✕, *Cancel* and Esc
+// Rust works out everything shown (`src/deidentify.rs`). ×, *Cancel* and Esc
 // raise `cancelled`: nothing is written, and a run writing is stopped. The
 // primary button raises `confirmed`, which writes the copies; what the run
 // did shows at the top of *Before you export*. No control saves in place.
@@ -186,6 +192,8 @@ export component DeidentifyPanel inherits Rectangle {
     in property <bool> can-save-values;
     in property <bool> save-values;
     in property <string> saved-note;
+    in property <string> keep-names-text;
+    in property <bool> keep-names;
     in property <string> regenerate-text;
     in property <bool> regenerate;
     in property <bool> regenerate-enabled;
@@ -226,6 +234,7 @@ export component DeidentifyPanel inherits Rectangle {
     callback save-toggled(bool);
     callback load-saved();
     callback forget-saved();
+    callback keep-names-toggled(bool);
     callback regenerate-toggled(bool);
     callback choose-output-folder();
     callback confirmed();
@@ -309,7 +318,7 @@ export component DeidentifyPanel inherits Rectangle {
                 }
 
                 Text {
-                    text: "✕";
+                    text: "×";
                     color: Tokens.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -401,6 +410,16 @@ export component DeidentifyPanel inherits Rectangle {
                         }
                     }
 
+                    // *Keep structure names*: SigilEdit's own, not the
+                    // profile's (the note under it says what happens).
+                    DeidCheck {
+                        text: root.keep-names-text;
+                        checked: root.keep-names;
+                        toggled(on) => {
+                            root.keep-names-toggled(on);
+                        }
+                    }
+
                     for note in root.option-notes: Text {
                         text: note;
                         color: Tokens.muted;
@@ -486,6 +505,7 @@ export component DeidentifyPanel inherits Rectangle {
                                         value: row.value;
                                         placeholder: row.placeholder;
                                         invalid: row.invalid;
+                                        read-only: row.read-only;
                                         label: row.name;
                                         edited(text) => {
                                             root.value-edited(r, text);
@@ -515,7 +535,7 @@ export component DeidentifyPanel inherits Rectangle {
                                             }
 
                                             Text {
-                                                text: "✕";
+                                                text: "×";
                                                 color: Tokens.muted;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;

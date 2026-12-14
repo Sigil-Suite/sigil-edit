@@ -2,14 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! An RT Structure Set in 3D (11.7): each structure's contours stacked in
-//! patient space, in its colour, and its optional surface.
+//! An RT Structure Set in 3D (11.7): each structure's outline where the
+//! slice plane shown cuts it, in patient space, in its colour, and its
+//! optional surface.
 //!
-//! - [`stacked_contours`]: a 3D line per contour of each structure the
+//! - [`slice_contours`]: a 3D line per contour, of each structure the
 //!   Structures section draws ([`super::super::overlay::StructureOverlays::drawn`]),
-//!   so a structure hidden by its checkbox, or with no colour or no
-//!   contours, draws nothing in 3D as in 2D. A closed contour's line is
-//!   closed.
+//!   that lies on the slice plane the 3D view shows, as the Axial view
+//!   draws it: so a structure hidden by its checkbox, or with no colour or
+//!   no contours, draws nothing in 3D as in 2D. A closed contour's line is
+//!   closed. Every slice's contour stacked (0.3.0) drew each structure as
+//!   stripes, which with dozens of structures hid the volume and cost tens
+//!   of ms a draw (bug 1034): its shape in 3D is its surface.
 //! - [`occupancy`]: a structure's inside as a grid of 1 and 0 on its
 //!   contours' own planes, each at its true position: each plane's contours
 //!   filled even-odd ([`fill_spans`]) on a grid of cells about
@@ -21,7 +25,8 @@
 use super::super::contours::{Contour, ViewPoint, fill_spans};
 use super::super::geometry::{spacings, usual_spacing};
 use super::super::overlay::Drawn;
-use super::super::volume::{Geometry, Vec3, Volume, VolumeSlice, cross, dot, normalize};
+use super::super::reformat::ViewFrame;
+use super::super::volume::{Geometry, Vec3, Volume, VolumeSlice, cross, dot, normalize, sub};
 use super::{CONTOUR_WIDTH, Line3};
 
 /// The occupancy grid's cell, in mm.
@@ -35,9 +40,11 @@ pub const OCCUPANCY_MAX_CELLS: usize = 256;
 /// gap between them.
 const GAP_FACTOR: f64 = 1.5;
 
-/// The contours of `drawn`, each a line in its structure's colour, in
-/// order: see the module description.
-pub fn stacked_contours(drawn: &[Drawn]) -> Vec<Line3> {
+/// The contours of `drawn` that lie on the plane `frame`, each point
+/// within `tolerance` mm of it along its normal, each a line in its
+/// structure's colour, in order: see the module description.
+pub fn slice_contours(drawn: &[Drawn], frame: &ViewFrame, tolerance: f64) -> Vec<Line3> {
+    let normal = frame.normal();
     drawn
         .iter()
         .flat_map(|structure| {
@@ -45,7 +52,13 @@ pub fn stacked_contours(drawn: &[Drawn]) -> Vec<Line3> {
             structure
                 .contours
                 .iter()
-                .filter(|contour| !contour.points.is_empty())
+                .filter(move |contour| {
+                    !contour.points.is_empty()
+                        && contour
+                            .points
+                            .iter()
+                            .all(|p| dot(sub(*p, frame.origin), normal).abs() <= tolerance)
+                })
                 .map(move |contour| Line3 {
                     points: contour.points.clone(),
                     closed: contour.closed,
@@ -181,7 +194,6 @@ mod tests {
     use super::*;
     use crate::graphics::overlay::DrawStyle;
     use crate::graphics::scene3d::isosurface::isosurface;
-    use crate::graphics::volume::sub;
 
     fn square(z: f64, half: f64) -> Contour {
         Contour {
@@ -196,38 +208,53 @@ mod tests {
     }
 
     #[test]
-    fn contours_stack_in_their_structures_colour_closed_as_they_are() {
-        let ptv = vec![square(0.0, 4.0), square(2.0, 4.0)];
+    fn the_contours_on_the_slice_plane_show_in_their_structures_colour() {
+        let ptv = vec![square(0.0, 4.0), square(2.0, 4.0), square(4.0, 4.0)];
         let open = vec![Contour {
-            points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            points: vec![[0.0, 0.0, 2.0], [1.0, 0.0, 2.0]],
             closed: false,
         }];
         let drawn = [
             Drawn {
                 roi_number: "1",
                 color: [255, 0, 0],
+                external: false,
                 contours: &ptv,
-                items: &[0, 1],
+                items: &[0, 1, 2],
                 style: DrawStyle::Line,
             },
             Drawn {
                 roi_number: "2",
                 color: [0, 255, 0],
+                external: false,
                 contours: &open,
                 items: &[0],
                 style: DrawStyle::Fill,
             },
         ];
-        let lines = stacked_contours(&drawn);
-        assert_eq!(lines.len(), 3);
+        // The axial plane at z 2, a little off it within the tolerance.
+        let plane = |z: f64| ViewFrame {
+            origin: [-8.0, -8.0, z],
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            size: [16.0, 16.0],
+        };
+        let lines = slice_contours(&drawn, &plane(2.2), 0.5);
+        assert_eq!(
+            lines.len(),
+            2,
+            "one contour each on the plane, not every slice"
+        );
         assert_eq!(lines[0].colour, [255, 0, 0, 255]);
-        assert_eq!(lines[1].points, ptv[1].points, "at its own z");
+        assert_eq!(lines[0].points, ptv[1].points, "at its own z");
         assert!(lines[0].closed);
-        assert_eq!(lines[2].colour, [0, 255, 0, 255]);
-        assert!(!lines[2].closed, "an open contour stays open");
+        assert_eq!(lines[1].colour, [0, 255, 0, 255]);
+        assert!(!lines[1].closed, "an open contour stays open");
+        // Between the slices: none.
+        assert!(slice_contours(&drawn, &plane(1.0), 0.5).is_empty());
         // A hidden structure, or one with no colour, is not among those
         // drawn: nothing.
-        assert!(stacked_contours(&[]).is_empty());
+        assert!(slice_contours(&[], &plane(2.0), 0.5).is_empty());
     }
 
     // The occupancy of a prism: three 8 mm squares 2 mm apart.

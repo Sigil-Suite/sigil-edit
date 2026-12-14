@@ -12,7 +12,11 @@
 //! image. Until a series is chosen, every viewport shows the renderer's
 //! test slice.
 //!
-//! Opening files reads no pixel data (2.3). Choosing a series in the
+//! Opening files reads no pixel data (2.3). Opening the tab chooses the
+//! series it shows when none is chosen, the one selected in the patient
+//! tree or else the first, as does adding the first image series or
+//! closing the chosen one while the tab is shown, so the select never
+//! shows a series that is not loaded (bug 1032). Choosing a series in the
 //! select loads that series' pixels, and only that series', through
 //! `sigiledit_model::pixels`: on a thread of its own on the desktop, and a
 //! file at a time between the browser's events in the web build. While it
@@ -103,6 +107,19 @@
 //! (`sigiledit_model::graphics::overlay`). On a series of another Frame of
 //! Reference nothing is drawn and the section takes no clicks. Drawing
 //! changes no tag and writes nothing.
+//!
+//! With dozens of structures (bug 1034, HNC_001's 49): a reformat draws
+//! each structure as its outline where its plane cuts it
+//! ([`plane_outline`]), not a stripe a slice, and the patient's outline
+//! (Body, an EXTERNAL structure) filled is fainter, so it never hides the
+//! anatomy. *Show all* and *Hide all* head the section, and rows are chosen
+//! several at once (`sigiledit_model::selection`): a click on a row's name
+//! selects it, Shift + click a range, Ctrl + click (Cmd + click) one more
+//! or one less; a checkbox of a selected row shows or hides every row
+//! selected. The beam's-eye view's legend lists the same rows, with the
+//! same controls, on the same state. A resize step's coarse draw leaves the
+//! structures out of the 2D views; the draw once the size settles draws
+//! them again.
 //!
 //! The RT Dose drawn on the chosen series (SE-72; 11.8, 11.23) is the
 //! patient's first that shares its Frame of Reference, else its first
@@ -232,8 +249,8 @@ use sigiledit_model::graphics::beam_geometry::{
 };
 use sigiledit_model::graphics::beams::{BeamLayers, BeamSelection, DrawnBeam, Mark, beam_marks};
 use sigiledit_model::graphics::contours::{
-    Contour, Section, StructureContours, ViewPoint, fill_spans, native_section, on_slice_tolerance,
-    plane_section, structure_contours,
+    Contour, Section, StructureContours, ViewPath, ViewPoint, fill_spans, native_section,
+    on_slice_tolerance, plane_outline, plane_section, structure_contours,
 };
 use sigiledit_model::graphics::crosshair;
 use sigiledit_model::graphics::dose::draw::{
@@ -252,8 +269,8 @@ use sigiledit_model::graphics::input::{
 use sigiledit_model::graphics::keymap::{self, KeyCommand, KeyName};
 use sigiledit_model::graphics::link::{
     ContourLines, HINT_TEXT, IMAGE_ONLY_TEXT, Selected, StructureLinks, beam_listed,
-    beam_path_text, beam_row, beam_selected_by, beam_selection_text, clicked, dose_listed,
-    dose_row, hit_test, selection_text,
+    beam_path_text, beam_row, beam_selected_by, beam_selection_text, clicked, distance_to_path,
+    dose_listed, dose_row, hit_test, selection_text,
 };
 use sigiledit_model::graphics::nm::NmSelector;
 use sigiledit_model::graphics::oblique::{Tilt, snap_tilt};
@@ -280,7 +297,9 @@ use sigiledit_model::references::Resolved;
 use sigiledit_model::rt::dose::{PlanLink, referenced_plans};
 use sigiledit_model::rt::plan::GANTRY_ANGLE;
 use sigiledit_model::rt::{RtKind, structures::structures};
+use sigiledit_model::selection::RowSelection;
 use sigiledit_model::tags::{self as tag_rows, NodePath, TagExpansion};
+use sigiledit_model::tree::rows::Selection;
 use sigiledit_model::tree::{PatientTree, SeriesKey};
 use sigiledit_model::{FileId, FileSource, ReferenceIndex, Workspace};
 use sigiledit_render::{
@@ -336,6 +355,10 @@ pub const HALO: [u8; 4] = [255, 255, 255, 255];
 
 /// A filled structure's alpha: about 35%, so the image shows through.
 pub const FILL_ALPHA: u8 = 89;
+
+/// The patient's outline's fill's alpha (Body, an EXTERNAL structure):
+/// about 12%, as it covers most of the image (bug 1034).
+pub const EXTERNAL_FILL_ALPHA: u8 = 30;
 
 /// An isodose line's width, in logical pixels.
 const ISODOSE_WIDTH: f32 = 1.5;
@@ -694,15 +717,20 @@ pub struct DoseShown {
 
 /// The RT Dose to show on the series `key` of `tree`, among `workspace`'s
 /// files as they are now. Of the patient's doses, in the tree's order: the
-/// first that shares the series' Frame of Reference, else the first;
-/// `None` when the patient has none. It is enabled only when it shares the
-/// series' Frame of Reference, each read as [`structures_for`] reads it,
-/// with `index`, the reference graph of `workspace` as it is now.
+/// first that shares the series' Frame of Reference and references the
+/// plan `plan` (Referenced RT Plan Sequence), the plan shown beside it,
+/// else the first that shares the frame, else the first; `None` when the
+/// patient has none. A patient may have a dose for each of several plans
+/// on one CT (bug 1032: HNC_001 has three), and the dose drawn with a plan's
+/// beams is that plan's own. It is enabled only when it shares the series'
+/// Frame of Reference, each read as [`structures_for`] reads it, with
+/// `index`, the reference graph of `workspace` as it is now.
 pub fn dose_for(
     workspace: &Workspace,
     index: &ReferenceIndex,
     tree: &PatientTree,
     key: &SeriesKey,
+    plan: Option<FileId>,
 ) -> Option<DoseShown> {
     let series = tree.find_series(key)?;
     let doses: Vec<_> = tree
@@ -726,9 +754,20 @@ pub fn dose_for(
             index.frame_of_reference(file).as_deref(),
         )
     };
+    let of_plan = |dose: FileId| {
+        plan.is_some_and(|plan| {
+            referenced_plans(index, workspace, dose)
+                .into_iter()
+                .any(|link| match link.link {
+                    PlanLink::Found { files, .. } => files.contains(&plan),
+                    PlanLink::Missing => false,
+                })
+        })
+    };
     let dose = doses
         .iter()
-        .find(|open| shares_frame(&open.file))
+        .find(|open| shares_frame(&open.file) && of_plan(open.id))
+        .or_else(|| doses.iter().find(|open| shares_frame(&open.file)))
         .unwrap_or(&doses[0]);
     let prescription = referenced_plans(index, workspace, dose.id)
         .into_iter()
@@ -797,8 +836,11 @@ pub struct PlanShown {
 /// Structure Set Sequence), as the RT Plan module does not require one. A
 /// plan whose frame cannot be found either way is not checked. Of the
 /// patient's photon and ion plans that have one, in the tree's order: the
-/// first that shares the series' Frame of Reference, else the first. Read
-/// with `index`, the reference graph of `workspace` as it is now.
+/// plan `wanted` when it shares the series' Frame of Reference, else the
+/// first that does, else the first. A patient may have several plans on one
+/// CT (bug 1032: HNC_001 has three), and the beam's-eye view opened on a
+/// beam of any of them shows that plan. Read with `index`, the reference
+/// graph of `workspace` as it is now.
 ///
 /// Its beams are drawn for the patient position each one's setup in the
 /// plan gives; one whose setup gives none takes the Patient Position
@@ -811,6 +853,7 @@ pub fn plan_for(
     index: &ReferenceIndex,
     tree: &PatientTree,
     key: &SeriesKey,
+    wanted: Option<FileId>,
 ) -> Option<PlanShown> {
     tree.find_series(key)?;
     // Each plan with the open structure set it references, if any.
@@ -851,9 +894,12 @@ pub fn plan_for(
         })
         .collect();
     let series = series_frame(workspace, index, tree, key);
+    let shares_frame =
+        |plan: &PlanShown| frame_of_reference_matches(series.as_deref(), Some(&plan.frame));
     let (mut plan, set) = plans
         .iter()
-        .find(|(plan, _)| frame_of_reference_matches(series.as_deref(), Some(&plan.frame)))
+        .find(|(plan, _)| Some(plan.file) == wanted && shares_frame(plan))
+        .or_else(|| plans.iter().find(|(plan, _)| shares_frame(plan)))
         .or(plans.first())
         .cloned()?;
     plan.series = set
@@ -960,6 +1006,10 @@ pub struct GraphicsCounts {
     /// Times the 2D views' draws were made, at a size they can be drawn
     /// at, with or without a renderer to draw them.
     pub view_draws: u64,
+    /// Times one 2D view's structures, with any shown, were made into what
+    /// it draws over its image: never in a resize step's coarse draw (bug
+    /// 1034).
+    pub structure_overlays: u64,
 }
 
 /// A clock in ms from a fixed start, for the [`FrameGate`].
@@ -1230,6 +1280,12 @@ pub struct GraphicsState {
     overlays: StructureOverlays,
     /// The Structures section's rows, the window's model.
     structure_rows: Rc<VecModel<StructureLayerRow>>,
+    /// The structures chosen in the Structures section and the beam's-eye
+    /// view's legend, which share it.
+    structure_selection: RowSelection,
+    /// The structures the beam's-eye view drew last, projected, and what
+    /// for: reused while only the view's size changes (bug 1034).
+    bev_structures: bev::BevStructures,
     /// The RT Dose shown on the chosen series, as its file is now; none
     /// without one.
     dose: Option<DoseShown>,
@@ -1273,6 +1329,10 @@ pub struct GraphicsState {
     /// The Series Instance UID of that plan's CT, when its structure set
     /// names one ([`PlanShown::series`]).
     plan_series: Option<String>,
+    /// The RT Plan the beam's-eye view was last opened on, which
+    /// [`plan_for`] shows on a series sharing its frame in place of the
+    /// first such plan: a patient may have several plans on one CT.
+    wanted_plan: Option<FileId>,
     /// The beam list's rows, the window's model.
     beam_rows: Rc<VecModel<BeamRow>>,
     /// The beam whose control-point stepper the Layers panel was last
@@ -1351,6 +1411,8 @@ impl GraphicsState {
             structures: Vec::new(),
             overlays: StructureOverlays::new(),
             structure_rows: Rc::new(VecModel::default()),
+            structure_selection: RowSelection::default(),
+            bev_structures: bev::BevStructures::default(),
             dose: None,
             dose_pixels: DosePixels::Idle,
             dose_volume: None,
@@ -1370,6 +1432,7 @@ impl GraphicsState {
             beams: Vec::new(),
             beam_layers: BeamLayers::new(),
             plan_series: None,
+            wanted_plan: None,
             beam_rows: Rc::new(VecModel::default()),
             stepper_shown_for: std::cell::Cell::new(None),
             panel_focus: PanelFocus::Overlay,
@@ -1870,6 +1933,11 @@ impl GraphicsState {
         if structures_before != self.structures {
             self.structure_serial += 1;
         }
+        // Another structure set's rows are other structures: none chosen.
+        if overlays_before.set() != self.overlays.set() {
+            self.structure_selection.clear();
+        }
+        self.structure_selection.set_len(self.structures.len());
         let selection_gone = self.drop_unselectable();
         overlays_before != self.overlays || structures_before != self.structures || selection_gone
     }
@@ -1940,6 +2008,7 @@ impl GraphicsState {
                     color: slint::Color::from_rgb_u8(r, g, b),
                     visible: self.overlays.visible(index),
                     style: self.overlays.style(index).label().into(),
+                    selected: self.structure_selection.is_selected(index),
                 }
             })
             .collect()
@@ -1982,6 +2051,19 @@ impl GraphicsState {
     /// ([`PlanShown::series`]), if it is known.
     pub fn plan_series(&self) -> Option<&str> {
         self.plan_series.as_deref()
+    }
+
+    /// The RT Plan to show on a series that shares its frame, in place of
+    /// the first such plan ([`plan_for`]), if one was asked for.
+    pub fn wanted_plan(&self) -> Option<FileId> {
+        self.wanted_plan
+    }
+
+    /// Shows the RT Plan `file` from now on on a series that shares its
+    /// frame, as when the beam's-eye view opens on one of its beams. Gives
+    /// whether it was not the plan wanted already.
+    pub fn want_plan(&mut self, file: FileId) -> bool {
+        self.wanted_plan.replace(file) != Some(file)
     }
 
     /// What the views say about the patient position the beams are drawn
@@ -2299,8 +2381,9 @@ impl GraphicsState {
 
     /// Lists the image series of `tree` again, and gives the index of the
     /// series chosen, which stays chosen while it exists. With none chosen,
-    /// the first is shown in the select; it is chosen only when the user
-    /// chooses it.
+    /// the first is shown in the select: while the tab is shown the session
+    /// then chooses the one [`GraphicsState::series_to_choose`] gives, so
+    /// the series shown is the series loaded (bug 1032).
     pub fn set_series(&mut self, tree: &PatientTree) -> usize {
         let series = image_series(tree);
         self.labels.set_vec(
@@ -2317,6 +2400,28 @@ impl GraphicsState {
             self.drop_pixels();
         }
         self.chosen_index().unwrap_or(0)
+    }
+
+    /// The series to choose, by its index in the select, when the tab is
+    /// shown with none chosen (bug 1032): the series `selection` in the
+    /// patient tree is, or is in, when the select lists it; else the
+    /// first. `None` when one is chosen already or none is listed, so
+    /// opening the tab again starts no second load.
+    pub fn series_to_choose(&self, tree: &PatientTree, selection: &Selection) -> Option<usize> {
+        if self.chosen.is_some() || self.series.is_empty() {
+            return None;
+        }
+        let selected = match selection {
+            Selection::None => None,
+            Selection::Series(key) => Some(key.clone()),
+            Selection::Instances(files) => files.first().and_then(|file| {
+                tree.series()
+                    .find(|series| series.instances.iter().any(|i| i.id == *file))
+                    .map(|series| series.key.clone())
+            }),
+        };
+        let at = selected.and_then(|key| self.series.iter().position(|shown| *shown == key));
+        Some(at.unwrap_or(0))
     }
 
     /// The user chose the series at `index` in the select: gives the load
@@ -3678,8 +3783,18 @@ impl NativeView {
     }
 
     /// The lines each contour of `drawn`, the structures shown, draws on
-    /// view `view`, in the view's mm: what a click there can hit.
+    /// view `view`, in the view's mm: what a click there can hit. On a
+    /// reformat that is each structure's outline ([`Native::outline`]), not
+    /// its contours' cuts, so a click inside a structure, away from its
+    /// outline, hits nothing; each piece of the outline counts as the
+    /// contour whose cut lies nearest it.
     fn contour_lines(&self, view: usize, drawn: &[Drawn]) -> Vec<ContourLines> {
+        if self.resampled(view) {
+            return drawn
+                .iter()
+                .flat_map(|structure| self.outline_lines(view, structure))
+                .collect();
+        }
         drawn
             .iter()
             .flat_map(|structure| {
@@ -3696,13 +3811,73 @@ impl NativeView {
             .collect()
     }
 
+    /// `structure`'s outline on reformat `view` as [`ContourLines`]: each
+    /// segment of it given to the contour whose cut, on this plane, lies
+    /// nearest the segment's middle, so a hit on the outline's side between
+    /// two slices, or on an end half a slice out, selects a contour of one
+    /// of those slices.
+    fn outline_lines(&self, view: usize, structure: &Drawn) -> Vec<ContourLines> {
+        let cuts: Vec<(usize, Vec<ViewPath>)> = self
+            .sections(view, structure.contours)
+            .into_iter()
+            .zip(structure.items)
+            .filter(|(section, _)| !section.lines.is_empty())
+            .map(|(section, item)| (*item, section.lines))
+            .collect();
+        if cuts.is_empty() {
+            return Vec::new();
+        }
+        let nearest = |at: ViewPoint| {
+            cuts.iter()
+                .enumerate()
+                .map(|(index, (_, lines))| {
+                    let distance = lines
+                        .iter()
+                        .map(|line| distance_to_path(at, &line.points, line.closed))
+                        .fold(f64::INFINITY, f64::min);
+                    (index, distance)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0, |(index, _)| index)
+        };
+        let mut pieces: Vec<Vec<ViewPath>> = vec![Vec::new(); cuts.len()];
+        for path in self.outline(view, structure.contours) {
+            let points = &path.points;
+            let segments = match points.len() {
+                0 => 0,
+                1 => 1,
+                count if path.closed => count,
+                count => count - 1,
+            };
+            for i in 0..segments {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                pieces[nearest(middle)].push(ViewPath {
+                    points: vec![a, b],
+                    closed: false,
+                });
+            }
+        }
+        cuts.into_iter()
+            .zip(pieces)
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|((item, _), lines)| ContourLines {
+                roi_number: structure.roi_number.to_owned(),
+                item,
+                lines,
+            })
+            .collect()
+    }
+
     /// What `drawn`, the structures shown, draw over view `view`, at
     /// `scale` physical pixels a logical one, `height` physical pixels
     /// high: each structure's fill, when filled, then its lines, in its
     /// colour; a line of `selected` thicker, over a [`HALO`]. On the
     /// native slice, the contours that lie on it, by its true position; on
-    /// a reformat, the contours cut by its plane, each filled across its
-    /// slice. None for a series that is no stack.
+    /// a reformat, each structure's outline where its plane cuts it, filled
+    /// across each contour's slice; the patient's outline filled fainter
+    /// ([`EXTERNAL_FILL_ALPHA`]). None for a series that is no stack.
     fn contours(
         &self,
         view: usize,
@@ -3719,6 +3894,7 @@ impl NativeView {
             let at = transform.to_screen(Point::new(u as f32, v as f32));
             (at.x * scale, at.y * scale)
         };
+        let resampled = self.resampled(view);
         let mut overlays = Vec::new();
         for structure in drawn {
             let sections = self.sections(view, structure.contours);
@@ -3756,28 +3932,76 @@ impl NativeView {
                     })
                     .filter(|(_, spans)| !spans.is_empty())
                     .collect();
+                let alpha = if structure.external {
+                    EXTERNAL_FILL_ALPHA
+                } else {
+                    FILL_ALPHA
+                };
                 overlays.push(Overlay::Fill(FillSpans {
                     rows,
-                    colour: [r, g, b, FILL_ALPHA],
+                    colour: [r, g, b, alpha],
                 }));
+            }
+            let mut line = |points: Vec<(f32, f32)>, closed: bool, highlighted: bool| {
+                overlays.extend(line_overlays(
+                    points,
+                    closed,
+                    [r, g, b, 255],
+                    CONTOUR_WIDTH,
+                    highlighted,
+                    scale,
+                ));
+            };
+            if resampled {
+                // On a reformat, its outline where the plane cuts it (bug
+                // 1034); a contour selected, its cut, highlighted over it.
+                let whole = selected.is_some_and(|s| s.is_structure(structure.roi_number));
+                for path in self.outline(view, structure.contours) {
+                    line(
+                        path.points.into_iter().map(to_pixels).collect(),
+                        path.closed,
+                        whole,
+                    );
+                }
+                if whole {
+                    continue;
+                }
+                for (section, item) in sections.into_iter().zip(structure.items) {
+                    if selected.is_some_and(|s| s.highlights(structure.roi_number, *item)) {
+                        for cut in section.lines {
+                            line(
+                                cut.points.into_iter().map(to_pixels).collect(),
+                                cut.closed,
+                                true,
+                            );
+                        }
+                    }
+                }
+                continue;
             }
             for (section, item) in sections.into_iter().zip(structure.items) {
                 let highlighted = selected
                     .is_some_and(|selected| selected.highlights(structure.roi_number, *item));
-                for line in section.lines {
-                    let points: Vec<(f32, f32)> = line.points.into_iter().map(to_pixels).collect();
-                    overlays.extend(line_overlays(
-                        points,
-                        line.closed,
-                        [r, g, b, 255],
-                        CONTOUR_WIDTH,
+                for path in section.lines {
+                    line(
+                        path.points.into_iter().map(to_pixels).collect(),
+                        path.closed,
                         highlighted,
-                        scale,
-                    ));
+                    );
                 }
             }
         }
         overlays
+    }
+
+    /// The outline of a structure of `contours` where reformat `view`'s
+    /// plane cuts it, in the view's mm ([`plane_outline`]); none for a
+    /// series that is no stack.
+    fn outline(&self, view: usize, contours: &[Contour]) -> Vec<ViewPath> {
+        let (Some(stack), Some(frame)) = (self.viewer.stack(), self.viewer.frame(view)) else {
+            return Vec::new();
+        };
+        plane_outline(contours, &frame, stack.step(NATIVE) / 2.0)
     }
 
     /// How near a point must be to view `view`'s plane, in mm, to lie on
@@ -4567,13 +4791,58 @@ pub(crate) fn show_structures(state: &GraphicsState, window: &AppWindow) {
 
 /// The checkbox of structure `index` was clicked: shows it in every view
 /// if hidden, else hides it.
+///
+/// A checkbox of a row among several selected shows them all, or hides
+/// them all, as it shows or hides its own (bug 1034).
 pub(crate) fn toggle_structure(
     state: &Rc<RefCell<GraphicsState>>,
     window: &AppWindow,
     index: usize,
 ) {
-    let changed = state.borrow_mut().overlays.toggle_visible(index);
+    let changed = {
+        let mut st = state.borrow_mut();
+        let rows = st.structure_selection.acting_on(index);
+        if rows.len() > 1 {
+            let visible = !st.overlays.visible(index);
+            st.overlays.set_visible(&rows, visible)
+        } else {
+            st.overlays.toggle_visible(index)
+        }
+    };
     structure_changed(state, window, changed);
+}
+
+/// *Show all* (`visible`) or *Hide all* of the Structures section or the
+/// beam's-eye view's legend: every structure shown, or hidden, in every
+/// view.
+pub(crate) fn show_all_structures(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    visible: bool,
+) {
+    let changed = state.borrow_mut().overlays.set_visible_all(visible);
+    structure_changed(state, window, changed);
+}
+
+/// A click on structure `index`'s row, Shift held (`shift`) or Ctrl or Cmd
+/// held (`ctrl`): chooses it alone, a range from the anchor to it, or adds
+/// or removes it ([`RowSelection`]). Draws nothing anew in the 2D and 3D
+/// views: only the rows, and the beam's-eye view's legend, change.
+pub(crate) fn click_structure(
+    state: &Rc<RefCell<GraphicsState>>,
+    window: &AppWindow,
+    index: usize,
+    shift: bool,
+    ctrl: bool,
+) {
+    let changed = state
+        .borrow_mut()
+        .structure_selection
+        .click_with(index, shift, ctrl);
+    if changed {
+        show_structures(&state.borrow(), window);
+        bev::draw_bev(state, window);
+    }
 }
 
 /// The draw style of structure `index` was clicked: switches it between
@@ -5538,7 +5807,12 @@ fn view_draws(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) -> Vec<Vie
             ),
             None => Vec::new(),
         };
-        overlays.extend(native.contours(view, scale, full.1, &drawn, selected));
+        // A resize step's coarse draw leaves the structures out: the draw
+        // once the size settles draws them (bug 1034).
+        if !state.resize_coarse && !drawn.is_empty() {
+            state.counts.structure_overlays += 1;
+            overlays.extend(native.contours(view, scale, full.1, &drawn, selected));
+        }
         overlays.extend(native.beams(view, scale, full.1, &beams));
         overlays.extend(native.lines(view, scale).into_iter().map(Overlay::Dashed));
         overlays.extend(native.oblique_overlays(view, scale, full.1));
@@ -6016,7 +6290,7 @@ pub fn webgpu_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{BACKEND_READY, FakePicker, SessionDir, find, open_session};
+    use crate::test_support::{BACKEND_READY, FakePicker, SessionDir, exists, find, open_session};
     use crate::ui::{NoWebGpuStyle, Tokens};
     use slint::{ComponentHandle, Model};
 
@@ -6369,6 +6643,83 @@ mod tests {
         window.invoke_graphics_choose_series((series.len() - 1) as i32);
         assert_eq!(session.graphics().generation, generation);
         assert!(session.workspace().pending().is_empty());
+    }
+
+    // Bug 1032: with none chosen, the series to choose is the one selected
+    // in the patient tree, else the first; choosing it gives its load, and
+    // once one is chosen there is none to choose, so no second load.
+    #[test]
+    fn the_series_to_choose_is_the_one_selected_else_the_first() {
+        let dir = SessionDir::new("graphics-to-choose");
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.open_paths(vec![dir.path("patient")]);
+        let tree = sigiledit_model::tree::build(&session.workspace());
+        let listed = image_series(&tree);
+        assert!(listed.len() >= 2, "the session has two image series");
+        let files = listed_files(&session);
+        let rt = tree
+            .series()
+            .find(|series| series.modality.starts_with("RT"))
+            .and_then(|series| series.instances.first())
+            .map(|instance| instance.id)
+            .expect("an RT object");
+
+        let mut state = GraphicsState::new();
+        assert_eq!(
+            state.series_to_choose(&tree, &Selection::None),
+            None,
+            "none listed yet"
+        );
+        state.set_series(&tree);
+        assert_eq!(state.series_to_choose(&tree, &Selection::None), Some(0));
+        assert_eq!(
+            state.series_to_choose(&tree, &Selection::Series(listed[1].0.clone())),
+            Some(1)
+        );
+        assert_eq!(
+            state.series_to_choose(&tree, &Selection::Instances(vec![files[1][0]])),
+            Some(1),
+            "the series of the instance selected"
+        );
+        assert_eq!(
+            state.series_to_choose(&tree, &Selection::Instances(vec![rt])),
+            Some(0),
+            "an RT object is in no image series: the first"
+        );
+
+        let index = state.series_to_choose(&tree, &Selection::None).unwrap();
+        let request = state.choose(index).expect("its load");
+        assert_eq!(request.key, listed[index].0);
+        assert_eq!(state.series_to_choose(&tree, &Selection::None), None);
+        assert!(state.choose(index).is_none(), "loading already");
+        // The chosen series closed: the first is to be chosen again.
+        state.set_series(&PatientTree::default());
+        state.set_series(&tree);
+        assert_eq!(state.series_to_choose(&tree, &Selection::None), Some(0));
+    }
+
+    // Bug 1032: View › Graphics loads the series the select shows, with no
+    // choice made; opening it again starts no second load.
+    #[test]
+    fn opening_graphics_loads_the_series_it_shows() {
+        let dir = SessionDir::new("graphics-open-loads");
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.open_paths(vec![dir.path("patient")]);
+        assert_eq!(session.graphics().pixels(), &PixelState::Idle, "2.3");
+        let series = listed_files(&session);
+        let window = session.window();
+        window.invoke_open_graphics();
+        assert_eq!(window.get_graphics_series_index(), 0);
+        assert_eq!(loaded_files(&session), series[0]);
+        assert!(window.get_graphics_native_shown());
+        let generation = session.graphics().generation;
+        window.set_main_view(MainView::Tags);
+        window.invoke_open_graphics();
+        assert_eq!(session.graphics().generation, generation, "not again");
+        // Another series chosen stays chosen when the tab opens again.
+        window.invoke_graphics_choose_series(1);
+        window.invoke_open_graphics();
+        assert_eq!(loaded_files(&session), series[1]);
     }
 
     #[test]
@@ -8849,6 +9200,268 @@ mod tests {
         );
     }
 
+    /// The HNC_001-shaped patient (`test_corpus::hnc_session`, its small
+    /// CT) at the minimum window, its CT chosen in Graphics: 49
+    /// structures, Body first, and its plans and doses.
+    fn hnc_session(test: &str) -> (SessionDir, crate::Session) {
+        let spec = test_corpus::HncSpec::QUICK;
+        let dir = SessionDir::with_files(
+            test,
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        graphics_window(window);
+        window.invoke_graphics_choose_series(series_of(&session, "CT"));
+        assert!(session.graphics().native().is_some(), "the CT is loaded");
+        assert_eq!(structure_rows(window).len(), spec.structures);
+        (dir, session)
+    }
+
+    // Bug 1035: at the minimum window, with the HNC_001-shaped patient's
+    // plans giving the toolbar its *B* button, each 2D view's title stays
+    // clear of its toolbar (W/L, +, −, Fit, B, ⋯, ?), which every view
+    // shows while it is the active one.
+    #[test]
+    fn the_toolbar_is_clear_of_each_title_at_the_minimum_window() {
+        use i_slint_backend_testing::ElementHandle;
+        let (_dir, session) = hnc_session("graphics-toolbar-title");
+        let window = session.window();
+        let rect = |element: &ElementHandle| {
+            let (at, size) = (element.absolute_position(), element.size());
+            (at.x, at.y, at.x + size.width, at.y + size.height)
+        };
+        let inside = |inner: (f32, f32, f32, f32), outer: (f32, f32, f32, f32)| {
+            inner.0 >= outer.0 - 0.5
+                && inner.1 >= outer.1 - 0.5
+                && inner.2 <= outer.2 + 0.5
+                && inner.3 <= outer.3 + 0.5
+        };
+        let apart = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1
+        };
+        for (index, (view, title)) in [
+            ("Axial view", window.get_graphics_native_title()),
+            ("Coronal view", window.get_graphics_coronal_title()),
+            ("Sagittal view", window.get_graphics_sagittal_title()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            window.invoke_graphics_view_focused(index as i32);
+            slint::platform::update_timers_and_animations();
+            let area = ElementHandle::find_by_accessible_label(window, view)
+                .map(|e| rect(&e))
+                .max_by(|a, b| (a.2 - a.0).total_cmp(&(b.2 - b.0)))
+                .unwrap();
+            let buttons: Vec<_> = ["Window/level tool", "Shortcuts"]
+                .iter()
+                .map(|label| {
+                    ElementHandle::find_by_accessible_label(window, label)
+                        .map(|b| rect(&b))
+                        .find(|r| inside(*r, area))
+                        .unwrap_or_else(|| panic!("{label} in the {view}"))
+                })
+                .collect();
+            let toolbar = (buttons[0].0, buttons[0].1, buttons[1].2, buttons[1].3);
+            let shown = ElementHandle::find_by_accessible_label(window, &title)
+                .map(|t| rect(&t))
+                .find(|r| inside(*r, area))
+                .unwrap_or_else(|| panic!("the title {title:?} in the {view}"));
+            assert!(
+                apart(shown, toolbar),
+                "{view}: the title {title:?} {shown:?} is clear of the toolbar {toolbar:?}"
+            );
+        }
+    }
+
+    /// Which rows show, and which are chosen.
+    fn shown_and_chosen(rows: &[StructureLayerRow]) -> (Vec<bool>, Vec<usize>) {
+        (
+            rows.iter().map(|row| row.visible).collect(),
+            rows.iter()
+                .enumerate()
+                .filter(|(_, row)| row.selected)
+                .map(|(index, _)| index)
+                .collect(),
+        )
+    }
+
+    // Bug 1034: *Show all* and *Hide all* show or hide all 49 structures at
+    // once; a click on a name chooses its row, Shift + click a range and
+    // Ctrl + click one more or one less; a chosen row's checkbox shows or
+    // hides every chosen row, another row's only its own. The beam's-eye
+    // view's legend lists the same rows, chosen and shown alike, and its
+    // own *Show all* acts on the same state. None is an edit.
+    #[test]
+    fn show_all_hide_all_and_several_rows_at_once_in_the_list_and_the_legend() {
+        let (_dir, session) = hnc_session("graphics-structures-bulk");
+        let window = session.window();
+        let count = structure_rows(window).len();
+        assert!(exists(window, "Show all structures"));
+        assert!(exists(window, "Hide all structures"));
+        window.invoke_graphics_structures_show_all(false);
+        assert_eq!(
+            shown_and_chosen(&structure_rows(window)).0,
+            vec![false; count]
+        );
+        assert_eq!(session.graphics().overlays().visible_count(), 0);
+        let colours: Vec<[u8; 4]> = session
+            .graphics()
+            .structures()
+            .iter()
+            .filter_map(|structure| structure.color)
+            .map(|[r, g, b]| [r, g, b, 255])
+            .collect();
+        // An isodose line of a structure's colour is the dose's.
+        let isodose: Vec<[u8; 4]> = window
+            .get_graphics_dose_levels()
+            .iter()
+            .map(|level| {
+                let c = level.color;
+                [c.red(), c.green(), c.blue(), 255]
+            })
+            .collect();
+        let colours: Vec<[u8; 4]> = colours
+            .into_iter()
+            .filter(|colour| !isodose.contains(colour))
+            .collect();
+        assert!(!colours.is_empty());
+        assert!(
+            session
+                .graphics_lines()
+                .iter()
+                .all(|line| !colours.contains(&line.colour)),
+            "no structure is drawn"
+        );
+        window.invoke_graphics_structures_show_all(true);
+        assert_eq!(
+            shown_and_chosen(&structure_rows(window)).0,
+            vec![true; count]
+        );
+
+        // Choose 2, then 2 to 5, then leave 3 out.
+        window.invoke_graphics_structure_clicked(2, false, false);
+        assert_eq!(shown_and_chosen(&structure_rows(window)).1, [2]);
+        window.invoke_graphics_structure_clicked(5, true, false);
+        assert_eq!(shown_and_chosen(&structure_rows(window)).1, [2, 3, 4, 5]);
+        window.invoke_graphics_structure_clicked(3, false, true);
+        assert_eq!(shown_and_chosen(&structure_rows(window)).1, [2, 4, 5]);
+        // A chosen row's checkbox: every chosen row.
+        window.invoke_graphics_structure_toggled(4);
+        let (shown, chosen) = shown_and_chosen(&structure_rows(window));
+        assert_eq!(chosen, [2, 4, 5], "still chosen");
+        let hidden: Vec<usize> = (0..count).filter(|index| !shown[*index]).collect();
+        assert_eq!(hidden, [2, 4, 5]);
+        // Another row's: its own.
+        window.invoke_graphics_structure_toggled(0);
+        let (shown, _) = shown_and_chosen(&structure_rows(window));
+        let hidden: Vec<usize> = (0..count).filter(|index| !shown[*index]).collect();
+        assert_eq!(hidden, [0, 2, 4, 5]);
+        assert_eq!(session.graphics().overlays().visible_count(), count - 4);
+        // Backwards from the anchor, row 3.
+        window.invoke_graphics_structure_clicked(1, true, false);
+        assert_eq!(shown_and_chosen(&structure_rows(window)).1, [1, 2, 3]);
+
+        // The beam's-eye view's legend: the same rows, the same state.
+        window.invoke_open_beams_eye();
+        assert_eq!(window.get_main_view(), MainView::BeamsEye);
+        let legend = |window: &AppWindow| -> (Vec<bool>, Vec<usize>) {
+            let rows: Vec<crate::ui::BevLegend> =
+                window.get_bev().legend_structures.iter().collect();
+            assert_eq!(rows.len(), count, "every structure, those hidden too");
+            (
+                rows.iter().map(|row| row.visible).collect(),
+                rows.iter()
+                    .filter(|row| row.selected)
+                    .map(|row| row.index as usize)
+                    .collect(),
+            )
+        };
+        assert_eq!(legend(window), shown_and_chosen(&structure_rows(window)));
+        assert!(exists(window, "Legend show all"));
+        assert!(exists(window, "Legend Body show"));
+        // Its *Show all*, *Hide all*, a range and a checkbox are the list's.
+        window.invoke_graphics_structures_show_all(true);
+        assert_eq!(legend(window).0, vec![true; count]);
+        window.invoke_graphics_structure_clicked(10, false, false);
+        window.invoke_graphics_structure_clicked(12, true, false);
+        window.invoke_graphics_structure_toggled(11);
+        assert_eq!(legend(window), shown_and_chosen(&structure_rows(window)));
+        assert_eq!(legend(window).1, [10, 11, 12]);
+        assert_eq!(session.graphics().overlays().visible_count(), count - 3);
+        window.invoke_graphics_structures_show_all(false);
+        assert_eq!(legend(window).0, vec![false; count]);
+        window.invoke_open_graphics();
+        assert_eq!(
+            shown_and_chosen(&structure_rows(window)).0,
+            vec![false; count]
+        );
+        assert!(
+            session.workspace().pending().is_empty(),
+            "nothing is edited"
+        );
+    }
+
+    // Bug 1034: on a reformat each structure is its outline where the plane
+    // cuts it, not a stripe a slice, and Body filled is fainter than the
+    // others, so it never hides the anatomy.
+    #[test]
+    fn a_reformat_draws_each_structure_as_its_outline_and_body_faint() {
+        let (_dir, session) = hnc_session("graphics-structures-outline");
+        let window = session.window();
+        let structures = session.graphics().structures().to_vec();
+        let body = &structures[0];
+        assert!(body.external, "Body is the patient's outline");
+        assert!(structures[1..].iter().all(|structure| !structure.external));
+        let [r, g, b] = body.color.unwrap();
+        for view in [1, 2] {
+            let lines: Vec<DrawnLine> = session
+                .graphics_lines()
+                .into_iter()
+                .filter(|line| line.view == view && line.colour == [r, g, b, 255])
+                .collect();
+            assert!(
+                !lines.is_empty() && lines.len() <= 2,
+                "view {view}: Body's outline, not one line for each of its {} slices: {}",
+                body.contours.len(),
+                lines.len()
+            );
+            assert!(lines.iter().all(|line| line.closed));
+        }
+        // Filled, Body is faint, another structure as before.
+        window.invoke_graphics_structure_style(0);
+        window.invoke_graphics_structure_style(1);
+        let fills: Vec<[u8; 4]> = drawn_overlays(&session)[1].1.clone();
+        assert!(fills.contains(&[r, g, b, EXTERNAL_FILL_ALPHA]), "{fills:?}");
+        assert!(!fills.contains(&[r, g, b, FILL_ALPHA]));
+    }
+
+    // Bug 1034: a resize step's coarse draw leaves the structures out of
+    // the 2D views, and makes none of their overlays; a full-size draw, as
+    // once the size settles, draws them again.
+    #[test]
+    fn a_coarse_draw_leaves_the_structures_out_and_a_full_draw_draws_them() {
+        let (_dir, session) = contour_session("graphics-coarse-structures");
+        let made = session.graphics_counts().structure_overlays;
+        session.graphics_mut().resize_coarse = true;
+        assert!(
+            drawn_overlays(&session)
+                .iter()
+                .all(|(lines, fills)| !lines.contains(&RED) && fills.is_empty()),
+            "no structure in a coarse draw"
+        );
+        assert_eq!(session.graphics_counts().structure_overlays, made);
+        session.graphics_mut().resize_coarse = false;
+        assert_eq!(line_colours(&session), vec![vec![RED]; 3]);
+        assert_eq!(
+            session.graphics_counts().structure_overlays,
+            made + VIEWS as u64,
+            "made for each view of the full-size draw"
+        );
+    }
+
     // @req-11.6 @unit: on a series of another Frame of Reference, nothing
     // is drawn and the rows take no clicks; they still show.
     #[test]
@@ -9279,7 +9892,9 @@ mod tests {
                 "Apply",
                 "Cancel",
             ] {
-                let element = find(window, label);
+                // Under the view tab row the panel is 40 px shorter: the
+                // end of the open editor is reached by scrolling.
+                let element = reveal_in_layers(window, label);
                 let (at, size) = (element.absolute_position(), element.size());
                 assert!(
                     size.width > 0.0 && size.height > 0.0,
@@ -9290,7 +9905,10 @@ mod tests {
                     "{label} within the panel, dark {dark}"
                 );
             }
-            assert_eq!(find(window, "Dose in Gy").accessible_enabled(), Some(false));
+            assert_eq!(
+                reveal_in_layers(window, "Dose in Gy").accessible_enabled(),
+                Some(false)
+            );
             for view in ["Axial view", "Coronal view", "Sagittal view"] {
                 let view =
                     i_slint_backend_testing::ElementHandle::find_by_accessible_label(window, view)
@@ -9435,10 +10053,67 @@ mod tests {
         let tree = sigiledit_model::tree::build(&workspace);
         let key = session.graphics().chosen().unwrap().clone();
         let index = ReferenceIndex::build(&workspace);
-        let plan = plan_for(&workspace, &index, &tree, &key).expect("the plan is checked");
+        let plan = plan_for(&workspace, &index, &tree, &key, None).expect("the plan is checked");
         assert_eq!(
             Some(plan.frame),
             series_frame(&workspace, &index, &tree, &key)
+        );
+    }
+
+    // Bug 1032's review (PR 496): HNC_001 has three plans and three doses on
+    // one CT, `rtdose-N` of `rtplan-N`. The dose shown beside a plan is that
+    // plan's own, so a plan's beams are never drawn over another's dose;
+    // with no plan, or one no dose references, the first dose on the frame.
+    #[test]
+    fn the_dose_shown_is_the_plans_own() {
+        let files =
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &test_corpus::HncSpec::QUICK);
+        let dir = SessionDir::with_files("graphics-hnc-dose-of-plan", files);
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.open_paths(vec![dir.path("patient")]);
+        graphics_window(session.window());
+        session.window().invoke_open_graphics();
+        let key = session
+            .graphics()
+            .chosen()
+            .expect("the CT is chosen")
+            .clone();
+        let workspace = session.workspace();
+        let id = |name: &str| {
+            workspace
+                .files()
+                .iter()
+                .find(|f| f.location.file_name() == name)
+                .unwrap_or_else(|| panic!("{name} is open"))
+                .id
+        };
+        let tree = sigiledit_model::tree::build(&workspace);
+        let index = ReferenceIndex::build(&workspace);
+        let dose = |plan| {
+            dose_for(&workspace, &index, &tree, &key, plan)
+                .expect("a dose is shown")
+                .file
+        };
+        for n in 1..=3 {
+            let plan = id(&format!("rtplan-{n}.dcm"));
+            assert_eq!(
+                dose(Some(plan)),
+                id(&format!("rtdose-{n}.dcm")),
+                "plan {n}'s own dose"
+            );
+            let shown = plan_for(&workspace, &index, &tree, &key, Some(plan)).unwrap();
+            assert_eq!(shown.file, plan, "plan {n} is shown");
+        }
+        assert_eq!(dose(None), id("rtdose-1.dcm"), "no plan: the first");
+        assert_eq!(
+            dose(Some(id("rtdose-2.dcm"))),
+            id("rtdose-1.dcm"),
+            "a file no dose references: the first"
+        );
+        // Opening the tab shows the first plan with its own dose.
+        assert_eq!(
+            session.graphics().dose_overlays().file(),
+            Some(id("rtdose-1.dcm"))
         );
     }
 
@@ -9612,7 +10287,14 @@ mod tests {
                 .into_iter()
                 .filter(|line| line.view == view && line.colour == RED)
                 .collect();
-            assert!(lines.iter().all(|line| line.width == SELECTED_WIDTH));
+            if view == NATIVE {
+                assert!(lines.iter().all(|line| line.width == SELECTED_WIDTH));
+            } else {
+                // A reformat draws the structure's outline (bug 1034), and
+                // the contour's cut over it, highlighted.
+                assert!(lines.iter().any(|line| line.width == SELECTED_WIDTH));
+                assert!(lines.iter().any(|line| line.width == CONTOUR_WIDTH));
+            }
         }
         let linked = window.get_graphics_linked();
         assert!(linked.shown);
@@ -9645,14 +10327,84 @@ mod tests {
         assert_eq!(session.graphics_selected(), None);
         assert!(!window.get_graphics_linked().shown);
         assert!((0..VIEWS).all(|view| !highlighted(&session, view)));
-        // A reformat's line selects too.
+        // A reformat's line selects too: its outline's left edge where the
+        // contour's slice cuts it, after the corner half a slice out.
         let cut = session
             .graphics_lines()
             .into_iter()
             .find(|line| line.view == 1 && line.colour == RED)
             .expect("the coronal view cuts the contour");
-        click_view(window, 1, over_point(&session, 1, cut.points[0]));
+        click_view(window, 1, over_point(&session, 1, cut.points[1]));
         assert_eq!(session.graphics_selected(), Some(contour(0)));
+        // Halfway along the outline's side, between the slice's cut and the
+        // corner half a slice out: still that contour.
+        click_view(
+            window,
+            NATIVE,
+            over_point(&session, NATIVE, [0.0, 0.0, 0.0]),
+        );
+        assert_eq!(session.graphics_selected(), None);
+        let [a, b] = [cut.points[0], cut.points[1]];
+        let side = [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0);
+        click_view(window, 1, over_point(&session, 1, side));
+        assert_eq!(session.graphics_selected(), Some(contour(0)));
+        // Inside the outline, on the contour's cut but away from the
+        // outline: nothing, as nothing is drawn there (bug 1034's review).
+        click_view(
+            window,
+            NATIVE,
+            over_point(&session, NATIVE, [0.0, 0.0, 0.0]),
+        );
+        assert_eq!(session.graphics_selected(), None);
+        let outline: Vec<Vec<Point>> = session
+            .graphics_lines()
+            .into_iter()
+            .filter(|line| line.view == 1 && line.colour == RED)
+            .map(|line| {
+                let mut points: Vec<Point> = line
+                    .points
+                    .iter()
+                    .map(|p| over_point(&session, 1, *p))
+                    .collect();
+                if line.closed {
+                    points.push(points[0]);
+                }
+                points
+            })
+            .collect();
+        let corners: Vec<Point> = outline.iter().flatten().copied().collect();
+        let (left, right) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p.x), hi.max(p.x))
+        });
+        let (top, bottom) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+        let inside = Point::new((left + right) / 2.0, (top + bottom) / 2.0);
+        let to_segment = |p: Point, a: Point, b: Point| {
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = dx * dx + dy * dy;
+            let t = if length > 0.0 {
+                (((p.x - a.x) * dx + (p.y - a.y) * dy) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy)
+        };
+        let clearance = outline
+            .iter()
+            .flat_map(|points| points.windows(2).map(|w| to_segment(inside, w[0], w[1])))
+            .fold(f32::INFINITY, f32::min);
+        let zone = sigiledit_model::graphics::input::hit_zone_px(PointerKind::Mouse);
+        assert!(
+            clearance > zone,
+            "the middle is {clearance} px from the outline, beyond the {zone} px hit zone"
+        );
+        click_view(window, 1, inside);
+        assert_eq!(
+            session.graphics_selected(),
+            None,
+            "a click inside a structure on a reformat, away from its outline, selects nothing"
+        );
         assert!(
             session.workspace().pending().is_empty(),
             "selecting edits nothing"
@@ -10253,9 +11005,26 @@ mod tests {
             .map(|row| (row.tag.to_string(), row.item_label.to_string()))
     }
 
+    /// The element labelled `label` in the Layers panel, scrolled into it
+    /// when it is not in view: to the panel's end, else back to its top.
+    fn reveal_in_layers(window: &AppWindow, label: &str) -> i_slint_backend_testing::ElementHandle {
+        if !crate::test_support::exists(window, label) {
+            scroll_layers(window, -2000.0);
+        }
+        if !crate::test_support::exists(window, label) {
+            scroll_layers(window, 2000.0);
+        }
+        find(window, label)
+    }
+
     /// Turns the wheel over the Layers panel far enough to scroll it to its
     /// end, where the Plan section is.
     fn scroll_layers_down(window: &AppWindow) {
+        scroll_layers(window, -2000.0);
+    }
+
+    /// Turns the wheel over the Layers panel by `delta_y`.
+    fn scroll_layers(window: &AppWindow, delta_y: f32) {
         use slint::platform::WindowEvent;
         let layers = find(window, "Layers");
         let (at, size) = (layers.absolute_position(), layers.size());
@@ -10269,7 +11038,7 @@ mod tests {
             .dispatch_event(WindowEvent::PointerScrolled {
                 position,
                 delta_x: 0.0,
-                delta_y: -2000.0,
+                delta_y,
             });
         slint::platform::update_timers_and_animations();
     }

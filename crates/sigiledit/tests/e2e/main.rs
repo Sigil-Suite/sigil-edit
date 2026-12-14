@@ -39,6 +39,8 @@ mod follow_uid;
 #[cfg(not(target_arch = "wasm32"))]
 mod gate;
 mod graphics;
+// Bug 1032: Graphics loads the series it shows, on the HNC_001-shaped patient.
+mod graphics_open;
 // Headless mode (12.9), part of agent access.
 #[cfg(not(target_arch = "wasm32"))]
 mod headless_save;

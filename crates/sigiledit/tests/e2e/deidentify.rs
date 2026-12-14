@@ -10,6 +10,11 @@
 //! window on the synthetic patient written to a temporary folder. Its
 //! integration twin is `tests/integration/deidentify.rs`. They compare
 //! texts and bytes, never paths.
+//!
+//! Bug 1043's test runs on the HNC_001-shaped patient
+//! (`test_corpus::hnc_session`, `HncSpec::QUICK`): the whole patient
+//! de-identified with the Basic Profile and Modified Dates, as the dialog
+//! opens otherwise, and the copies opened in a second window.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -290,4 +295,144 @@ fn smoke_de_identification_never_changes_the_originals() {
     assert_eq!(written.len(), before.len());
     assert!(dir.path("out-report.json").exists());
     assert!(values(window, "Run result")[0].starts_with("Wrote "));
+}
+
+/// SigilEdit at its minimum window, 1024 × 700, with `folder` open, its
+/// output folder `out`, and no data folder.
+fn open_folder(folder: PathBuf, out: PathBuf) -> Session {
+    if !BACKEND_READY.replace(true) {
+        i_slint_backend_testing::init_no_event_loop();
+    }
+    let session = sigiledit::build_session(
+        SharedSettings::load(None),
+        Opener {
+            picker: Rc::new(OutputPicker(out)),
+            loader: Loader::Inline,
+            links: Rc::new(NoLinks),
+            disk: Rc::new(sigiledit::disk::StdDisk),
+        },
+    )
+    .expect("the window opens");
+    session
+        .window()
+        .window()
+        .set_size(LogicalSize::new(1024.0, 700.0));
+    session.window().show().expect("the window shows");
+    session.open_paths(vec![folder]);
+    session
+}
+
+/// Bug 1043 @e2e: on the HNC_001-shaped patient, File › De-identify… of the
+/// whole patient with Modified Dates writes copies that open as one
+/// patient, *ANON-0001*, whose structures keep their names in Graphics and
+/// the beam's-eye view, and whose report lists each UID replaced.
+#[test]
+#[ignore = "e2e"]
+fn the_hnc_copies_open_as_one_patient_with_their_structure_names() {
+    use test_corpus::{HncSpec, hnc_roi_names, hnc_session_files};
+
+    let spec = HncSpec::QUICK;
+    let dir = std::env::temp_dir().join(format!(
+        "sigiledit-e2e-deidentify-hnc-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    test_corpus::write_files(hnc_session_files(DEFAULT_SEED, &spec), &dir.join("patient")).unwrap();
+    let dir = TempDir(std::fs::canonicalize(dir).unwrap());
+    let session = open_folder(dir.path("patient"), dir.path("out"));
+    let window = session.window();
+    assert!(
+        window.get_status_left().starts_with("1 patient · "),
+        "{}",
+        window.get_status_left()
+    );
+
+    // The dialog opens with the pseudonym and Keep structure names, and
+    // says what happens to structure names.
+    window.invoke_deidentify_requested();
+    slint::platform::update_timers_and_animations();
+    assert!(window.get_deid_open());
+    let rows = window.get_deid_rows();
+    for name in ["Patient's Name", "Patient ID"] {
+        let at = usize::try_from(row(window, name)).unwrap();
+        assert_eq!(rows.row_data(at).unwrap().value, "ANON-0001", "{name}");
+    }
+    assert!(window.get_deid_keep_names());
+    assert_eq!(
+        window.get_deid_keep_names_text(),
+        sigiledit::deidentify::KEEP_NAMES_TEXT
+    );
+    assert!(
+        values(window, "Profile note")
+            .contains(&sigiledit::deidentify::STRUCTURE_NAMES_NOTE.to_owned())
+    );
+    let modified = sigiledit::deidentify::OFFERED
+        .iter()
+        .position(|&o| o == sigiledit_standard::DeidOption::RetainLongitudinalModifiedDates)
+        .unwrap();
+    window.invoke_deid_option_toggled(i32::try_from(modified).unwrap(), true);
+    window.invoke_deid_choose_output_folder();
+    assert!(window.get_deid_can_run(), "{}", window.get_deid_blocked());
+    window.invoke_deid_confirmed();
+    slint::platform::update_timers_and_animations();
+    assert!(
+        !window.get_deid_result_failed(),
+        "{:?}",
+        values(window, "Run result")
+    );
+    let report: sigiledit_save::DeidReport =
+        serde_json::from_str(&std::fs::read_to_string(dir.path("out-report.json")).unwrap())
+            .unwrap();
+    assert!(
+        report.uids.len() > spec.file_count(),
+        "every instance UID, and the study, series and frame UIDs"
+    );
+
+    // The copies, opened: one patient, its ID the pseudonym.
+    let copies = open_folder(dir.path("out"), dir.path("unused"));
+    let window = copies.window();
+    let status = window.get_status_left().to_string();
+    assert!(status.starts_with("1 patient · "), "{status}");
+    assert!(
+        status.ends_with(&format!("{} instances", spec.file_count())),
+        "{status}"
+    );
+    let tree = sigiledit_model::build_tree(&copies.workspace());
+    assert_eq!(tree.patients.len(), 1);
+    assert_eq!(tree.patients[0].label, "ANON-0001");
+
+    // Graphics lists each structure by its own name, and so does the
+    // beam's-eye view's legend: none is *ROI n*.
+    let names: Vec<String> = hnc_roi_names(spec.structures)
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    window.invoke_open_graphics();
+    slint::platform::update_timers_and_animations();
+    let listed: Vec<String> = window
+        .get_graphics_structures()
+        .iter()
+        .map(|row| row.name.to_string())
+        .collect();
+    assert_eq!(listed, names);
+    window.invoke_graphics_structures_show_all(true);
+    window.invoke_open_beams_eye();
+    slint::platform::update_timers_and_animations();
+    let legend: Vec<String> = window
+        .get_bev()
+        .legend_structures
+        .iter()
+        .map(|entry| entry.label.to_string())
+        .collect();
+    assert!(!legend.is_empty(), "the legend lists the structures");
+    for label in &legend {
+        assert!(names.contains(label), "{label} is a structure's own name");
+        assert!(!label.starts_with("ROI "), "{label}");
+    }
+    // The DRR draws through the copies' CT, where there is an adapter.
+    if copies.graphics_adapter().is_some() {
+        window.invoke_bev_drr_show(true);
+        let view = window.get_bev();
+        assert!(view.drr_shown, "the DRR is drawn: {}", view.drr_reason);
+    }
 }

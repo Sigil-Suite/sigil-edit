@@ -199,6 +199,10 @@ fn launch_building(
     window.set_statement_text(STATEMENT_TEXT.into());
     let scheme = connect_theme(&window, &settings)?;
 
+    // The statement's *Instructions for Use* link (story 1052).
+    let links = opener.links.clone();
+    window.on_ifu_requested(move || crate::ifu::open(links.as_ref()));
+
     let weak = window.as_weak();
     let opened = workspace.clone();
     let to_open = waiting.clone();
@@ -625,6 +629,42 @@ mod tests {
         }
         let dialog = find(&window, "Not for clinical use");
         assert!(dialog.size().width <= 560.0);
+    }
+
+    // Story 1052: the first-launch statement links to the Instructions for
+    // Use, which open through the launch's link opener, before the
+    // statement is accepted.
+    #[test]
+    fn the_statement_links_to_the_instructions_for_use() {
+        if !BACKEND_READY.replace(true) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+        let store = TempStore::new("statement-ifu");
+        let links = Rc::new(crate::test_support::FakeLinks::default());
+        let opener = Opener {
+            picker: Rc::new(crate::session::NoPicker),
+            loader: crate::session::Loader::Inline,
+            links: links.clone(),
+            disk: Rc::new(crate::disk::StdDisk),
+        };
+        let launch = launch_with(Some(store.0.clone()), opener, None).expect("the app launches");
+        launch.show().expect("the statement shows");
+        let window = statement(&launch);
+        find(&window, crate::ifu::IFU_TITLE).invoke_accessible_default_action();
+        let opened = links.opened.borrow().clone();
+        assert_eq!(opened.len(), 1);
+        let ifu_file = if cfg!(target_arch = "wasm32") {
+            crate::ifu::WEB_IFU_FILE.to_owned()
+        } else {
+            crate::ifu::file_name()
+        };
+        assert!(opened[0].ends_with(&ifu_file), "{opened:?}");
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = std::fs::remove_dir_all(crate::ifu::folder());
+        assert!(
+            launch.workspace().is_none(),
+            "the statement is not accepted"
+        );
     }
 
     /// Launches headless on `store` like [`start`], reading files inline.

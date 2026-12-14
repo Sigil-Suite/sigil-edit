@@ -68,7 +68,16 @@
 //!      elements, which have no Type.
 //!    - A sequence whose code is not `X` or `Z` is kept, and its items are
 //!      entered: each element in them gets its own row's action.
-//! 4. **Typed values.** A value in the [`Replacements`] map, by tag,
+//! 4. **Structure names.** With [`DeidOptions::keep_structure_names`], ROI
+//!    Name (3006,0026) is kept ([`ROI_NAME`]), unless *Clean Descriptors*
+//!    is chosen, whose `C` then applies. This is not part of PS3.15: Table
+//!    E.1-1 gives ROI Name `Z` in the Basic Profile and `C` under Clean
+//!    Descriptors, and no option keeps it. SigilEdit offers it because
+//!    structure names are rarely identifying and are what makes RT data
+//!    usable once de-identified. ROI Description, ROI Generation
+//!    Description and ROI Observation Label keep the profile's action. The
+//!    kept name has [`Resolved::column`] `None` and cell `K`.
+//! 5. **Typed values.** A value in the [`Replacements`] map, by tag,
 //!    replaces the profile's value wherever the profile would replace the
 //!    element's value (`Z`, `D`, `U`, a shift, or a `C` that empties). It is
 //!    stored as given, padded to even length; checking it is the dialog's
@@ -126,6 +135,11 @@ use crate::uids::{new_uid, random_u128};
 /// shows it (requirement 7). The change report repeats it.
 pub const NO_GUARANTEE: &str = "De-identification follows the profile but cannot guarantee that every identifier is removed. Review the output before sharing it.";
 
+/// (3006,0026) ROI Name: what [`DeidOptions::keep_structure_names`] keeps.
+pub const ROI_NAME: u32 = 0x3006_0026;
+/// ROI Name's tag as Table E.1-1 writes it.
+const ROI_NAME_TEXT: &str = "(3006,0026)";
+
 /// (0008,0016) SOP Class UID.
 const SOP_CLASS_UID: u32 = 0x0008_0016;
 /// Pixel Data, Float Pixel Data and Double Float Pixel Data.
@@ -162,6 +176,11 @@ pub struct DeidOptions {
     pub clean_structured_content: bool,
     /// Clean Graphics Option.
     pub clean_graphics: bool,
+    /// Whether ROI Name (3006,0026) is kept, though the Basic Profile
+    /// empties it: SigilEdit's own choice, not a PS3.15 option (see the
+    /// [module documentation](self)). *Clean Descriptors* wins over it.
+    /// Off by default, which is the profile as the standard has it.
+    pub keep_structure_names: bool,
     /// Whether the run regenerates UIDs and rewrites every reference to them
     /// (SE-57's choice, 7.7). The engine does not act on it; it only refuses
     /// it together with *Retain UIDs* ([`DeidOptions::validate`]).
@@ -218,6 +237,12 @@ impl DeidOptions {
     /// and *Full Dates*, which wins, is not.
     pub fn shifts_dates(&self) -> bool {
         self.retain_longitudinal_modified_dates && !self.retain_longitudinal_full_dates
+    }
+
+    /// Whether ROI Name is kept: [`Self::keep_structure_names`] is chosen
+    /// and *Clean Descriptors*, which wins, is not.
+    pub fn keeps_structure_names(&self) -> bool {
+        self.keep_structure_names && !self.clean_descriptors
     }
 
     /// Refuses options that contradict each other: *Retain UIDs* with
@@ -470,13 +495,22 @@ pub fn resolve_code(cell: &str, ty: AttributeType) -> Option<Code> {
 }
 
 /// The action an element with row `row`, Type `ty` and VR `vr` gets under
-/// `options`. A code the engine does not know removes the element.
+/// `options`. A code the engine does not know removes the element. ROI
+/// Name is kept when [`DeidOptions::keeps_structure_names`].
 pub fn resolve(
     row: &'static DeidRow,
     options: &DeidOptions,
     ty: AttributeType,
     vr: Vr,
 ) -> Resolved {
+    if options.keeps_structure_names() && row.tag == ROI_NAME_TEXT {
+        return Resolved {
+            column: None,
+            cell: "K",
+            code: Code::K,
+            rule: Rule::Keep,
+        };
+    }
     let (column, cell) = cell(row, options);
     let code = resolve_code(cell, ty).unwrap_or(Code::X);
     let sequence = vr == Vr::SQ;
@@ -1319,6 +1353,87 @@ mod tests {
             vr("LO"),
         );
         assert_eq!((private.code, private.rule), (Code::C, Rule::Remove));
+    }
+
+    // @req-7.1 @unit: ROI Name is emptied by the Basic Profile, as Table
+    // E.1-1 has it, unless structure names are kept; Clean Descriptors wins
+    // over keeping them, and the other structure text keeps its action.
+    #[test]
+    fn structure_names_are_kept_only_when_asked_and_not_cleaned() {
+        let name = row(ROI_NAME);
+        assert_eq!(name.basic, "Z");
+        assert_eq!(name.option(DeidOption::CleanDescriptors), "C");
+        let two = AttributeType::Two;
+        assert!(
+            !DeidOptions::default().keep_structure_names,
+            "off by default"
+        );
+        assert_eq!(
+            resolve(name, &DeidOptions::default(), two, vr("LO")).rule,
+            Rule::Empty
+        );
+
+        let keep = DeidOptions {
+            keep_structure_names: true,
+            ..DeidOptions::default()
+        };
+        assert!(keep.keeps_structure_names());
+        let kept = resolve(name, &keep, two, vr("LO"));
+        assert_eq!(
+            kept,
+            Resolved {
+                column: None,
+                cell: "K",
+                code: Code::K,
+                rule: Rule::Keep
+            }
+        );
+        // With Modified Dates too, still kept.
+        let mut dated = keep;
+        dated.retain_longitudinal_modified_dates = true;
+        assert_eq!(resolve(name, &dated, two, vr("LO")).rule, Rule::Keep);
+
+        let mut cleaned = keep;
+        cleaned.clean_descriptors = true;
+        assert!(!cleaned.keeps_structure_names());
+        let won = resolve(name, &cleaned, two, vr("LO"));
+        assert_eq!((won.code, won.rule), (Code::C, Rule::Empty));
+
+        // ROI Description, ROI Generation Description and ROI Observation
+        // Label are not structure names: removed as the profile says.
+        for tag in [0x3006_0028, 0x3006_0038, 0x3006_0085] {
+            assert_eq!(
+                resolve(row(tag), &keep, AttributeType::Three, vr("LO")).rule,
+                Rule::Remove,
+                "{tag:08X}"
+            );
+        }
+
+        // Through the walker, in a Structure Set ROI Sequence item.
+        let file = ct(vec![sq(
+            0x3006_0020,
+            vec![vec![
+                text(ROI_NAME, b"LO", b"PTV_70"),
+                text(0x3006_0028, b"ST", b"BOOST"),
+            ]],
+        )]);
+        let path = ElementPath::nested(
+            vec![PathStep {
+                sequence: 0x3006_0020,
+                item: 0,
+            }],
+            ROI_NAME,
+        );
+        let description = ElementPath::nested(path.steps.clone(), 0x3006_0028);
+        let result = run(std::slice::from_ref(&file), &keep, 0);
+        assert_eq!(value(&result.files[0], &path).as_deref(), Some("PTV_70"));
+        assert_eq!(action(&result, &path), DeidAction::Kept);
+        assert_eq!(value(&result.files[0], &description), None);
+        let result = run(std::slice::from_ref(&file), &DeidOptions::default(), 0);
+        assert_eq!(value(&result.files[0], &path).as_deref(), Some(""));
+        // Cleaned: a Type 3 element in a CT, so removed.
+        let result = run(std::slice::from_ref(&file), &cleaned, 0);
+        assert_eq!(value(&result.files[0], &path), None);
     }
 
     // @req-7.1 @unit: Retain UIDs and UID regeneration cannot both be chosen.

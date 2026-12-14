@@ -6,7 +6,11 @@
 //! (requirement 1.16).
 //!
 //! [`Renderer`] holds a wgpu device on the adapter [`crate::adapter`]
-//! chooses. [`Renderer::render_slice_async`] uploads a [`SliceImage`] as a
+//! chooses: a device of its own on a GPU, and on a software adapter (WARP
+//! on Windows, llvmpipe on Linux) the one device every renderer in the
+//! process shares, as WARP faults when several of its devices draw at once
+//! (bug 993).
+//! [`Renderer::render_slice_async`] uploads a [`SliceImage`] as a
 //! 32-bit float texture ([`value_format`]), draws it window/levelled to
 //! grayscale into an RGBA8 texture of the size asked for, and reads that
 //! back as an [`RgbaImage`].
@@ -38,6 +42,11 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    TryLockError,
+    atomic::{AtomicU64, Ordering},
+};
 use std::task::{Context, Poll, Waker};
 
 use crate::adapter::{AdapterCandidate, AdapterKind, AdapterPreference};
@@ -564,6 +573,59 @@ pub struct Renderer {
     pub(crate) drr_layout: wgpu::BindGroupLayout,
 }
 
+/// A software adapter's device and queue, kept with the adapter they are on
+/// and the number [`NEXT_SOFTWARE_DEVICE`] gave the device.
+#[cfg(not(target_arch = "wasm32"))]
+struct KeptDevice {
+    id: u64,
+    adapter: AdapterCandidate,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type SoftwareDevice = Option<KeptDevice>;
+
+/// The device every [`Renderer`] on a software adapter (WARP on Windows,
+/// llvmpipe on Linux) renders with: one for the process, made by the first
+/// and kept until it is lost (bug 993). WARP faults in its own worker
+/// threads (STATUS_ACCESS_VIOLATION in `d3d10warp.dll`) when several of its
+/// devices draw at the same time, as the renderers of several sessions in
+/// one process, each on a thread and a device of its own, did in the app's
+/// tests; one device drawing for several threads at once does not. A GPU's
+/// renderer has a device of its own.
+#[cfg(not(target_arch = "wasm32"))]
+static SOFTWARE_DEVICE: Mutex<SoftwareDevice> = Mutex::new(None);
+
+/// The number the next device [`SOFTWARE_DEVICE`] keeps is given, from 1.
+/// Numbers only rise, so the device kept has the highest given.
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_SOFTWARE_DEVICE: AtomicU64 = AtomicU64::new(1);
+
+/// The highest number of a kept software device that has been lost, 0 for
+/// none. Its lost callback marks it here without the lock, which it may not
+/// get, and [`Renderer::device_on`] drops it if it is still kept.
+#[cfg(not(target_arch = "wasm32"))]
+static LOST_SOFTWARE_DEVICE: AtomicU64 = AtomicU64::new(0);
+
+/// What a kept software device's lost callback does: marks the device
+/// numbered `id` lost, and drops it from [`SOFTWARE_DEVICE`] if it is still
+/// the one kept, so the next renderer is given a new one. It never waits
+/// for the lock, as wgpu may call it on a thread that holds it; when the
+/// lock is busy, [`Renderer::device_on`] drops the device by its mark.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_software_device(id: u64) {
+    LOST_SOFTWARE_DEVICE.fetch_max(id, Ordering::SeqCst);
+    let mut slot = match SOFTWARE_DEVICE.try_lock() {
+        Ok(slot) => slot,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    if slot.as_ref().is_some_and(|kept| kept.id == id) {
+        *slot = None;
+    }
+}
+
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Renderer")
@@ -674,10 +736,11 @@ impl Renderer {
             .collect()
     }
 
-    /// A renderer on `adapter`, or why it gave no device.
-    async fn on_adapter(adapter: wgpu::Adapter) -> Result<Renderer, RenderError> {
-        let info = adapter.get_info();
-        let (device, queue) = adapter
+    /// A new device on `adapter`, and its queue.
+    async fn request_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+        adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("sigiledit-render"),
                 required_limits: wgpu::Limits {
@@ -692,7 +755,74 @@ impl Renderer {
                 ..wgpu::DeviceDescriptor::default()
             })
             .await
-            .map_err(|error| RenderError::Device(error.to_string()))?;
+            .map_err(|error| RenderError::Device(error.to_string()))
+    }
+
+    /// The device to render with on `adapter`, and its queue: on a software
+    /// adapter the one [`SOFTWARE_DEVICE`] keeps, made by the first renderer
+    /// on it, or a new one if that was lost; on a GPU, and in the web build,
+    /// a new one.
+    async fn device_on(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue), RenderError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let candidate = AdapterCandidate::from_info(&adapter.get_info());
+            if candidate.kind == AdapterKind::Software {
+                let kept = |slot: &mut SoftwareDevice| {
+                    // A device marked lost while its callback could not
+                    // take the lock.
+                    let lost = LOST_SOFTWARE_DEVICE.load(Ordering::SeqCst);
+                    if slot.as_ref().is_some_and(|kept| kept.id == lost) {
+                        *slot = None;
+                    }
+                    slot.as_ref()
+                        .filter(|kept| kept.adapter == candidate)
+                        .map(|kept| (kept.device.clone(), kept.queue.clone()))
+                };
+                let shared = || {
+                    SOFTWARE_DEVICE
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                };
+                if let Some(device) = kept(&mut shared()) {
+                    return Ok(device);
+                }
+                // Made with the lock let go, as it is not held across an
+                // await. A renderer that started at the same time may have
+                // kept its device first: that one is used, and this one
+                // dropped before it has drawn anything.
+                let (device, queue) = Self::request_device(adapter).await?;
+                let id = {
+                    let mut slot = shared();
+                    if let Some(device) = kept(&mut slot) {
+                        return Ok(device);
+                    }
+                    let id = NEXT_SOFTWARE_DEVICE.fetch_add(1, Ordering::SeqCst);
+                    // Renderers on a device kept for another software
+                    // adapter keep it; not expected, as a machine has one.
+                    *slot = Some(KeptDevice {
+                        id,
+                        adapter: candidate,
+                        device: device.clone(),
+                        queue: queue.clone(),
+                    });
+                    id
+                };
+                // Set with the lock let go, as wgpu may call it at once.
+                device.set_device_lost_callback(move |_reason, _message| {
+                    forget_software_device(id);
+                });
+                return Ok((device, queue));
+            }
+        }
+        Self::request_device(adapter).await
+    }
+
+    /// A renderer on `adapter`, or why it gave no device.
+    async fn on_adapter(adapter: wgpu::Adapter) -> Result<Renderer, RenderError> {
+        let info = adapter.get_info();
+        let (device, queue) = Self::device_on(&adapter).await?;
         // Errors are caught by the error scopes around each render; one
         // outside them must not panic the app.
         device.on_uncaptured_error(Arc::new(|_error| {}));
@@ -790,6 +920,18 @@ impl Renderer {
     /// Whether it renders on a software adapter, not a GPU.
     pub fn is_software(&self) -> bool {
         self.adapter.kind == AdapterKind::Software
+    }
+
+    /// Destroys the device it renders with, as a lost device is, and polls
+    /// it so wgpu calls its lost callback: for the tests of a lost software
+    /// device (bug 993) only.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn destroy_device(&self) {
+        self.device.destroy();
+        // The poll that finds the device destroyed calls the callback; what
+        // it returns does not matter here.
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
     }
 
     /// `slice` window/levelled to grayscale by `window`, drawn at `width` ×

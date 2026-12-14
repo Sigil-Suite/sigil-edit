@@ -1,0 +1,89 @@
+# The Instructions for Use (story 1052): renders docs/ifu with tools/ifu into
+# one self-contained HTML file and the Typst input, compiles the PDF with a
+# pinned Typst, checks both, and publishes them as the artifact
+# `sigiledit-ifu`:
+#
+#   SigilEdit-IFU-<version>.html
+#   SigilEdit-IFU-<version>.pdf
+#
+# Typst (Apache-2.0) is installed here only, never needed by a local build
+# or the tests: `cargo install` builds typst-cli at exactly TYPST_VERSION
+# from crates.io with its own Cargo.lock (`--locked`), so every crate it
+# builds is the one that release pinned, each checked against the checksum
+# crates.io publishes. OpenSSL is built in (`vendor-openssl`), so the agent
+# needs no development package for it. The PDF uses the IBM Plex fonts the
+# app ships (crates/sigiledit/ui/fonts) and fetches nothing.
+#
+# Nightly and manual runs only, as the other release artifacts: a pull
+# request skips the job, and its tests already check the IFU's sources
+# (tools/ifu). A manual run of another branch builds and checks the PDF
+# without publishing it, so a change to the IFU's Typst output can be seen
+# working before `main` publishes it. Only signed runs, the nightly and
+# manual runs of `main`, publish the artifact.
+
+jobs:
+  - job: IFU
+    displayName: Instructions for Use (HTML and PDF)
+    condition: and(succeeded(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
+    pool:
+      vmImage: ubuntu-latest
+    timeoutInMinutes: 45
+    variables:
+      TYPST_VERSION: 0.13.1
+    steps:
+      - template: install-rust.yml
+      - bash: |
+          set -euo pipefail
+          root="$(Agent.TempDirectory)/typst"
+          cargo install typst-cli --version "=$TYPST_VERSION" --locked \
+            --features vendor-openssl --root "$root"
+          installed=$("$root/bin/typst" --version)
+          echo "$installed"
+          case "$installed" in
+            # A release build prints its commit after the version; one built
+            # from crates.io by cargo install prints the version alone.
+            "typst $TYPST_VERSION" | "typst $TYPST_VERSION "*) ;;
+            *)
+              echo "##[error]typst --version says '$installed', not $TYPST_VERSION"
+              exit 1
+              ;;
+          esac
+          echo "##vso[task.prependpath]$root/bin"
+        displayName: Install Typst $(TYPST_VERSION)
+      - bash: |
+          set -euo pipefail
+          out="$(Agent.TempDirectory)/ifu"
+          artifact="$(Build.ArtifactStagingDirectory)/sigiledit-ifu"
+          rm -rf "$out" "$artifact"
+          mkdir -p "$artifact"
+          cargo run --quiet --locked -p ifu -- check
+          cargo run --quiet --locked -p ifu -- build --out "$out"
+          html=$(find "$out" -maxdepth 1 -name 'SigilEdit-IFU-*.html' -print -quit)
+          if [[ -z $html ]]; then
+            echo "##[error]tools/ifu wrote no SigilEdit-IFU-<version>.html"
+            exit 1
+          fi
+          name=$(basename "$html" .html)
+          typst compile --font-path crates/sigiledit/ui/fonts \
+            "$out/typst/ifu.typ" "$artifact/$name.pdf"
+          cp "$html" "$artifact/"
+          [[ $(head -c 5 "$artifact/$name.pdf") == '%PDF-' ]] ||
+            { echo "##[error]$name.pdf is not a PDF"; exit 1; }
+          [[ $(head -n 1 "$artifact/$name.html") == '<!DOCTYPE html>' ]] ||
+            { echo "##[error]$name.html is not an HTML file"; exit 1; }
+          ls -l "$artifact"
+        displayName: Build the IFU's HTML and PDF
+        env:
+          SIGILEDIT_BUILD: $(Build.SourceVersion)
+      - task: PublishPipelineArtifact@1
+        displayName: Publish sigiledit-ifu
+        condition: >-
+          and(
+            succeeded(),
+            in(variables['Build.Reason'], 'Schedule', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/main')
+          )
+        inputs:
+          targetPath: $(Build.ArtifactStagingDirectory)/sigiledit-ifu
+          artifact: sigiledit-ifu
+          publishLocation: pipeline

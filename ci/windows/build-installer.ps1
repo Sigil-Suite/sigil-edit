@@ -5,7 +5,9 @@
 # Builds the Sigil Edit installer, SigilEdit-<version>-x64-setup.exe, around
 # an sigiledit.exe with Inno Setup 6 (ci/windows/sigiledit.iss), and prints
 # its path. The version, identity and file name come from
-# tools/installer-meta. Run it from anywhere; it runs cargo in the repository.
+# tools/installer-meta. The Instructions for Use go in beside the app, as one
+# HTML file that tools/ifu renders from docs/ifu (story 1052). Run it from
+# anywhere; it runs cargo in the repository.
 # -Version builds it with that version in place of the one in Cargo.toml:
 # the install check builds an older installer that way, to upgrade from.
 # -SignTool signs the installer and its uninstaller with that command as
@@ -50,6 +52,23 @@ $defines = & (Join-Path $PSScriptRoot 'installer-meta.ps1') -Version $Version
 $defines['ExeFile'] = $Exe
 $defines['IconFile'] = $Icon
 $defines['OutputDir'] = $OutputDir
+
+# The Instructions for Use, rendered into a folder of their own beside the
+# installer's, so that the output folder holds the installer alone.
+$ifuDir = Join-Path ([System.IO.Path]::GetTempPath()) "sigiledit-ifu-$PID"
+New-Item -ItemType Directory -Force -Path $ifuDir | Out-Null
+$ifu = Join-Path $ifuDir 'SigilEdit-IFU.html'
+Push-Location (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+try {
+    & cargo run --quiet --locked -p ifu -- html $ifu | Out-Null
+} finally {
+    Pop-Location
+}
+if (-not (Test-Path -LiteralPath $ifu -PathType Leaf)) {
+    Write-Error "tools/ifu did not write $ifu"
+    exit 1
+}
+$defines['IfuFile'] = $ifu
 
 # ISCC takes a sign tool as /S<name>=<command>; the script names it.
 if ($SignTool) {

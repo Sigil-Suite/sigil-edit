@@ -100,6 +100,12 @@ impl Selected {
         }
     }
 
+    /// Whether it is the whole structure `roi_number`, not one of its
+    /// contours.
+    pub fn is_structure(&self, roi_number: &str) -> bool {
+        matches!(self, Selected::Structure { roi_number: own } if same_number(own, roi_number))
+    }
+
     /// The tag the Linked tags panel highlights: ROI Display Color for a
     /// structure or contour, Dose Units for the dose.
     pub fn linked_tag(&self) -> u32 {
@@ -610,6 +616,9 @@ mod tests {
         let one = contour("2", 1);
         assert!(one.highlights("2", 1) && !one.highlights("2", 0));
         assert!(!Selected::Dose.highlights("2", 1));
+        // The whole structure, not one of its contours.
+        assert!(structure.is_structure("02") && !structure.is_structure("1"));
+        assert!(!one.is_structure("2") && !Selected::Dose.is_structure("2"));
         assert_eq!(one.roi_number(), Some("2"));
         assert_eq!(Selected::Dose.roi_number(), None);
         assert_eq!(one.linked_tag(), 0x3006_002A);

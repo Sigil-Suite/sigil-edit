@@ -5,11 +5,15 @@
 //! The change report of a de-identification run (requirements 7.3 and
 //! 7.5): for each file written, every tag that was removed, replaced,
 //! emptied, shifted or given a new UID; the files not written, each with
-//! why; and, last, the no-guarantee statement ([`NO_GUARANTEE`]).
+//! why; each UID replaced, old and new, so the user can check them; and,
+//! last, the no-guarantee statement ([`NO_GUARANTEE`]).
 //!
-//! It lists the tag and the action only. It has no field for an old or a
-//! new value, so no value can get into it: a value, even a new one, can
-//! still identify a patient. It is not F6's change log
+//! Its rows list the tag and the action only. They have no field for an
+//! old or a new value, so no name, ID, date or other text can get into
+//! them: a value, even a new one, can still identify a patient. The one
+//! exception is [`DeidReport::uids`], each old UID with its new one, which
+//! the user needs to check that the UIDs changed (a site's UID root can
+//! still say where the data came from). It is not F6's change log
 //! ([`crate::change_log`]), whose rows carry old and new values.
 //!
 //! - **File** is the copy's path under the output folder, its parts joined
@@ -21,11 +25,15 @@
 //!   *shifted* or *new UID*. An element kept is not listed.
 //! - A file refused is named by a label that holds no original text, such
 //!   as *file 3 (CT)*, with its reason ([`failure_reason`]).
+//! - A UID replaced is listed once, in the order first met, with the new
+//!   UID it got in every copy ([`DeidReportUid`]).
 //!
 //! [`DeidReport::to_json`] and [`DeidReport::to_csv`] follow the change
 //! log's: pretty JSON, and a CSV with the header [`DEID_CSV_HEADER`] whose
-//! cells a spreadsheet would take for a formula are made safe. The CSV's
-//! last row holds the statement in its first cell.
+//! cells a spreadsheet would take for a formula are made safe. In the CSV
+//! the UIDs follow the files not written, one row each: [`UID_ROW`], the
+//! old UID, and *replaced by ‹new UID›*. The CSV's last row holds the
+//! statement in its first cell.
 
 use serde::{Deserialize, Serialize};
 use sigiledit_dicom::{EditError, ElementPath};
@@ -34,13 +42,19 @@ use sigiledit_model::text::spreadsheet_safe;
 use sigiledit_model::{DeidAction, DeidFailure, NO_GUARANTEE};
 
 /// The version of the report's JSON this build writes.
-pub const DEID_REPORT_VERSION: u32 = 1;
+pub const DEID_REPORT_VERSION: u32 = 2;
 
 /// The CSV's header row.
 pub const DEID_CSV_HEADER: [&str; 3] = ["File", "Tag", "Action"];
 
 /// What the CSV's *Action* says of a file not written, before its reason.
 pub const NOT_WRITTEN: &str = "not written";
+
+/// The CSV's *File* cell of a UID replaced.
+pub const UID_ROW: &str = "UID";
+
+/// What the CSV's *Action* says of a UID replaced, before its new UID.
+pub const REPLACED_BY: &str = "replaced by";
 
 /// One tag of one file, and what was done to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +83,15 @@ pub struct DeidRefused {
     pub reason: String,
 }
 
+/// One UID replaced in the copies, and the UID that replaced it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeidReportUid {
+    /// The UID in the originals.
+    pub old: String,
+    /// The UID in the copies.
+    pub new: String,
+}
+
 /// A run's change report: see the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeidReport {
@@ -80,6 +103,10 @@ pub struct DeidReport {
     pub files: Vec<DeidReportFile>,
     /// The files not written.
     pub refused: Vec<DeidRefused>,
+    /// Each UID replaced, with its new UID, in the order first met. A
+    /// version 1 report has none.
+    #[serde(default)]
+    pub uids: Vec<DeidReportUid>,
     /// [`NO_GUARANTEE`], always last.
     pub statement: String,
 }
@@ -155,6 +182,7 @@ impl DeidReport {
             run: run.to_owned(),
             files: Vec::new(),
             refused: Vec::new(),
+            uids: Vec::new(),
             statement: NO_GUARANTEE.to_owned(),
         }
     }
@@ -184,6 +212,14 @@ impl DeidReport {
         self.refused.push(DeidRefused { label, reason });
     }
 
+    /// Lists UID `old` as replaced by `new` in the copies. A UID already
+    /// listed is not listed again.
+    pub fn add_uid(&mut self, old: String, new: String) {
+        if !self.uids.iter().any(|uid| uid.old == old) {
+            self.uids.push(DeidReportUid { old, new });
+        }
+    }
+
     /// The report as JSON.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("a report always serialises")
@@ -191,8 +227,9 @@ impl DeidReport {
 
     /// The report as CSV, with [`DEID_CSV_HEADER`]: one row per tag of each
     /// file written, then one per file not written (its label, an empty
-    /// tag, and *not written: ‹reason›*), and last a row whose first cell
-    /// is the statement. A cell a spreadsheet would take for a formula is
+    /// tag, and *not written: ‹reason›*), then one per UID replaced
+    /// ([`UID_ROW`], the old UID, and *replaced by ‹new UID›*), and last a
+    /// row whose first cell is the statement. A cell a spreadsheet would take for a formula is
     /// made safe ([`spreadsheet_safe`]).
     pub fn to_csv(&self) -> String {
         let mut out = csv::Writer::from_writer(Vec::new());
@@ -210,6 +247,14 @@ impl DeidReport {
             ]
             .map(|cell| spreadsheet_safe(&cell))
         });
+        let uids = self.uids.iter().map(|uid| {
+            [
+                UID_ROW.to_owned(),
+                uid.old.clone(),
+                format!("{REPLACED_BY} {}", uid.new),
+            ]
+            .map(|cell| spreadsheet_safe(&cell))
+        });
         let statement = [
             spreadsheet_safe(&self.statement),
             String::new(),
@@ -218,6 +263,7 @@ impl DeidReport {
         for record in std::iter::once(header)
             .chain(changes)
             .chain(refused)
+            .chain(uids)
             .chain(std::iter::once(statement))
         {
             out.write_record(record)
@@ -269,6 +315,9 @@ mod tests {
                 failure_reason(DeidFailure::InvalidDate)
             ),
         );
+        report.add_uid("1.2.826.0.1.7".to_owned(), "2.25.11".to_owned());
+        report.add_uid("1.2.826.0.1.8".to_owned(), "2.25.12".to_owned());
+        report.add_uid("1.2.826.0.1.7".to_owned(), "2.25.99".to_owned());
         report
     }
 
@@ -303,9 +352,52 @@ mod tests {
             lines[1],
             "PT03/Study 1/Series 1 CT/CT_2.25.1.dcm,\"(0010,0010) Patient's Name\",replaced"
         );
-        assert_eq!(lines.len(), 1 + 5 + 1 + 1);
+        assert_eq!(lines.len(), 1 + 5 + 1 + 2 + 1);
         assert!(lines[6].starts_with("file 2 (CT),,\"not written: (0008,0020) Study Date: "));
+        assert_eq!(lines[7], "UID,1.2.826.0.1.7,replaced by 2.25.11");
+        assert_eq!(lines[8], "UID,1.2.826.0.1.8,replaced by 2.25.12");
         assert_eq!(lines.last(), Some(&format!("{NO_GUARANTEE},,").as_str()));
+    }
+
+    // @req-7.3 @unit: each UID replaced is listed once, old and new, in
+    // the order first met, in the JSON and the CSV; the statement stays
+    // last, and the version is 2.
+    #[test]
+    fn the_report_lists_each_uid_replaced_once() {
+        let report = report();
+        assert_eq!(DEID_REPORT_VERSION, 2);
+        assert_eq!(
+            report.uids,
+            [
+                DeidReportUid {
+                    old: "1.2.826.0.1.7".to_owned(),
+                    new: "2.25.11".to_owned()
+                },
+                DeidReportUid {
+                    old: "1.2.826.0.1.8".to_owned(),
+                    new: "2.25.12".to_owned()
+                },
+            ],
+            "the first new UID met is kept"
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["uids"][0]["old"], "1.2.826.0.1.7");
+        assert_eq!(json["uids"][0]["new"], "2.25.11");
+        assert_eq!(json["uids"].as_array().unwrap().len(), 2);
+        let text = report.to_json();
+        assert!(text.find("\"uids\"") < text.find("\"statement\""));
+        let back: DeidReport = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(back, report);
+    }
+
+    // @req-7.3 @unit: a version 1 report, which has no UIDs, still reads.
+    #[test]
+    fn a_version_1_report_still_reads() {
+        let old = r#"{"version":1,"run":"now","files":[],"refused":[],"statement":"s"}"#;
+        let report: DeidReport = serde_json::from_str(old).unwrap();
+        assert_eq!(report.version, 1);
+        assert!(report.uids.is_empty());
     }
 
     // @req-7.3 @unit: a tag in a sequence is named with the sequence first.
@@ -371,18 +463,21 @@ mod tests {
     }
 
     // @req-7.5 @unit: the report built from known old values holds none of
-    // them: it has nowhere to put one.
+    // them but the UIDs it lists as replaced: it has nowhere to put a name,
+    // an ID or a date.
     #[test]
     fn a_report_never_holds_an_old_value() {
         let report = report();
         let text = format!("{}{}", report.to_json(), report.to_csv());
-        for old in [
-            "SYNTHETIC^CORPUS",
-            "SYN-CORPUS-0001",
-            "20260101",
-            "1.2.826.0.1",
-        ] {
+        for old in ["SYNTHETIC^CORPUS", "SYN-CORPUS-0001", "20260101"] {
             assert!(!text.contains(old), "{old}");
         }
+        assert!(text.contains("1.2.826.0.1.7"), "the UIDs are listed");
+        let without_uids = DeidReport {
+            uids: Vec::new(),
+            ..report
+        };
+        let text = format!("{}{}", without_uids.to_json(), without_uids.to_csv());
+        assert!(!text.contains("1.2.826.0.1"), "no UID outside the list");
     }
 }

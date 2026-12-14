@@ -71,7 +71,23 @@ rm "$stage/.background/background.png" "$stage/.background/background@2x.png"
 icon=$(plutil -extract CFBundleIconFile raw -o - "$app/Contents/Info.plist")
 cp "$app/Contents/Resources/$icon.icns" "$stage/.VolumeIcon.icns"
 
-hdiutil create -volname "Sigil Edit" -srcfolder "$stage" -fs HFS+ -format UDRW "$rw" > /dev/null
+# hdiutil on the hosted agents now and then fails at once with "Resource
+# busy" (run 20261213.8): something holds the image for a moment. Each
+# hdiutil call that makes an image is tried up to four times, waiting a
+# little longer each time, and the last failure ends the script.
+hdiutil_retry() {
+  local try
+  for try in 1 2 3; do
+    if hdiutil "$@"; then
+      return 0
+    fi
+    echo "hdiutil $1 failed (try $try of 4); trying again in $((try * 10)) s" >&2
+    sleep $((try * 10))
+  done
+  hdiutil "$@"
+}
+
+hdiutil_retry create -ov -volname "Sigil Edit" -srcfolder "$stage" -fs HFS+ -format UDRW "$rw" > /dev/null
 
 # -nobrowse keeps Finder away from the volume, and the mount point is ours,
 # so an image left mounted at /Volumes/Sigil Edit cannot be in the way.
@@ -85,5 +101,5 @@ rm -rf "$mount/.fseventsd" "$mount/.Trashes"
 hdiutil detach "$mount" -quiet || hdiutil detach "$mount" -force -quiet
 attached=false
 
-hdiutil convert "$rw" -format UDZO -o "$dmg" > /dev/null
+hdiutil_retry convert "$rw" -ov -format UDZO -o "$dmg" > /dev/null
 echo "$dmg"

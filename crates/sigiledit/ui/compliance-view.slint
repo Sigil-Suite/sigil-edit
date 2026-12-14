@@ -3,13 +3,13 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // The Compliance view (Compliance page; requirement 13.3). It fills the
-// space between the menu bar and the status bar, as Find in all files does.
-// From top to bottom: the header bar, 48 px on `panel` with a `line` bottom
-// border: the view tabs, a divider, the Check and Scope menu buttons, the
+// space between the window's view tab row and the status bar. From top to
+// bottom: the view's toolbar, 48 px on `panel` with a `line` bottom border:
+// the Check and Scope menu buttons, the
 // *Failed only* / *All rules* switch, then *Re-check* and *Export report…*
 // at the right edge. The controls need about 1,290 px in one row; in a
 // narrower window the Check and Scope buttons and the switch move to a
-// second 40 px row under the tabs, their text cut with an ellipsis, so
+// second 40 px row, their text cut with an ellipsis, so
 // every control stays in the window down to 1024 px. Then the body: the
 // summary panel, 280 px on `panel` with a `line` right border, and the
 // results table on `bg`, each scrolling by itself. Rust makes the report
@@ -19,7 +19,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { CardButton } from "controls.slint";
-import { ViewTab } from "reference-graph.slint";
 import { CheckBox } from "find-view.slint";
 
 // What a rule came to in a file. A rule not checked is never counted as
@@ -235,15 +234,18 @@ export component MenuButton inherits Rectangle {
 }
 
 // The Check menu button and its menu: the bundled DICOM edition, always
-// ticked, then each IHE-RO profile, ticked when it is selected in Tools ›
-// Compliance Profiles. The menu only shows the selection; it does not
-// change it.
+// ticked, then each IHE-RO profile, ticked when it is selected (story
+// 1047). Clicking a profile raises `profile-chosen` with its id and whether
+// it is now on; Rust keeps the one selection Tools › Compliance Profiles
+// also shows, checks again and sets the ticks from it.
 component CheckMenu inherits Rectangle {
     in property <string> text;
     in property <string> edition;
     in property <bool> brto-ii;
     in property <bool> mmro-iii;
     in property <bool> tppc;
+
+    callback profile-chosen(string, bool);
 
     min-width: button.min-width;
     preferred-width: button.preferred-width;
@@ -277,24 +279,30 @@ component CheckMenu inherits Rectangle {
             MenuRow {
                 text: "BRTO-II";
                 checked: root.brto-ii;
-                clickable: false;
+                activated => {
+                    root.profile-chosen("BRTO-II", !root.brto-ii);
+                }
             }
 
             MenuRow {
                 text: "MMRO-III";
                 checked: root.mmro-iii;
-                clickable: false;
+                activated => {
+                    root.profile-chosen("MMRO-III", !root.mmro-iii);
+                }
             }
 
             MenuRow {
                 text: "TPPC";
                 checked: root.tppc;
-                clickable: false;
+                activated => {
+                    root.profile-chosen("TPPC", !root.tppc);
+                }
             }
 
             Text {
                 height: 28px;
-                text: "Choose profiles in Tools › Compliance Profiles";
+                text: "Details in Tools › Compliance Profiles";
                 color: Tokens.muted;
                 font-size: Tokens.small-size;
                 vertical-alignment: center;
@@ -846,12 +854,8 @@ export component ComplianceView inherits Rectangle {
     // Why *Export report…* is disabled, when it is whatever the rows.
     in property <string> export-reason;
     in property <bool> can-open-links: true;
-    // Whether the reference graph's tab is open.
-    in property <bool> graph-open;
-
-    callback tags-tab();
-    callback graph-tab();
-    callback beams-eye-tab();
+    // A profile ticked or unticked in the Check menu.
+    callback profile-chosen(string, bool);
     callback choose-scope(int);
     callback show-failed-only(bool);
     callback recheck();
@@ -869,7 +873,7 @@ export component ComplianceView inherits Rectangle {
     accessible-label: "Compliance";
 
     VerticalLayout {
-        // The header bar.
+        // The view's toolbar, under the view tab row the window draws.
         Rectangle {
             height: root.narrow ? 88px : 48px;
             background: Tokens.panel;
@@ -877,57 +881,12 @@ export component ComplianceView inherits Rectangle {
             VerticalLayout {
                 HorizontalLayout {
                     height: 48px;
-                    padding-left: 8px;
+                    padding-left: 12px;
                     padding-right: 12px;
                     spacing: 8px;
 
-                    HorizontalLayout {
-                        spacing: 4px;
-                        accessible-role: tab-list;
-                        accessible-label: "Views";
-
-                        ViewTab {
-                            text: "Tag tree";
-                            active: false;
-                            clicked => {
-                                root.tags-tab();
-                            }
-                        }
-
-                        if root.graph-open: ViewTab {
-                            text: "Reference graph";
-                            active: false;
-                            clicked => {
-                                root.graph-tab();
-                            }
-                        }
-
-                        ViewTab {
-                            text: "Beam's-eye view";
-                            active: false;
-                            clicked => {
-                                root.beams-eye-tab();
-                            }
-                        }
-
-                        ViewTab {
-                            text: "Compliance";
-                            active: true;
-                        }
-                    }
-
                     if !root.narrow: HorizontalLayout {
                         spacing: 8px;
-
-                        VerticalLayout {
-                            alignment: center;
-
-                            Rectangle {
-                                width: 1px;
-                                height: 20px;
-                                background: Tokens.line2;
-                            }
-                        }
 
                         VerticalLayout {
                             alignment: center;
@@ -938,6 +897,9 @@ export component ComplianceView inherits Rectangle {
                                 brto-ii: root.brto-ii;
                                 mmro-iii: root.mmro-iii;
                                 tppc: root.tppc;
+                                profile-chosen(id, on) => {
+                                    root.profile-chosen(id, on);
+                                }
                             }
                         }
 
@@ -1012,6 +974,9 @@ export component ComplianceView inherits Rectangle {
                         brto-ii: root.brto-ii;
                         mmro-iii: root.mmro-iii;
                         tppc: root.tppc;
+                        profile-chosen(id, on) => {
+                            root.profile-chosen(id, on);
+                        }
                     }
 
                     ScopeMenu {
@@ -1059,10 +1024,12 @@ export component ComplianceView inherits Rectangle {
                     width: parent.width - 1px;
                     height: parent.height;
 
+                    // Packed to the top, however tall the panel (bug 1035).
                     VerticalLayout {
                         width: summary.visible-width;
                         padding: 16px;
                         spacing: 8px;
+                        alignment: start;
 
                         Text {
                             text: "RESULT";

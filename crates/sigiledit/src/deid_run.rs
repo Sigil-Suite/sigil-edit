@@ -43,7 +43,11 @@
 //!
 //! The run never makes F6's change log ([`sigiledit_save::ChangeLog`]),
 //! whose rows hold old and new values: its report is a
-//! [`DeidReport`], which has no field for a value. Its copy in the data
+//! [`DeidReport`], whose rows have no field for a value. Its one list of
+//! values is each UID replaced in the copies written, with its new UID
+//! ([`uid_pairs`]), so the user can check that the UIDs changed. The
+//! check of names ([`leaked`]) is made on the copies' names only, never on
+//! the report, which holds old UIDs on purpose. Its copy in the data
 //! folder is named `deid-report-…`, so File › Export Change Log…, which
 //! reads `changelog-…`, passes over it.
 
@@ -62,7 +66,7 @@ use sigiledit_save::{
 };
 use sigiledit_standard::SpecificCharacterSet;
 
-use crate::deidentify::{Request, copies_workspace, prepare_files};
+use crate::deidentify::{Request, copies_workspace, prepare_files, uid_pairs};
 
 /// The pattern a run names its copies with.
 pub const UID_PATTERN: &str = DEFAULT_PATTERN;
@@ -297,7 +301,7 @@ fn load_full(run: &RunFile, fs: &dyn SaveFs) -> Result<DicomFile, String> {
 
 /// Whether `name` holds `value` as a whole word, ignoring case: with no
 /// letter or digit just before or after it.
-fn holds(name: &str, value: &str) -> bool {
+pub(crate) fn holds(name: &str, value: &str) -> bool {
     let (name, value) = (name.to_lowercase(), value.to_lowercase());
     if value.is_empty() {
         return false;
@@ -366,32 +370,60 @@ fn leaked(relative: &Path, forbidden: &[(String, &'static str)]) -> Option<&'sta
     found.map(|(_, what)| *what)
 }
 
+/// Adds `value`, without its padding, to `values` as `what`, unless it is
+/// empty or `seen` holds it already, ignoring case.
+fn add_value(
+    values: &mut Vec<(String, &'static str)>,
+    seen: &mut HashSet<String>,
+    value: &str,
+    what: &'static str,
+) {
+    let value = value.trim_matches(|c| c == '\0' || c == ' ');
+    if !value.is_empty() && seen.insert(value.to_lowercase()) {
+        values.push((value.to_owned(), what));
+    }
+}
+
+/// The original values of `files` no patient folder of the output may hold
+/// as a whole word, each with what it is: every Patient's Name (whole, and
+/// each part of three or more characters) and Patient ID, once each,
+/// ignoring case. The dialog's pseudonyms avoid them too
+/// ([`crate::deidentify::pseudonyms`]), so its defaults never stop a run.
+pub(crate) fn patient_values<'a>(
+    files: impl IntoIterator<Item = &'a DicomFile>,
+) -> Vec<(String, &'static str)> {
+    let mut values = Vec::new();
+    let mut seen = HashSet::new();
+    for file in files {
+        let name = text(file, PATIENT_NAME);
+        add_value(&mut values, &mut seen, &name, "Patient's Name");
+        for part in name.split(['^', '=']) {
+            if part.trim().chars().count() >= 3 {
+                add_value(&mut values, &mut seen, part, "Patient's Name");
+            }
+        }
+        add_value(
+            &mut values,
+            &mut seen,
+            &text(file, PATIENT_ID),
+            "Patient ID",
+        );
+    }
+    values
+}
+
 /// The original values no name in the output may hold, each with what it
-/// is: every Patient's Name (whole, and each part of three or more
-/// characters) and Patient ID in `originals`, and every UID the engine
+/// is: the [`patient_values`] of `originals`, and every UID the engine
 /// replaced.
 fn forbidden(
     originals: &[DicomFile],
     changes: &[sigiledit_model::DeidChange],
 ) -> Vec<(String, &'static str)> {
-    let mut values: Vec<(String, &'static str)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |value: &str, what: &'static str| {
-        let value = value.trim_matches(|c| c == '\0' || c == ' ');
-        if !value.is_empty() && seen.insert(value.to_lowercase()) {
-            values.push((value.to_owned(), what));
-        }
-    };
-    for file in originals {
-        let name = text(file, PATIENT_NAME);
-        add(&name, "Patient's Name");
-        for part in name.split(['^', '=']) {
-            if part.trim().chars().count() >= 3 {
-                add(part, "Patient's Name");
-            }
-        }
-        add(&text(file, PATIENT_ID), "Patient ID");
-    }
+    let mut values = patient_values(originals);
+    let mut seen: HashSet<String> = values
+        .iter()
+        .map(|(value, _)| value.to_lowercase())
+        .collect();
     for change in changes {
         if !matches!(change.action, DeidAction::NewUid | DeidAction::Replaced) {
             continue;
@@ -407,7 +439,7 @@ fn forbidden(
         }
         if let Value::Bytes(bytes) = &element.value {
             for uid in String::from_utf8_lossy(bytes).split('\\') {
-                add(uid, "UID");
+                add_value(&mut values, &mut seen, uid, "UID");
             }
         }
     }
@@ -676,6 +708,13 @@ pub fn run(input: RunInput, fs: &dyn SaveFs, cancel: &AtomicBool) -> Result<RunO
     }
     for refused in &refused {
         report.add_refused(refused.label.clone(), refused.reason.clone());
+    }
+    let written: HashSet<usize> = kept.iter().copied().collect();
+    let copies: Vec<&DicomFile> = prepared.files.iter().map(|(_, file)| file).collect();
+    for (old, new) in uid_pairs(&originals, &copies, &prepared.changes, |at| {
+        written.contains(&at)
+    }) {
+        report.add_uid(old, new);
     }
     if cancelled() {
         return Err(RunError::cancelled(&refused));
@@ -970,6 +1009,7 @@ mod tests {
                 options,
                 offset: -42,
                 typed: HashMap::new(),
+                per_patient: Vec::new(),
             },
             files,
             outside: false,
@@ -1011,7 +1051,7 @@ mod tests {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             assert_eq!(parts.len(), 4, "{parts:?}");
-            assert_eq!(parts[0], DEID_PATIENT_FOLDER_NAME, "Patient ID is emptied");
+            assert_eq!(parts[0], "ANON-0001", "the pseudonym's folder");
             assert!(parts[1].starts_with("Study "), "{parts:?}");
             assert!(parts[2].starts_with("Series "), "{parts:?}");
             assert!(
@@ -1020,7 +1060,8 @@ mod tests {
             );
             let copy = parse_bytes(bytes, LoadMode::Full).unwrap();
             assert!(!partly_loaded(&copy));
-            assert_eq!(text(&copy, PATIENT_NAME), "");
+            assert_eq!(text(&copy, PATIENT_NAME), "ANON-0001");
+            assert_eq!(text(&copy, PATIENT_ID), "ANON-0001");
         }
         let all = copies
             .iter()
@@ -1053,7 +1094,7 @@ mod tests {
         assert_eq!(report.files.len(), files);
         assert_eq!(report.statement, sigiledit_model::NO_GUARANTEE);
         for file in &report.files {
-            assert!(file.file.starts_with("Patient/Study "), "{}", file.file);
+            assert!(file.file.starts_with("ANON-0001/Study "), "{}", file.file);
             assert!(!file.changes.is_empty());
             assert!(file.changes.iter().any(|row| row.action == "emptied"));
             assert!(file.changes.iter().any(|row| row.action == "new UID"));
@@ -1073,11 +1114,37 @@ mod tests {
             std::fs::read(&outcome.report_json).unwrap()
         );
 
-        // No original identifier in any name or report.
+        // Each original UID is listed once with the new one its copy has.
         let (workspace, _) = opened(&[dir.path("patient")]);
+        let written_copies: Vec<DicomFile> = copies
+            .iter()
+            .map(|(_, bytes)| parse_bytes(bytes, LoadMode::Full).unwrap())
+            .collect();
+        for open in workspace.files() {
+            let old = text(&open.file, 0x0008_0018);
+            let listed: Vec<_> = report.uids.iter().filter(|uid| uid.old == old).collect();
+            assert_eq!(listed.len(), 1, "{old}");
+            assert!(listed[0].new.starts_with("2.25."));
+            assert_eq!(
+                written_copies
+                    .iter()
+                    .filter(|copy| text(copy, 0x0008_0018) == listed[0].new)
+                    .count(),
+                1,
+                "the new UID is its copy's"
+            );
+        }
+        assert!(csv.contains(&format!("UID,{},replaced by ", report.uids[0].old)));
+
+        // No original identifier in any name, nor in the report but its
+        // list of UIDs.
+        let without_uids = DeidReport {
+            uids: Vec::new(),
+            ..report
+        };
         let mut written = all.clone();
-        written.push_str(&std::fs::read_to_string(&outcome.report_json).unwrap());
-        written.push_str(&csv);
+        written.push_str(&without_uids.to_json());
+        written.push_str(&without_uids.to_csv());
         for open in workspace.files() {
             for tag in [
                 PATIENT_NAME,
@@ -1098,6 +1165,30 @@ mod tests {
     }
 
     const DEID_PATIENT_FOLDER_NAME: &str = sigiledit_save::DEID_PATIENT_FOLDER;
+
+    // @req-7.2 @unit: Patient Name and Patient ID cleared in the dialog are
+    // empty in the copies, which go in the folder for an empty Patient ID:
+    // empty only when the user chooses it.
+    #[test]
+    fn a_cleared_pseudonym_leaves_name_and_id_empty() {
+        let dir = SessionDir::new("deid-run-cleared");
+        let input = dialog_input(&dir, |state| {
+            state.set_value(0, "");
+            state.set_value(1, "");
+        });
+        assert!(input.request.typed.is_empty(), "{:?}", input.request.typed);
+        run(input, &StdSaveFs, &AtomicBool::new(false)).expect("written");
+        for (path, bytes) in tree(&dir.path("out")) {
+            let relative = path.strip_prefix(dir.path("out")).unwrap();
+            assert_eq!(
+                relative.iter().next().unwrap().to_string_lossy(),
+                DEID_PATIENT_FOLDER_NAME
+            );
+            let copy = parse_bytes(&bytes, LoadMode::Full).unwrap();
+            assert_eq!(text(&copy, PATIENT_NAME), "");
+            assert_eq!(text(&copy, PATIENT_ID), "");
+        }
+    }
 
     // @req-7.5 @unit: a file with any failure from the engine is not
     // written, and is listed with its reason: a deflated body, a repeated
@@ -1335,6 +1426,52 @@ mod tests {
         }
     }
 
+    // @req-7.2 @req-7.5 @unit: the dialog's pseudonym never names a patient
+    // folder the run refuses. With an original Patient ID of 0001,
+    // ANON-0001 would hold it as a whole word, so the dialog opens with
+    // ANON-0002; with the name part Anon, every ANON-nnnn would hold it, so
+    // it opens with ANON0001. Either way the run with the dialog's defaults
+    // writes the copies.
+    #[test]
+    fn the_dialogs_pseudonym_holds_no_original_value() {
+        use test_corpus::PatientIdentity;
+        let cases = [
+            (
+                "deid-run-pseudonym-id",
+                PatientIdentity {
+                    name: "SYNTHETIC^FIRST",
+                    id: Some("0001"),
+                    issuer: None,
+                },
+                "ANON-0002",
+            ),
+            (
+                "deid-run-pseudonym-name",
+                PatientIdentity {
+                    name: "ANON^PATIENT",
+                    id: Some("SYN-0007"),
+                    issuer: None,
+                },
+                "ANON0001",
+            ),
+        ];
+        for (name, identity, pseudonym) in cases {
+            let dir = SessionDir::empty(name);
+            test_corpus::write_files(
+                test_corpus::patient_session(31, &test_corpus::SessionSpec::SMALL, &identity),
+                &dir.path("patient"),
+            )
+            .unwrap();
+            let input = dialog_input(&dir, |_| {});
+            let typed = input.request.typed.get(&PATIENT_ID).cloned();
+            let outcome = run(input, &StdSaveFs, &AtomicBool::new(false))
+                .unwrap_or_else(|error| panic!("{name}: {}", error.reason));
+            assert!(outcome.written > 0, "{name}");
+            assert_eq!(typed.as_deref(), Some(pseudonym.as_bytes()), "{name}");
+            assert_eq!(names(&dir.path("out")), [pseudonym], "{name}");
+        }
+    }
+
     // @req-7.5 @unit: a name that would hold an original value stops the
     // run before anything is written: here, a Patient ID typed the same as
     // the original, which names the patient folder.
@@ -1529,6 +1666,239 @@ mod tests {
         assert!(error.cancelled);
         assert_eq!(left(&dir), ["patient"]);
         assert_eq!(tree(&dir.path("patient")), originals);
+    }
+
+    /// The HNC_001-shaped patient (Feature F16, decision 2), its CT made
+    /// small, in `dir/patient`, and a second patient in `dir/second`,
+    /// opened: the workspace, its tree, and a selection of the whole HNC
+    /// patient and the second patient's plan file.
+    fn two_patients(dir: &SessionDir) -> (Workspace, PatientTree, sigiledit_model::BulkScope) {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        test_corpus::write_files(
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+            &dir.path("patient"),
+        )
+        .unwrap();
+        test_corpus::write_files(
+            test_corpus::patient_session(
+                31,
+                &test_corpus::SessionSpec::SMALL,
+                &test_corpus::SECOND_PATIENT,
+            ),
+            &dir.path("second"),
+        )
+        .unwrap();
+        let (workspace, tree) = opened(&[dir.path("patient"), dir.path("second")]);
+        let hnc = sigiledit_model::BulkScope::Patient(tree.patients[0].key.clone()).files(&tree);
+        let plan = workspace
+            .files()
+            .iter()
+            .find(|f| f.location.file_name() == "rtplan-01.dcm")
+            .unwrap()
+            .id;
+        let mut files = hnc;
+        files.push(plan);
+        (workspace, tree, sigiledit_model::BulkScope::Files(files))
+    }
+
+    // Story 1044: a selection across two patients de-identifies every file
+    // it covers, each patient as one of its own with a pseudonym of its
+    // own, into one output folder with one change report; Patient Name and
+    // Patient ID cannot be typed then. A cancel at any step that writes
+    // leaves nothing behind.
+    #[test]
+    fn a_selection_across_patients_gives_each_patient_its_own_pseudonym() {
+        let dir = SessionDir::empty("deid-run-two-patients");
+        let (workspace, patients, selection) = two_patients(&dir);
+        let mut state = DeidentifyState::new();
+        let patient = current_patient(&patients, Some(&selection)).expect("a patient");
+        assert_eq!(
+            patient, patients.patients[0].key,
+            "the first file's patient"
+        );
+        state.open(patient, Some(selection), &workspace, &patients, None);
+        state.set_output_folder(dir.path("out"));
+        assert_eq!(state.scope_index(), 1, "the selection is chosen first");
+        assert!(state.spans_patients());
+        state.update(&workspace);
+        assert_eq!(state.files().len(), 6 + 1 + 3 + 3 + 1);
+        assert_eq!(
+            state.scopes()[1].text(),
+            "Selected files · 9 series · 14 files · 2 patients"
+        );
+        assert_eq!(state.pseudonyms(), ["ANON-0001", "ANON-0002"]);
+        // Patient Name and Patient ID show the pseudonyms, and take no text.
+        let name_row = crate::deidentify::RowKind::Tag(PATIENT_NAME);
+        assert!(state.read_only(name_row));
+        assert_eq!(state.shown_value(name_row), "ANON-0001, ANON-0002");
+        state.set_value(0, "TYPED");
+        assert_eq!(state.shown_value(name_row), "ANON-0001, ANON-0002");
+        assert!(!state.read_only(crate::deidentify::RowKind::Tag(0x0010_0030)));
+        assert!(!state.can_save_values());
+        assert_eq!(state.primary_text(), "Write 14 de-identified copies");
+        state.update(&workspace);
+        let mut input = state
+            .start_run(&workspace, Some(&dir.path("data")))
+            .expect("the run starts");
+        (input.run, input.stamp) = now();
+
+        // Cancelled partway at every step that writes or moves a file, or
+        // before it starts: nothing is left.
+        let counting = Flaky {
+            step: "",
+            fail: 0,
+            cancel: None,
+            calls: Default::default(),
+        };
+        let outcome = run(input.clone(), &counting, &AtomicBool::new(false)).unwrap();
+        let counts = counting.calls.borrow().clone();
+        for name in ["out", "out-report.json", "out-report.csv", "data"] {
+            let _ = std::fs::remove_dir_all(dir.path(name));
+            let _ = std::fs::remove_file(dir.path(name));
+        }
+        std::fs::create_dir_all(dir.path("data")).unwrap();
+        assert_eq!(outcome.written, 14);
+        for step in ["write_new", "create_dir_all", "write_temp", "swap"] {
+            for at in 0..counts.get(step).copied().unwrap_or(0) {
+                let cancel = AtomicBool::new(false);
+                let disk = Flaky {
+                    step: "",
+                    fail: 0,
+                    cancel: Some((&cancel, step, at)),
+                    calls: Default::default(),
+                };
+                let error = run(input.clone(), &disk, &cancel).unwrap_err();
+                assert!(error.cancelled, "{step} {at}: {}", error.reason);
+                assert_eq!(left(&dir), ["patient", "second"], "{step} {at}");
+            }
+        }
+        let error = run(input.clone(), &StdSaveFs, &AtomicBool::new(true)).unwrap_err();
+        assert!(error.cancelled);
+        assert_eq!(left(&dir), ["patient", "second"]);
+
+        // Written: a folder for each patient, named for its pseudonym, and
+        // every copy in it has that Patient ID and Patient's Name.
+        let outcome = run(input, &StdSaveFs, &AtomicBool::new(false)).unwrap();
+        assert_eq!(outcome.written, 14);
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        assert_eq!(names(&dir.path("out")), ["ANON-0001", "ANON-0002"]);
+        let mut per_folder: HashMap<String, usize> = HashMap::new();
+        for (path, bytes) in tree(&dir.path("out")) {
+            let folder = path
+                .strip_prefix(dir.path("out"))
+                .unwrap()
+                .iter()
+                .next()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let copy = parse_bytes(&bytes, LoadMode::Full).unwrap();
+            assert_eq!(text(&copy, PATIENT_ID), folder);
+            assert_eq!(text(&copy, PATIENT_NAME), folder);
+            *per_folder.entry(folder).or_default() += 1;
+        }
+        assert_eq!(per_folder["ANON-0001"], 13);
+        assert_eq!(per_folder["ANON-0002"], 1);
+        // One report covers both, and its one copy is kept.
+        assert_eq!(
+            names(&dir.path("")),
+            [
+                "data",
+                "out",
+                "out-report.csv",
+                "out-report.json",
+                "patient",
+                "second"
+            ]
+        );
+        assert_eq!(names(&dir.path("data")).len(), 1);
+        let report = std::fs::read_to_string(dir.path("out-report.csv")).unwrap();
+        assert!(report.contains("ANON-0001/") && report.contains("ANON-0002/"));
+    }
+
+    // Story 1044: the values saved for the patient the dialog opened on are
+    // that patient's only. While the scope spans patients they are left
+    // out, offset and all, so no other patient's copies get them; with the
+    // patient's own scope they are used again.
+    #[test]
+    fn saved_values_of_one_patient_are_not_used_across_patients() {
+        const BIRTH_DATE: u32 = 0x0010_0030;
+        let dir = SessionDir::empty("deid-run-saved-two-patients");
+        let (workspace, patients, selection) = two_patients(&dir);
+        let first = patients.patients[0].key.clone();
+        let store = crate::deid_values::DeidValuesStore::in_data_dir(&dir.path("data"));
+        let mut saved = crate::deid_values::SavedValues {
+            offset: "+400 days".to_owned(),
+            ..Default::default()
+        };
+        saved.insert(BIRTH_DATE, "19010101");
+        store.save(&first, &saved).unwrap();
+
+        let mut state = DeidentifyState::new();
+        state.open(first, Some(selection), &workspace, &patients, Some(store));
+        assert!(state.spans_patients());
+        let birth_row = crate::deidentify::RowKind::Tag(BIRTH_DATE);
+        let offset_row = crate::deidentify::RowKind::Offset;
+        assert_eq!(state.shown_value(birth_row), "");
+        assert_eq!(state.shown_value(offset_row), "");
+        assert_eq!(state.note(birth_row), crate::deidentify::SAVED_FOR_ONE_NOTE);
+        let request = state.request();
+        assert!(
+            !request.typed.contains_key(&BIRTH_DATE),
+            "{:?}",
+            request.typed
+        );
+        assert_ne!(request.offset, 400, "the random offset, not the saved one");
+
+        state.set_output_folder(dir.path("out"));
+        state.update(&workspace);
+        let mut input = state
+            .start_run(&workspace, Some(&dir.path("reports")))
+            .expect("the run starts");
+        (input.run, input.stamp) = now();
+        let outcome = run(input, &StdSaveFs, &AtomicBool::new(false)).unwrap();
+        assert_eq!(outcome.written, 14);
+        for (path, bytes) in tree(&dir.path("out")) {
+            let copy = parse_bytes(&bytes, LoadMode::Full).unwrap();
+            assert_ne!(text(&copy, BIRTH_DATE), "19010101", "{}", path.display());
+        }
+
+        // A value typed across patients is used.
+        let index = state.rows().iter().position(|&r| r == birth_row).unwrap();
+        state.set_value(index, "19020202");
+        assert_eq!(state.request().typed[&BIRTH_DATE], b"19020202".to_vec());
+
+        // The patient's own scope uses the saved offset again.
+        state.choose_scope(0);
+        assert!(!state.spans_patients());
+        assert_eq!(state.shown_value(offset_row), "+400 days");
+        assert_eq!(state.request().offset, 400);
+    }
+
+    // Story 1044: a selection within one patient is de-identified as one
+    // patient, as before: its typed Patient Name and Patient ID are used.
+    #[test]
+    fn a_selection_within_one_patient_keeps_the_values_typed() {
+        let dir = SessionDir::empty("deid-run-one-patient");
+        let (workspace, tree, _) = two_patients(&dir);
+        let ct = tree.patients[0].studies[0].series[0].key.clone();
+        let selection = sigiledit_model::BulkScope::Series(ct);
+        let mut state = DeidentifyState::new();
+        let patient = current_patient(&tree, Some(&selection)).unwrap();
+        state.open(patient, Some(selection), &workspace, &tree, None);
+        state.choose_scope(1);
+        assert!(!state.spans_patients());
+        assert!(state.pseudonyms().is_empty());
+        let name_row = crate::deidentify::RowKind::Tag(PATIENT_NAME);
+        assert!(!state.read_only(name_row));
+        state.set_value(0, "TYPED");
+        assert_eq!(state.shown_value(name_row), "TYPED");
+        assert!(state.request().per_patient.is_empty());
+        assert!(!state.scopes()[1].text().contains("patients"));
     }
 
     // @req-7.5 @unit: copies that would take one name, as two patients'

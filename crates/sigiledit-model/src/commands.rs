@@ -824,6 +824,26 @@ impl History {
     fn clear(&mut self) {
         *self = History::default();
     }
+
+    /// Forgets the files `closed` (story 1046): their originals, and their
+    /// changes in every command that could be undone or redone. A command
+    /// left with no change is dropped; one that changed other files too
+    /// keeps the changes to those, in order. The marks are made again from
+    /// what is left, as removals hold the places of commands and changes.
+    pub(crate) fn forget(&mut self, closed: &HashSet<FileId>) {
+        self.originals.retain(|id, _| !closed.contains(id));
+        let trim = |commands: &mut Vec<Command>| {
+            for command in commands.iter_mut() {
+                command
+                    .changes
+                    .retain(|change| !closed.contains(&change.file()));
+            }
+            commands.retain(|command| !command.changes.is_empty());
+        };
+        trim(&mut self.undo);
+        trim(&mut self.redo);
+        self.remark();
+    }
 }
 
 /// Where the element at `path` of a file is after `change` to that file:
@@ -1643,6 +1663,17 @@ impl Workspace {
     /// been changed since the history was last cleared.
     pub fn original(&self, id: FileId) -> Option<&DicomFile> {
         self.history.originals.get(&id)
+    }
+
+    /// The pending commands that change any of `files`, oldest first: what
+    /// closing them would drop (story 1046).
+    pub fn pending_in(&self, files: &[FileId]) -> Vec<&Command> {
+        let files: HashSet<FileId> = files.iter().copied().collect();
+        self.history
+            .undo
+            .iter()
+            .filter(|command| command.changes.iter().any(|c| files.contains(&c.file())))
+            .collect()
     }
 
     /// The files a pending command changed.
@@ -2520,6 +2551,99 @@ mod tests {
         assert!(!workspace.can_redo());
         assert!(workspace.pending_files().is_empty());
         assert!(workspace.original(FileId(0)).is_none());
+    }
+
+    // Story 1046: closing files takes them and their changes out, and
+    // leaves the other files' changes pending, in order.
+    #[test]
+    fn closing_files_keeps_the_other_files_changes_in_order() {
+        let mut workspace = three_files();
+        let plan_before = workspace.get(FileId(2)).unwrap().file.clone();
+        set(&mut workspace, vec![name(0, "FIRST")], Source::User);
+        set(&mut workspace, vec![name(2, "PLAN")], Source::User);
+        set(&mut workspace, vec![name(1, "SECOND")], Source::User);
+        set(&mut workspace, vec![name(2, "PLAN AGAIN")], Source::User);
+        let revision = workspace.revision();
+        assert_eq!(workspace.pending_in(&[FileId(0), FileId(1)]).len(), 2);
+
+        workspace.close_files(&[FileId(0), FileId(1)]);
+
+        let open: Vec<FileId> = workspace.files().iter().map(|f| f.id).collect();
+        assert_eq!(open, [FileId(2)]);
+        assert!(workspace.revision() > revision, "the revision rises");
+        let titles: Vec<&str> = workspace
+            .pending()
+            .iter()
+            .map(|command| command.description.title.as_str())
+            .collect();
+        assert_eq!(titles.len(), 2, "the plan's two edits stay: {titles:?}");
+        assert_eq!(workspace.pending_files(), HashSet::from([FileId(2)]));
+        assert!(workspace.original(FileId(0)).is_none());
+        assert!(workspace.original(FileId(2)).is_some());
+        assert!(workspace.pending_in(&[FileId(0), FileId(1)]).is_empty());
+        // Undo still walks the plan's edits back, latest first.
+        let path = ElementPath::top(PATIENTS_NAME);
+        workspace.undo().unwrap();
+        assert!(value(&workspace, 2, &path).starts_with(b"PLAN"));
+        workspace.undo().unwrap();
+        assert!(workspace.undo().is_none());
+        assert_eq!(workspace.get(FileId(2)).unwrap().file, plan_before);
+    }
+
+    // Story 1046: a command over closed and open files keeps only its
+    // changes to the open ones; one over closed files alone is dropped, from
+    // the redo list too.
+    #[test]
+    fn closing_files_trims_a_command_that_spans_them_and_drops_one_left_empty() {
+        let mut workspace = three_files();
+        set(
+            &mut workspace,
+            vec![name(0, "BOTH"), name(2, "BOTH")],
+            Source::User,
+        );
+        set(&mut workspace, vec![name(0, "ALONE")], Source::User);
+        set(&mut workspace, vec![name(0, "UNDONE")], Source::User);
+        workspace.undo().unwrap();
+        assert!(workspace.can_redo());
+
+        workspace.close_files(&[FileId(0)]);
+
+        assert_eq!(workspace.pending().len(), 1);
+        let files: Vec<FileId> = workspace.pending()[0].files().into_iter().collect();
+        assert_eq!(files, [FileId(2)]);
+        assert!(!workspace.can_redo(), "the redo of the closed file is gone");
+        assert!(workspace.undo().is_some());
+        assert!(workspace.pending().is_empty());
+        // A file closed is not found again, and closing it twice does nothing.
+        assert!(workspace.get(FileId(0)).is_none());
+        workspace.close_files(&[FileId(0)]);
+        assert_eq!(workspace.files().len(), 2);
+    }
+
+    // Story 1046: the deleted elements still marked are those of the files
+    // left open, though the commands holding them moved up.
+    #[test]
+    fn closing_files_keeps_the_removals_of_the_files_left_open() {
+        let mut workspace = three_files();
+        let patient_id = ElementPath::top(PATIENT_ID);
+        set(&mut workspace, vec![name(0, "FIRST")], Source::User);
+        workspace
+            .apply(
+                CommandKind::DeleteElement,
+                vec![Edit::delete_element(FileId(1), patient_id.clone())],
+                Source::User,
+            )
+            .unwrap();
+        assert_eq!(workspace.pending_removals(FileId(1)).len(), 1);
+
+        workspace.close_files(&[FileId(0)]);
+
+        assert_eq!(workspace.pending().len(), 1);
+        let removals = workspace.pending_removals(FileId(1));
+        assert_eq!(removals.len(), 1);
+        assert_eq!(removals[0].0, patient_id);
+        assert!(workspace.has_pending_under(FileId(1), &[]));
+        assert!(workspace.pending_removals(FileId(0)).is_empty());
     }
 
     #[test]

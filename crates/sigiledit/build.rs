@@ -2,8 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Generates the app icon from its one source, then compiles the Slint UI
-//! into Rust.
+//! Generates the app icon from its one source, renders the Instructions for
+//! Use from `docs/ifu` into one HTML file, then compiles the Slint UI into
+//! Rust.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ fn main() {
             .unwrap_or_else(|e| panic!("{}: {e}", icon.display()));
     }
 
+    render_ifu(&manifest_dir);
+
     // In a Windows build, the `.ico` becomes `sigiledit.exe`'s own resource
     // icon, the one Explorer, the Start menu shortcut and Apps and features
     // show, together with the exe's version info. The target decides, not the
@@ -61,6 +64,29 @@ fn main() {
         .with_library_paths(HashMap::from([(ICON_LIBRARY.to_string(), icon_dir)]))
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
     slint_build::compile_with_config("ui/app-window.slint", config).expect("the Slint UI compiles");
+}
+
+/// Renders the Instructions for Use (story 1052) from `docs/ifu` into
+/// `OUT_DIR/ifu.html`, the one self-contained HTML file the desktop builds
+/// carry for Help › Instructions for Use (`src/ifu.rs`). Stamped with the
+/// build: `SIGILEDIT_BUILD` and `SIGILEDIT_BUILD_DATE` when set, as the
+/// pipeline sets them, else the commit git has checked out when the script
+/// runs. The sources' generated parts are checked by `tools/ifu`'s tests,
+/// not here.
+fn render_ifu(manifest_dir: &std::path::Path) {
+    let root = manifest_dir.join("..").join("..");
+    let docs_dir = ifu::DOCS_DIR
+        .split('/')
+        .fold(root.clone(), |path, part| path.join(part));
+    // A folder: Cargo reruns the script when anything in it changes.
+    println!("cargo:rerun-if-changed={}", docs_dir.display());
+    println!("cargo:rerun-if-env-changed={}", ifu::BUILD_VAR);
+    println!("cargo:rerun-if-env-changed={}", ifu::DATE_VAR);
+    let docs = ifu::Docs::load(&docs_dir).unwrap_or_else(|e| panic!("the IFU: {e}"));
+    let html = ifu::html::render(&docs, &ifu::Stamp::of_checkout(&root))
+        .unwrap_or_else(|e| panic!("the IFU does not render: {e}"));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("ifu.html");
+    std::fs::write(&out, html).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
 }
 
 /// Exports the two variables that ask the NVIDIA and AMD drivers for the

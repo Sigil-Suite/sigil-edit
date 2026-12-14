@@ -4,25 +4,12 @@
 
 //! The "Not for clinical use" statement (1.20): its one wording, shown on
 //! first launch, in Help › Not for Clinical Use Statement, in Help › About
-//! SigilEdit and in the README, and the rule for when the user must accept it
-//! again.
+//! SigilEdit, in the README and in the Instructions for Use, and the rule
+//! for when the user must accept it again. The wording is kept in
+//! `sigiledit-facts`, which the IFU tool reads too.
 
-/// The statement's three paragraphs, as on the First launch design page, as a
-/// string literal, so that `concat!` can take it (see [`crate::about`]).
-macro_rules! statement_text {
-    () => {
-        "SigilEdit is a DICOM inspection and editing utility. It is not a medical device.\n\n\
-         It is not intended for diagnosis or for treatment decisions.\n\n\
-         Any object edited with SigilEdit must be verified in your clinical system before it is used clinically."
-    };
-}
-pub(crate) use statement_text;
-
-/// The statement's three paragraphs, separated by blank lines.
-pub const STATEMENT_TEXT: &str = statement_text!();
-
-/// The statement's heading.
-pub const HEADING: &str = "Not for clinical use";
+pub use sigiledit_facts::statement::{HEADING, STATEMENT_TEXT};
+pub use sigiledit_facts::statement_text;
 
 /// The major number of `version`: its first dot-separated number. `None`
 /// when that is not a number.
@@ -89,17 +76,6 @@ mod tests {
     #[test]
     fn older_build_is_covered_by_a_newer_acceptance() {
         assert!(!needs_statement(Some(4), 3));
-    }
-
-    #[test]
-    fn statement_has_three_paragraphs() {
-        let paragraphs: Vec<_> = STATEMENT_TEXT.split("\n\n").collect();
-        assert_eq!(paragraphs.len(), 3);
-        assert!(paragraphs.iter().all(|p| !p.contains('\n')));
-        assert_eq!(
-            paragraphs[0],
-            "SigilEdit is a DICOM inspection and editing utility. It is not a medical device."
-        );
     }
 
     fn normalised(text: &str) -> String {

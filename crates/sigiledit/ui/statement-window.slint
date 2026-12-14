@@ -9,7 +9,7 @@
 // sets the heading, the text and `Tokens.dark`, and stores the acceptance.
 
 import { Tokens } from "tokens.slint";
-import { DialogButton, SigilMark, StatementCheck } from "controls.slint";
+import { DialogButton, SigilMark, StatementCheck, TextLink } from "controls.slint";
 import { AppIcon } from "app-icon.slint";
 
 export component StatementWindow inherits Window {
@@ -22,6 +22,9 @@ export component StatementWindow inherits Window {
     callback accept();
     // Quit was chosen.
     callback quit();
+    // The *Instructions for Use* link was followed (story 1052): Rust
+    // opens this build's IFU.
+    callback ifu-requested();
 
     title: "SigilEdit";
     icon: AppIcon.image;
@@ -96,6 +99,25 @@ export component StatementWindow inherits Window {
                         color: Tokens.muted;
                         font-size: 13px;
                         wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 4px;
+
+                        Text {
+                            text: "Before you start, read the";
+                            color: Tokens.muted;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+
+                        TextLink {
+                            text: "Instructions for Use";
+                            clicked => {
+                                root.ifu-requested();
+                            }
+                        }
                     }
 
                     check := StatementCheck {

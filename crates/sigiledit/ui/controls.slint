@@ -71,7 +71,7 @@ export component ShellButton inherits Rectangle {
     }
 }
 
-// The moon/sun switch of the top row (1.12): a switch named "Dark theme",
+// The moon/sun switch of the view tab row (1.12): a switch named "Dark theme",
 // on while the dark theme is in effect. It shows a moon in the dark theme
 // and a sun in the light one, drawn as paths: IBM Plex Sans has no such
 // glyphs. Flipping it raises `toggled`; Rust chooses the theme.
@@ -522,6 +522,50 @@ export component RadioChoice inherits Rectangle {
         mouse-cursor: pointer;
         clicked => {
             root.chosen();
+        }
+    }
+}
+
+// A link in running text (story 1052), such as *Instructions for Use* on
+// the first-launch statement and *Built by Sigil Factory* in the About box:
+// the accent, underlined, a plain click. Rust opens what it links to, in
+// the system browser or, in the web build, a new tab.
+export component TextLink inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    preferred-width: label.preferred-width;
+    preferred-height: label.preferred-height + 2px;
+    min-width: label.min-width;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        x: 0;
+        width: parent.width;
+        text: root.text;
+        font-size: root.font-size;
+        color: touch.has-hover ? Tokens.accenthover : Tokens.accent;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+
+    Rectangle {
+        x: 0;
+        y: label.preferred-height;
+        width: min(label.preferred-width, parent.width);
+        height: 1px;
+        background: label.color;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
         }
     }
 }

@@ -10,10 +10,14 @@
 //!   beam's-eye view's axes ([`eye_frame`]) scaled by the Source-Axis
 //!   Distance over its depth from the source. A point at or behind the
 //!   source has no projection.
-//! - [`project_structures`]: each structure's contours projected, a
-//!   polyline each, closed or open as the contour is; a contour with a
-//!   point behind the source is left out, and so is a structure with no
-//!   colour or nothing left to draw.
+//! - [`project_structures`]: each structure as one outline, its projected
+//!   silhouette: the convex hull ([`convex_hull`]) of every point of its
+//!   contours projected, closed (bug 1034; one polyline a contour hid the
+//!   MLC and jaws with dozens of structures). A contour with a point
+//!   behind the source is left out, and so is a structure with no colour
+//!   or nothing left to draw. The hull covers a concave structure's
+//!   hollow: the outline is where the structure's shadow reaches, not its
+//!   shape inside it.
 //! - [`ticks`]: the crosshair's tick marks, every [`TICK_MM`] from the
 //!   isocentre: the scale at the isocentre, which the overlay text states.
 //! - [`Fit`]: millimetres to the viewport's pixels, centred on the
@@ -72,7 +76,8 @@ pub struct ProjectedStructure {
     pub label: String,
     /// Its ROI Display Color.
     pub color: [u8; 3],
-    /// Each contour projected, and whether it is closed.
+    /// Its outline, and whether it is closed: one closed outline, its
+    /// silhouette, or for a structure of one or two points, those, open.
     pub lines: Vec<(Vec<Point2>, bool)>,
 }
 
@@ -86,30 +91,67 @@ pub fn project_structures<'a>(
         .into_iter()
         .filter_map(|structure| {
             let color = structure.color?;
-            let lines: Vec<(Vec<Point2>, bool)> = structure
+            let points: Vec<Point2> = structure
                 .contours
                 .iter()
                 .filter_map(|contour| {
-                    let points: Option<Vec<Point2>> = contour
+                    contour
                         .points
                         .iter()
                         .map(|point| project_point(geometry, *point))
-                        .collect();
-                    Some((points?, contour.closed))
+                        .collect::<Option<Vec<Point2>>>()
                 })
-                .filter(|(points, _)| !points.is_empty())
+                .flatten()
                 .collect();
-            (!lines.is_empty()).then(|| ProjectedStructure {
+            let hull = convex_hull(points);
+            let closed = hull.len() >= 3;
+            (!hull.is_empty()).then(|| ProjectedStructure {
                 roi_number: structure.roi_number.clone(),
                 label: structure
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("ROI {}", structure.roi_number)),
                 color,
-                lines,
+                lines: vec![(hull, closed)],
             })
         })
         .collect()
+}
+
+/// The convex hull of `points`, by Andrew's monotone chain: its corners
+/// anticlockwise from the lowest-leftmost, none on a straight edge
+/// between two others. One or two distinct points are themselves; none,
+/// none. A point that is not finite is left out.
+pub fn convex_hull(mut points: Vec<Point2>) -> Vec<Point2> {
+    points.retain(|[x, y]| x.is_finite() && y.is_finite());
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let turn = |o: Point2, a: Point2, b: Point2| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<Point2> = Vec::with_capacity(points.len() + 1);
+    for pass in [false, true] {
+        let start = hull.len();
+        let ordered: Box<dyn Iterator<Item = &Point2>> = if pass {
+            Box::new(points.iter().rev())
+        } else {
+            Box::new(points.iter())
+        };
+        for point in ordered {
+            while hull.len() >= start + 2
+                && turn(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(*point);
+        }
+        // Its last point is the other chain's first.
+        hull.pop();
+    }
+    hull
 }
 
 /// The ticks along each crosshair line out to `extent` mm from the
@@ -344,13 +386,14 @@ mod tests {
             roi_number: "7".to_owned(),
             name: name.map(str::to_owned),
             color,
+            external: false,
             items: (0..contours.len()).collect(),
             contours,
         }
     }
 
     #[test]
-    fn structures_project_each_contour_and_leave_out_what_cannot_show() {
+    fn a_structure_projects_as_one_closed_silhouette_and_leaves_out_what_cannot_show() {
         let geometry = at(0.0, 0.0, [0.0; 3], DEFAULT_SAD);
         let square = Contour {
             points: vec![
@@ -361,12 +404,15 @@ mod tests {
             ],
             closed: true,
         };
+        // Its far point is behind the source: the whole contour is left
+        // out, so it does not widen the silhouette.
         let behind = Contour {
-            points: vec![[0.0, 0.0, 0.0], [0.0, -2000.0, 0.0]],
+            points: vec![[30.0, 0.0, 0.0], [0.0, -2000.0, 0.0]],
             closed: false,
         };
+        // A point past the square's side, and one inside it.
         let open = Contour {
-            points: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            points: vec![[0.0, 0.0, 0.0], [15.0, 0.0, 0.0]],
             closed: false,
         };
         let shown = project_structures(
@@ -380,15 +426,22 @@ mod tests {
         assert_eq!(shown.len(), 1, "no colour, or nothing to draw: left out");
         assert_eq!(shown[0].label, "PTV");
         assert_eq!(shown[0].color, [255, 0, 0]);
+        assert_eq!(shown[0].lines.len(), 1, "one outline, not one a contour");
+        let (outline, closed) = &shown[0].lines[0];
+        assert!(*closed);
         assert_eq!(
-            shown[0].lines.len(),
-            2,
+            outline.len(),
+            5,
+            "the square's corners and the point past its side: {outline:?}"
+        );
+        assert!(outline.iter().any(|p| close(*p, [15.0, 0.0])));
+        assert!(outline.iter().any(|p| close(*p, [10.0, 10.0])));
+        assert!(
+            outline.iter().all(|p| p[0] < 20.0),
             "the contour behind the source is left out"
         );
-        assert!(shown[0].lines[0].1);
-        assert!(!shown[0].lines[1].1);
-        assert!(close(shown[0].lines[0].0[2], [10.0, 10.0]));
-        // Without a name, the legend says its number.
+        // Without a name, the legend says its number; one point is drawn
+        // as it is, open.
         let unnamed = project_structures(
             &geometry,
             &[structure(
@@ -401,6 +454,52 @@ mod tests {
             )],
         );
         assert_eq!(unnamed[0].label, "ROI 7");
+        assert_eq!(unnamed[0].lines, vec![(vec![[0.0, 0.0]], false)]);
+    }
+
+    // A concave structure, a C of three arms, lies inside its silhouette,
+    // which spans its hollow; every corner of the silhouette is one of its
+    // points, anticlockwise.
+    #[test]
+    fn the_silhouette_is_the_convex_hull_and_holds_a_concave_structure() {
+        let c: Vec<Point2> = vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 2.0],
+            [2.0, 2.0],
+            [2.0, 8.0],
+            [10.0, 8.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            // On an edge of the hull, and inside it: not corners.
+            [5.0, 0.0],
+            [5.0, 5.0],
+            [5.0, 5.0],
+        ];
+        let hull = convex_hull(c.clone());
+        assert_eq!(
+            hull,
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            "anticlockwise from the lowest-leftmost"
+        );
+        let inside = |p: &Point2| {
+            (0..hull.len()).all(|i| {
+                let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= -1e-9
+            })
+        };
+        assert!(c.iter().all(inside), "every point inside or on it");
+        assert!(convex_hull(Vec::new()).is_empty());
+        assert_eq!(convex_hull(vec![[1.0, 1.0], [1.0, 1.0]]), vec![[1.0, 1.0]]);
+        assert_eq!(
+            convex_hull(vec![[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]),
+            vec![[0.0, 0.0], [2.0, 2.0]],
+            "points on one line: its ends"
+        );
+        assert_eq!(
+            convex_hull(vec![[0.0, 0.0], [f64::NAN, 1.0], [1.0, 0.0], [0.0, 1.0]]).len(),
+            3
+        );
     }
 
     #[test]

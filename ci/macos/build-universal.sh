@@ -6,8 +6,10 @@
 # Builds the unsigned app bundle from the release builds of the targets
 # given: joins them into one universal `sigiledit` with `lipo`, checks that
 # it holds both Apple Silicon and Intel, generates the `.icns` from
-# assets/icon/sigiledit-icon.svg with icon-gen, and assembles
-# `<out-dir>/app/Sigil Edit.app` with macos-bundle. Prints the bundle's path
+# assets/icon/sigiledit-icon.svg with icon-gen and the Instructions for Use
+# from docs/ifu with ifu, and assembles `<out-dir>/app/Sigil Edit.app` with
+# macos-bundle, the IFU in its Resources. Signing comes after, so it covers
+# the IFU too. Prints the bundle's path
 # last. Run from the repository root, after `cargo build --release` for each
 # target.
 #
@@ -46,5 +48,8 @@ echo "Universal binary: $archs"
 
 cargo run --quiet --locked -p icon-gen -- assets/icon/sigiledit-icon.svg "$out/icon" > /dev/null
 
+mkdir -p "$out/ifu"
+cargo run --quiet --locked -p ifu -- html "$out/ifu/SigilEdit-IFU.html" > /dev/null
+
 cargo run --quiet --locked -p macos-bundle -- \
-  bundle Cargo.toml "$out/app" "$universal" "$out/icon/sigiledit.icns"
+  bundle Cargo.toml "$out/app" "$universal" "$out/icon/sigiledit.icns" "$out/ifu/SigilEdit-IFU.html"

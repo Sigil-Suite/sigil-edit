@@ -27,6 +27,16 @@
 //! fits every control point's jaws, so stepping never moves it. Nothing
 //! here needs the GPU.
 //!
+//! Each structure is one outline, its projected silhouette (bug 1034; one
+//! line a contour hid the MLC and jaws with HNC_001's 49 structures). Its
+//! projection is kept ([`BevStructures`]) while the structures, the beam's
+//! geometry and those shown are the same, so a resize step, or a redraw
+//! for the legend's selection, projects nothing again. The legend lists
+//! every structure of the set, those hidden dimmed, with a checkbox each,
+//! *Show all* and *Hide all*, and the rows chosen several at once by the
+//! Structures section's rules: they act on the Structures section's state
+//! itself, so the two never differ.
+//!
 //! With *Show DRR background* on (SE-79, [`super::drr`]), the DRR is a
 //! layer of its own under the picture, which then starts clear rather than
 //! black, so the leaves, structures, jaws and crosshair lie over it. With
@@ -34,7 +44,7 @@
 //!
 //! Nothing here edits a tag or writes a file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use sigiledit_model::graphics::aperture::{Aperture, aperture};
@@ -70,6 +80,19 @@ const TICK_PX: f32 = 8.0;
 
 /// A structure's line width, in logical pixels.
 const STRUCTURE_WIDTH: f32 = 1.5;
+
+/// What the beam's-eye view's structures were projected for: the structure
+/// set's serial, the geometry of the control point shown, and the ROI
+/// Numbers of the structures drawn, in order.
+type ProjectionKey = (u64, BeamGeometry, Vec<String>);
+
+/// The beam's-eye view's structures as last projected, and what for; and
+/// how many times they were projected.
+#[derive(Default)]
+pub(crate) struct BevStructures {
+    kept: RefCell<Option<(ProjectionKey, Rc<[ProjectedStructure]>)>>,
+    projections: Cell<u64>,
+}
 
 /// The view's text with no RT Plan shown.
 pub const NO_PLAN_TEXT: &str = "No RT Plan with beams is open. Open the beam's-eye view from a beam \
@@ -153,6 +176,61 @@ impl GraphicsState {
         self.bev_draws
     }
 
+    /// Times the beam's-eye view projected its structures.
+    pub fn bev_projections(&self) -> u64 {
+        self.bev_structures.projections.get()
+    }
+
+    /// The structures the Layers panel shows, in its order, projected for
+    /// `geometry`: those kept, when nothing they are made from changed.
+    fn projected_structures(&self, geometry: &BeamGeometry) -> Rc<[ProjectedStructure]> {
+        let drawn = self.overlays.drawn(&self.structures);
+        let key: ProjectionKey = (
+            self.structure_serial,
+            *geometry,
+            drawn.iter().map(|d| d.roi_number.to_owned()).collect(),
+        );
+        let cache = &self.bev_structures;
+        if let Some((kept, structures)) = cache.kept.borrow().as_ref()
+            && *kept == key
+        {
+            return structures.clone();
+        }
+        let shown = self
+            .structures
+            .iter()
+            .filter(|structure| drawn.iter().any(|d| d.roi_number == structure.roi_number));
+        let structures: Rc<[ProjectedStructure]> = project_structures(geometry, shown).into();
+        cache.projections.set(cache.projections.get() + 1);
+        cache.kept.replace(Some((key, structures.clone())));
+        structures
+    }
+
+    /// The legend's structure rows: every structure of the set, in the
+    /// Structures section's order, shown or hidden, and chosen or not.
+    fn legend_rows(&self) -> Vec<BevLegend> {
+        self.structures
+            .iter()
+            .enumerate()
+            .map(|(index, structure)| {
+                let [r, g, b] = structure.color.unwrap_or_default();
+                BevLegend {
+                    label: structure
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("ROI {}", structure.roi_number))
+                        .into(),
+                    color: slint::Color::from_rgb_u8(r, g, b),
+                    has_color: structure.color.is_some(),
+                    dashed: false,
+                    index: i32::try_from(index).unwrap_or(-1),
+                    visible: self.overlays.visible(index),
+                    selected: self.structure_selection.is_selected(index),
+                }
+            })
+            .collect()
+    }
+
     /// The slider's choice (SE-78): control point `index` of the beam
     /// selected, the last when past it, as stepping shows it
     /// ([`GraphicsState::show_control_point`]). Nothing while the stepper
@@ -213,6 +291,7 @@ impl GraphicsState {
         let mut view = BevView {
             beams: ModelRc::new(VecModel::from(beams)),
             legend: ModelRc::default(),
+            legend_structures: ModelRc::default(),
             ..BevView::default()
         };
         if let Some(note) = &self.bev_note {
@@ -273,30 +352,22 @@ impl GraphicsState {
         ] = pending;
         view.scale = scale_line(geometry.sad).into();
         view.position_note = position_note([beam]).unwrap_or("").into();
-        // The structures the Layers panel shows, in its order.
-        let drawn = self.overlays.drawn(&self.structures);
-        let shown = self
-            .structures
-            .iter()
-            .filter(|structure| drawn.iter().any(|d| d.roi_number == structure.roi_number));
-        let structures = project_structures(geometry, shown);
-        let mut legend: Vec<BevLegend> = structures
-            .iter()
-            .map(|structure| {
-                let [r, g, b] = structure.color;
-                BevLegend {
-                    label: structure.label.clone().into(),
-                    color: slint::Color::from_rgb_u8(r, g, b),
-                    dashed: false,
-                }
-            })
-            .collect();
+        // The structures the Layers panel shows, in its order; the legend
+        // lists them all.
+        let structures = self.projected_structures(geometry);
+        view.legend_structures = ModelRc::new(VecModel::from(self.legend_rows()));
+        view.structures_enabled = self.overlays.enabled();
+        let mut legend = Vec::new();
         if point.jaws.is_some() {
             let [r, g, b, _] = JAWS_COLOUR;
             legend.push(BevLegend {
                 label: "Jaws".into(),
                 color: slint::Color::from_rgb_u8(r, g, b),
+                has_color: true,
                 dashed: true,
+                index: -1,
+                visible: true,
+                selected: false,
             });
         }
         view.legend = ModelRc::new(VecModel::from(legend));
@@ -705,13 +776,12 @@ mod tests {
         assert_eq!(view.open_leaves, "4 of 4 pairs");
         assert_eq!(view.tag_link, "Show control point 1 in tag tree");
         assert_eq!(view.pending, "");
-        let shown = legend(&view);
-        assert_eq!(shown.last(), Some(&("Jaws".to_owned(), true)));
-        assert_eq!(
-            shown.len(),
-            2,
-            "the structure set's structure, and the jaws"
-        );
+        assert_eq!(legend(&view), [("Jaws".to_owned(), true)]);
+        let rows: Vec<BevLegend> = view.legend_structures.iter().collect();
+        assert_eq!(rows.len(), 1, "the structure set's structure");
+        assert!(rows[0].visible && !rows[0].selected && rows[0].has_color);
+        assert_eq!(rows[0].index, 0);
+        assert!(view.structures_enabled);
         // The picture: black, with leaves, the dashed jaws and the
         // crosshair.
         let (width, height, drawn) = pixels(&view);
@@ -963,6 +1033,28 @@ mod tests {
         );
     }
 
+    /// Turns the wheel over the side panel far enough to scroll it to its
+    /// end, where the pending edit's note is: at the minimum window it is
+    /// below the panel's fold.
+    fn scroll_side_panel_down(window: &crate::ui::AppWindow) {
+        use slint::platform::WindowEvent;
+        let panel = find(window, "Control point");
+        let (at, size) = (panel.absolute_position(), panel.size());
+        let position =
+            slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: -2000.0,
+            });
+        slint::platform::update_timers_and_animations();
+    }
+
     // The view draws the plan with its pending edits; a beam with one has
     // the note, and the edited angle is marked. Another beam has neither.
     #[test]
@@ -995,6 +1087,7 @@ mod tests {
             view.pending,
             "Beam 3 \u{00B7} ARC has a pending edit. The view shows the edited plan;"
         );
+        scroll_side_panel_down(window);
         assert!(exists(window, "review in pending changes"));
         // The next control point inherits the edited collimator angle: still
         // marked; its own gantry angle is not.
@@ -1014,6 +1107,7 @@ mod tests {
         assert_eq!(other.message, no_geometry_text(0));
         // The note's link shows the pending changes.
         window.invoke_bev_choose_beam(2);
+        scroll_side_panel_down(window);
         find(window, "review in pending changes").invoke_accessible_default_action();
         assert_eq!(window.get_main_view(), MainView::Tags);
         assert!(!window.get_inspector_collapsed());

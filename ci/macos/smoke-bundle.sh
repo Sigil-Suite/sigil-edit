@@ -7,7 +7,7 @@
 # read-only, and checks that it holds `Sigil Edit.app` and a link to
 # /Applications, that the app's executable is universal (arm64 and x86_64)
 # and executable, that its Info.plist is valid and names the bundle id, and
-# that its icon is there. Then checks the window's layout: that the image
+# that its icon and its Instructions for Use are there. Then checks the window's layout: that the image
 # holds the background picture and the volume icon, that the volume has the
 # custom-icon flag, and that its `.DS_Store` names the background and gives
 # the positions of the app and the Applications link (read with
@@ -59,6 +59,11 @@ id=$(plutil -extract CFBundleIdentifier raw -o - "$plist")
 [[ $id == com.sigil-suite.sigiledit ]] || fail "The bundle id is '$id'"
 icon=$(plutil -extract CFBundleIconFile raw -o - "$plist")
 [[ -f "$app/Contents/Resources/$icon.icns" ]] || fail "Contents/Resources/$icon.icns is missing"
+version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
+ifu="$app/Contents/Resources/SigilEdit-IFU-$version.html"
+[[ -s $ifu ]] || fail "Contents/Resources/SigilEdit-IFU-$version.html, the Instructions for Use, is missing"
+[[ $(head -n 1 "$ifu") == '<!DOCTYPE html>' ]] ||
+  fail "SigilEdit-IFU-$version.html is not the HTML file of the Instructions for Use"
 
 [[ -f "$mount/.background/background.tiff" ]] || fail "The .dmg holds no .background/background.tiff"
 [[ -f "$mount/.VolumeIcon.icns" ]] || fail "The .dmg holds no .VolumeIcon.icns"
@@ -75,5 +80,4 @@ grep -qE '^position Sigil Edit\.app [0-9]+ [0-9]+$' <<< "$layout" ||
 grep -qE '^position Applications [0-9]+ [0-9]+$' <<< "$layout" ||
   fail "The .DS_Store gives no position for Applications"
 
-version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
 echo "$(basename "$dmg"): Sigil Edit $version, $archs, with an Applications link, laid out over its background"

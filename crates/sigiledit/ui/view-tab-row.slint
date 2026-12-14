@@ -1,0 +1,148 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+import { Tokens } from "tokens.slint";
+import { ThemeSwitch } from "controls.slint";
+import { SearchField } from "search-field.slint";
+import { ViewTab } from "reference-graph.slint";
+
+// Which view tab is active; `none` while Find in all files or Compare files
+// is shown in the views' place.
+export enum ViewTabId { none, tags, graph, graphics, beams-eye, compliance }
+
+// The one row under the menu bar that every view shares (bug 1035): the
+// view tabs at the left, *Tag tree*, *Reference graph* while it is open
+// with its ×, *Graphics*, *Beam's-eye view* and *Compliance*; the *Search
+// tags* field and the moon/sun switch at the right. The menus are in the
+// menu bar above it.
+//
+// The tabs keep their full width and never wrap or clip: in a narrow row
+// the search field gives way first, down to its magnifier.
+export component ViewTabRow inherits Rectangle {
+    in property <ViewTabId> active;
+    in property <bool> graph-open;
+    // Whether the dark theme is in effect, shown by the switch.
+    in property <bool> dark;
+    // Whether the search field takes typing: while the tag table, the one
+    // thing it filters, is shown.
+    in property <bool> search-enabled: true;
+    // Whether the search field has the focus.
+    out property <bool> search-focused: search.focused;
+
+    // The search field's text changed.
+    callback edited(string);
+    // The moon/sun switch was flipped.
+    callback toggled();
+    // A tab was clicked, or the reference graph's × .
+    callback tags();
+    callback graph();
+    callback graphics();
+    callback beams-eye();
+    callback compliance();
+    callback close-graph();
+
+    // Puts the focus in the search field: Edit › Search Tags (Ctrl+F).
+    public function focus-field() {
+        search.focus-field();
+    }
+
+    height: 40px;
+    background: Tokens.panel;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        tabs := HorizontalLayout {
+            spacing: 4px;
+            horizontal-stretch: 0;
+            min-width: self.preferred-width;
+            accessible-role: tab-list;
+            accessible-label: "Views";
+
+            ViewTab {
+                text: "Tag tree";
+                active: root.active == ViewTabId.tags;
+                clicked => {
+                    root.tags();
+                }
+            }
+
+            if root.graph-open: ViewTab {
+                text: "Reference graph";
+                active: root.active == ViewTabId.graph;
+                closable: true;
+                close-label: "Close reference graph";
+                clicked => {
+                    root.graph();
+                }
+                close => {
+                    root.close-graph();
+                }
+            }
+
+            ViewTab {
+                text: "Graphics";
+                active: root.active == ViewTabId.graphics;
+                clicked => {
+                    root.graphics();
+                }
+            }
+
+            ViewTab {
+                text: "Beam's-eye view";
+                active: root.active == ViewTabId.beams-eye;
+                clicked => {
+                    root.beams-eye();
+                }
+            }
+
+            ViewTab {
+                text: "Compliance";
+                active: root.active == ViewTabId.compliance;
+                clicked => {
+                    root.compliance();
+                }
+            }
+        }
+
+        // Takes the room the search field does not.
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            max-width: 240px;
+            min-width: 24px;
+
+            search := SearchField {
+                enabled: root.search-enabled;
+                edited(text) => {
+                    root.edited(text);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            ThemeSwitch {
+                dark: root.dark;
+                toggled => {
+                    root.toggled();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.line;
+    }
+}

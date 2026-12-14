@@ -115,7 +115,8 @@ fn view_top(window: &AppWindow) -> f32 {
 }
 
 /// The control labelled `label` in the Compliance view's header: a view
-/// tab at the top of its first row, or another control in its 88 px.
+/// tab of the window's view tab row right above it (bug 1035), or another
+/// control in its 88 px.
 fn header_control(window: &AppWindow, label: &str) -> ElementHandle {
     let top = view_top(window);
     let tab = matches!(label, "Tag tree" | "Compliance");
@@ -124,7 +125,7 @@ fn header_control(window: &AppWindow, label: &str) -> ElementHandle {
             let y = element.absolute_position().y - top;
             let size = element.size();
             if tab {
-                element.accessible_role() == Some(AccessibleRole::Tab) && (0.0..8.0).contains(&y)
+                element.accessible_role() == Some(AccessibleRole::Tab) && (-40.0..0.0).contains(&y)
             } else {
                 (0.0..88.0).contains(&y) && size.width > 0.0 && size.height <= 48.0
             }

@@ -8,14 +8,17 @@
 //!
 //! - **Totals:** *N edits · M tags*, N the commands and M the changed
 //!   elements, each on a line of its own in its card.
-//! - **Patient:** *All patients (N)*, N the patients the commands touch,
-//!   then one entry per patient touched, by Patient ID, the *(no Patient ID)*
-//!   group last. Choosing one lists only the commands that touch it.
+//! - **Patient:** *All patients (N)*, N the patients open or touched by a
+//!   command, the *(no Patient ID)* group counted as one, then one entry per
+//!   patient touched, by Patient ID, the *(no Patient ID)* group last.
+//!   Choosing one lists only the commands that touch it.
 //! - **Cards:** one per command, the latest first: the source badge, *YOU*
 //!   or *AGENT*, and beside it the agent tool that made it (12.8); where
 //!   the edit is; what changed; one line per changed
 //!   element, in red when written against a warning; and the patients it
-//!   touches, named as the patient tree names them.
+//!   touches, named as the patient tree names them. More than three lines,
+//!   as in a bulk edit of many files, are folded behind *Show 179 files*
+//!   (or *Show 12 changes* in one file), so a command is one short card.
 //! - **Stale doses** (5.7): above the cards, one line per loaded RTDOSE a
 //!   pending plan edit flags as no longer matching its plan, worded as the
 //!   save dialog's note ([`sigiledit_save::stale_note`]), in the warn
@@ -71,6 +74,26 @@ pub fn close_text(count: usize) -> String {
     )
 }
 
+/// What the prompt on File › Close Patient or the tree's *Close* says
+/// (story 1046), for the `closing` pending commands that change what is
+/// being closed and the `others` that change only files staying open. A
+/// save writes every pending change, so with `others` the prompt offers no
+/// *Save…*, and says that those stay pending.
+pub fn close_files_text(closing: usize, others: usize) -> String {
+    let verb = if closing == 1 { "is" } else { "are" };
+    let edits = count_text(closing, "edit", "edits");
+    if others == 0 {
+        return format!(
+            "{edits} to what you are closing {verb} not saved. Save them, or discard them to close; the files on disk stay as they are."
+        );
+    }
+    let stay = if others == 1 { "stays" } else { "stay" };
+    format!(
+        "{edits} to what you are closing {verb} not saved. Discard them to close; the files on disk stay as they are. {} to the files left open {stay} pending.",
+        count_text(others, "edit", "edits")
+    )
+}
+
 /// What the collapsed inspector's badge reads out, for `count` commands.
 pub fn badge_label(count: usize) -> String {
     format!("{} pending", count_text(count, "edit", "edits"))
@@ -113,7 +136,12 @@ pub struct PendingState {
     options: Vec<PatientKey>,
     /// The patient chosen, or `None` for all.
     filter: Option<PatientKey>,
+    /// The *Patient* entries. Replaced, not refilled, when they change:
+    /// the select shows the entry chosen only when its model is replaced
+    /// (bug 1035, *All patients (0)* with a patient open).
     patients: Rc<VecModel<SharedString>>,
+    /// Whether `patients` was replaced since the window last took it.
+    patients_replaced: bool,
     cards: Rc<VecModel<PendingCard>>,
     stale: Rc<VecModel<SharedString>>,
     totals: String,
@@ -126,6 +154,7 @@ impl Default for PendingState {
             options: Vec::new(),
             filter: None,
             patients: Rc::new(VecModel::from(vec![SharedString::from("All patients (0)")])),
+            patients_replaced: false,
             cards: Rc::new(VecModel::default()),
             stale: Rc::new(VecModel::default()),
             totals: totals(&[]),
@@ -184,14 +213,22 @@ impl PendingState {
         {
             self.filter = None;
         }
-        let patients = touched.iter().filter(|key| key.is_patient()).count();
+        let patients = all_patients(&touched, tree);
         let mut entries = vec![SharedString::from(format!("All patients ({patients})"))];
         entries.extend(
             self.options
                 .iter()
                 .map(|key| SharedString::from(&names[key])),
         );
-        self.patients.set_vec(entries);
+        if entries.len() != self.patients.row_count()
+            || entries
+                .iter()
+                .enumerate()
+                .any(|(index, entry)| self.patients.row_data(index).as_ref() != Some(entry))
+        {
+            self.patients = Rc::new(VecModel::from(entries));
+            self.patients_replaced = true;
+        }
 
         let cards: Vec<PendingCard> = commands
             .iter()
@@ -230,8 +267,12 @@ impl PendingState {
         self.refresh(workspace, tree);
     }
 
-    /// Gives the totals, the entry chosen and the count to `window`.
-    pub fn sync(&self, window: &AppWindow) {
+    /// Gives the totals, the *Patient* entries when they changed, the entry
+    /// chosen and the count to `window`.
+    pub fn sync(&mut self, window: &AppWindow) {
+        if std::mem::take(&mut self.patients_replaced) {
+            window.set_pending_patients(self.patients_model());
+        }
         window.set_pending_totals(self.totals.as_str().into());
         window.set_pending_patient_index(self.patient_index() as i32);
         window.set_pending_count(self.count as i32);
@@ -240,6 +281,20 @@ impl PendingState {
         window.set_close_text(close_text(self.count).into());
     }
 }
+
+/// How many patients *All patients* counts: those open in `tree` and those
+/// in `touched`, each once, the *(no Patient ID)* group as one.
+fn all_patients(touched: &BTreeSet<PatientKey>, tree: &PatientTree) -> usize {
+    tree.patients
+        .iter()
+        .map(|patient| &patient.key)
+        .chain(touched)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// The most lines a card shows without its *Show …* disclosure.
+const LINES_SHOWN: usize = 3;
 
 /// `command` as its card shows it, its patients named by `names`.
 fn card(command: &Command, names: &HashMap<PatientKey, String>) -> PendingCard {
@@ -257,6 +312,13 @@ fn card(command: &Command, names: &HashMap<PatientKey, String>) -> PendingCard {
         .iter()
         .filter_map(|key| names.get(key).map(String::as_str))
         .collect();
+    let folded = lines.len() > LINES_SHOWN;
+    let files = command.files().len();
+    let fold_label = if files > 1 {
+        count_text(files, "file", "files")
+    } else {
+        count_text(lines.len(), "change", "changes")
+    };
     PendingCard {
         badge: command.source.label().to_uppercase().into(),
         agent: command.source == Source::Agent,
@@ -264,6 +326,8 @@ fn card(command: &Command, names: &HashMap<PatientKey, String>) -> PendingCard {
         place: command.description.place.as_str().into(),
         title: command.description.title.as_str().into(),
         lines: ModelRc::new(VecModel::from(lines)),
+        folded,
+        fold_label: fold_label.into(),
         patients: patients.join(", ").into(),
     }
 }
@@ -288,6 +352,7 @@ mod tests {
     fn opened(test: &str) -> (SessionDir, Session) {
         let dir = SessionDir::new(test);
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         (dir, session)
     }
@@ -371,6 +436,15 @@ mod tests {
         assert_eq!(badge_label(1), "1 edit pending");
         assert_eq!(badge_label(2), "2 edits pending");
         assert!(close_text(2).starts_with("2 edits are not saved."));
+        assert_eq!(
+            close_files_text(1, 0),
+            "1 edit to what you are closing is not saved. Save them, or discard them to close; the files on disk stay as they are."
+        );
+        assert_eq!(
+            close_files_text(2, 1),
+            "2 edits to what you are closing are not saved. Discard them to close; the files on disk stay as they are. 1 edit to the files left open stays pending."
+        );
+        assert!(close_files_text(1, 3).ends_with("3 edits to the files left open stay pending."));
     }
 
     #[test]
@@ -378,7 +452,8 @@ mod tests {
         let (_dir, session) = opened("pending-empty");
         let window = session.window();
         assert_eq!(window.get_pending_totals(), "0 edits · 0 tags");
-        assert_eq!(patients(window), ["All patients (0)"]);
+        // The one patient open is counted, though no edit touches it.
+        assert_eq!(patients(window), ["All patients (1)"]);
         assert!(exists(window, "No pending changes"));
         assert_eq!(window.get_pending_count(), 0);
         assert_eq!(
@@ -471,6 +546,159 @@ mod tests {
         assert!(window.get_can_redo());
     }
 
+    /// What the *Patient* select shows, after the window's `changed`
+    /// handlers ran.
+    fn shown_patient(window: &AppWindow) -> String {
+        slint::platform::update_timers_and_animations();
+        find(window, "Patient")
+            .accessible_value()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    // Bug 1035: with one patient open and an edit staged for it, the select
+    // reads *All patients (1)*, not the *(0)* it showed before the first
+    // edit.
+    #[test]
+    fn the_patient_select_counts_the_patient_open() {
+        let (_dir, session) = opened("pending-count");
+        let window = session.window();
+        assert_eq!(shown_patient(window), "All patients (1)");
+        set(
+            &session,
+            "rtplan-01.dcm",
+            0x300A_0002,
+            "PLAN02",
+            Source::User,
+        );
+        assert_eq!(
+            patients(window),
+            ["All patients (1)".to_owned(), PATIENT_NAME.to_owned()]
+        );
+        assert_eq!(shown_patient(window), "All patients (1)");
+    }
+
+    // Bug 1035: a patient with no Patient ID is counted too, once.
+    #[test]
+    fn the_patient_select_counts_a_patient_with_no_id() {
+        let (_dir, session) = opened("pending-count-no-id");
+        let window = session.window();
+        let names: Vec<String> = session
+            .workspace()
+            .files()
+            .iter()
+            .map(|f| f.location.file_name().to_owned())
+            .collect();
+        for name in names {
+            set(&session, &name, PATIENT_ID_TAG, "", Source::User);
+        }
+        // The patient the edits took the files from, and the (no Patient
+        // ID) group they are now in.
+        assert_eq!(patients(window)[0], "All patients (2)");
+        assert_eq!(patients(window).last().unwrap(), "(no Patient ID)");
+        assert_eq!(shown_patient(window), "All patients (2)");
+        // Once the edits are undone, only the patient is open again.
+        while window.get_can_undo() {
+            window.invoke_undo();
+        }
+        assert_eq!(shown_patient(window), "All patients (1)");
+    }
+
+    // Bug 1035: a bulk edit of Series Description over the 179 files of an
+    // HNC_001-shaped CT is one card that counts its files, its lines folded
+    // behind *Show 179 files*, none of them built until it is opened; the
+    // section is packed to the top of the inspector.
+    #[test]
+    fn a_bulk_edit_of_179_files_is_one_folded_card() {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 179,
+            image_size: 16,
+            structures: 1,
+            plans: 1,
+            doses: 0,
+        };
+        let dir = SessionDir::with_files(
+            "pending-bulk-179",
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        let ct: Vec<FileId> = session
+            .workspace()
+            .files()
+            .iter()
+            .filter(|f| f.location.file_name().starts_with("ct-"))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ct.len(), 179);
+        session
+            .apply(
+                CommandKind::SetValue,
+                ct.iter()
+                    .map(|&id| Edit::set_value(id, ElementPath::top(0x0008_103E), "Planning CT"))
+                    .collect(),
+                Source::User,
+            )
+            .expect("the command applies");
+        slint::platform::update_timers_and_animations();
+
+        let shown = cards(window);
+        assert_eq!(shown.len(), 1, "one card for the edit");
+        let card = &shown[0];
+        assert!(card.place.ends_with("179 files"), "{}", card.place);
+        assert!(card.folded);
+        assert_eq!(card.fold_label, "179 files");
+        assert_eq!(card.lines.row_count(), 179);
+        let first = lines(card)[0].clone();
+        assert!(exists(window, "Show 179 files"));
+        assert!(!exists(window, &first), "no line is built while folded");
+        assert_eq!(
+            ElementHandle::find_by_element_type_name(window, "PendingCardView").count(),
+            1
+        );
+
+        // Packed to the top: the card starts under the select, not spread
+        // down the inspector.
+        let section = find(window, "Pending changes");
+        let toggle = find(window, "Show 179 files");
+        assert!(
+            toggle.absolute_position().y - section.absolute_position().y < 160.0,
+            "{:?} in {:?}",
+            toggle.absolute_position(),
+            section.absolute_position()
+        );
+        // The select keeps its own height (bug 1035: it was about 110 px).
+        assert!(find(window, "Patient").size().height <= 36.0);
+
+        toggle.invoke_accessible_default_action();
+        assert!(exists(window, "Hide 179 files"));
+        assert!(exists(window, &first), "the lines are built once opened");
+        find(window, "Hide 179 files").invoke_accessible_default_action();
+        assert!(!exists(window, &first));
+    }
+
+    // A card of a few lines shows them with no disclosure.
+    #[test]
+    fn a_card_of_few_lines_is_not_folded() {
+        let (_dir, session) = opened("pending-few-lines");
+        let window = session.window();
+        set(
+            &session,
+            "ct-001.dcm",
+            PATIENTS_NAME,
+            "NEW^NAME",
+            Source::User,
+        );
+        let card = &cards(window)[0];
+        assert!(!card.folded);
+        assert!(exists(
+            window,
+            &format!("Patient's Name: {PATIENT_NAME} → NEW^NAME")
+        ));
+    }
+
     // @req-2.4: Pending edits are labelled with the patients they touch,
     // and the list filters by patient.
     #[test]
@@ -499,7 +727,8 @@ mod tests {
         assert_eq!(
             patients(window),
             [
-                "All patients (2)".to_owned(),
+                // The two patients and the (no Patient ID) group.
+                "All patients (3)".to_owned(),
                 format!("{PATIENT_NAME} · OTHER-ID"),
                 format!("{PATIENT_NAME} · {PATIENT_ID}"),
                 "(no Patient ID)".to_owned(),
@@ -709,6 +938,7 @@ mod tests {
     fn scaled(test: &str) -> (SessionDir, Session) {
         let dir = SessionDir::with_files(test, test_corpus::mu_session(test_corpus::DEFAULT_SEED));
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         click(&session, "photon.dcm");
         let window = session.window();

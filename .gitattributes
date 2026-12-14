@@ -2,3 +2,6 @@
 # file-header checks in tools/repo-rules compare exact text, and Git for Windows
 # would otherwise check files out with CRLF.
 * text=auto eol=lf
+# The Instructions for Use's screenshots (docs/ifu/images) and other
+# pictures: binary, never converted.
+*.png binary

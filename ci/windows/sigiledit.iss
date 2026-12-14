@@ -16,6 +16,8 @@
 ;   Version, AppId, AppName, Publisher, ExeName, OutputBaseFilename
 ;   ExeFile    the (already signed) sigiledit.exe to install
 ;   IconFile   sigiledit.ico from tools/icon-gen
+;   IfuFile    the Instructions for Use as one HTML file, from tools/ifu,
+;              installed beside the app as SigilEdit-IFU-<version>.html
 ;   OutputDir  the folder to write the installer to
 ;
 ;   SignToolName  optional: the sign tool, passed to ISCC as
@@ -54,6 +56,9 @@
 #endif
 #ifndef OutputDir
   #error Pass /DOutputDir
+#endif
+#ifndef IfuFile
+  #error Pass /DIfuFile
 #endif
 
 #define IconName ExtractFileName(IconFile)
@@ -105,9 +110,15 @@ SignToolRetryCount=3
 SignToolRetryDelay=5000
 #endif
 
+[InstallDelete]
+; An upgrade replaces the older version's Instructions for Use, which are
+; named by their version, so the folder holds this version's only.
+Type: files; Name: "{app}\SigilEdit-IFU-*.html"
+
 [Files]
 Source: "{#ExeFile}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
 Source: "{#IconFile}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#IfuFile}"; DestDir: "{app}"; DestName: "SigilEdit-IFU-{#Version}.html"; Flags: ignoreversion
 
 [Icons]
 ; The Start menu shortcut, with the Sigil Edit icon.

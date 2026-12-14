@@ -74,8 +74,8 @@ export component TagHeader inherits Rectangle {
     in property <string> sop-class;
     // Whether the optional controls are in the overflow menu.
     in property <bool> overflowing;
-    // The instance stepper. Both buttons stay disabled until a series with
-    // more than one instance is selected.
+    // The instance stepper. The count is the selected file's place in its
+    // series; the buttons stay disabled until stepping is built.
     in property <int> instance-index;
     in property <int> instance-count;
     // Show keywords instead of dictionary names.
@@ -85,8 +85,13 @@ export component TagHeader inherits Rectangle {
     // Show only the tags whose values differ between instances.
     in-out property <bool> varying-only: false;
 
-    property <bool> can-step: root.instance-count > 1;
-    property <bool> can-vary: root.instance-count > 1;
+    // Stepping through a series and the varying-tags filter are not built
+    // yet, so their controls stay disabled whatever the count says (bug
+    // 1035, which first gave the header a real count). When they are built,
+    // these become `root.instance-count > 1`.
+    property <bool> can-step: false;
+    property <bool> can-vary: false;
+    property <string> not-built: "Not built yet";
     property <string> instance-text: "Instance \{root.instance-index} of \{root.instance-count}";
 
     height: 44px;
@@ -131,6 +136,7 @@ export component TagHeader inherits Rectangle {
                 ShellButton {
                     text: "‹";
                     enabled: root.can-step;
+                    tooltip: root.not-built;
                     accessible-label: "Previous instance";
                 }
 
@@ -144,6 +150,7 @@ export component TagHeader inherits Rectangle {
                 ShellButton {
                     text: "›";
                     enabled: root.can-step;
+                    tooltip: root.not-built;
                     accessible-label: "Next instance";
                 }
             }
@@ -152,7 +159,7 @@ export component TagHeader inherits Rectangle {
                 text: "Varying tags only";
                 enabled: root.can-vary;
                 on: root.varying-only;
-                tooltip: root.can-vary ? "" : "Needs more than one instance";
+                tooltip: root.not-built;
                 accessible-checkable: true;
                 accessible-checked: root.varying-only;
                 clicked => {
@@ -251,6 +258,7 @@ export component TagHeader inherits Rectangle {
                     ShellButton {
                         text: "‹";
                         enabled: root.can-step;
+                        tooltip: root.not-built;
                         accessible-label: "Previous instance";
                     }
                 }
@@ -261,6 +269,7 @@ export component TagHeader inherits Rectangle {
                     ShellButton {
                         text: "›";
                         enabled: root.can-step;
+                        tooltip: root.not-built;
                         accessible-label: "Next instance";
                     }
                 }

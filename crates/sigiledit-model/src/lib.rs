@@ -157,6 +157,10 @@
 //!   label that repeats it, or its ROI Display Color
 //!   ([`rt::structures::edit_targets`]), each as one command; with the
 //!   name and colour checks the dialogs show; callable without any dialog.
+//! - [`selection`]: choosing several rows of a list at once, by click,
+//!   Shift + click (a range from the anchor) and Ctrl + click (one row
+//!   added or removed), independent of any list or widget: the Graphics
+//!   tab's structure list and the beam's-eye view's legend share it.
 
 pub mod adding;
 pub mod angle_edit;
@@ -187,6 +191,7 @@ pub mod regenerate;
 pub mod reload;
 pub mod replace;
 pub mod rt;
+pub mod selection;
 pub mod stale;
 pub mod structure_edit;
 pub mod tags;
@@ -278,7 +283,8 @@ pub use tags::{
     ValueKind, ValueText, value_text,
 };
 pub use tree::rows::{
-    Expansion, OPEN_SERIES_MAX_INSTANCES, RowKey, RowKind, Selection, TreeRow, WorkspaceCounts,
+    Expansion, OPEN_SERIES_MAX_INSTANCES, RowKey, RowKind, SelectedRows, Selection, TreeRow,
+    TreeSelection, WorkspaceCounts,
 };
 pub use tree::{
     Duplicate, PatientKey, PatientTree, SeriesKey, build as build_tree, duplicate_sop_uids,

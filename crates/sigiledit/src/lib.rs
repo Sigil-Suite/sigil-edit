@@ -31,6 +31,7 @@ pub mod edit_uid;
 pub mod find_replace;
 pub mod find_view;
 pub mod graphics;
+pub mod ifu;
 pub mod inspector_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod job_history;
@@ -46,6 +47,7 @@ pub mod pending;
 pub mod plan_view;
 pub mod recolor_structure;
 pub mod recovery;
+pub mod reduced_motion;
 pub mod reference_graph;
 pub mod regenerate_uids;
 pub mod rename_structure;
@@ -65,6 +67,8 @@ pub mod value_editor;
 pub mod web;
 pub mod web_fs;
 pub mod web_support;
+#[cfg(windows)]
+pub mod windows_menus;
 #[cfg(windows)]
 pub mod windows_renderer;
 
@@ -108,6 +112,9 @@ pub fn build_workspace(settings: SharedSettings) -> Result<AppWindow, PlatformEr
 /// whole, whenever the user finishes a drag, collapses or expands a panel,
 /// resets the layout or chooses a theme.
 pub fn build_session(settings: SharedSettings, opener: Opener) -> Result<Session, PlatformError> {
+    // Before the window makes its menu bar (bug 1035).
+    #[cfg(windows)]
+    windows_menus::draw_in_window();
     let window = AppWindow::new()?;
     window.set_web(cfg!(target_arch = "wasm32"));
     window.set_about_text(about::ABOUT_TEXT.into());
@@ -265,8 +272,13 @@ fn connect_menu_commands(window: &AppWindow) {
 fn connect_layout_rules(window: &AppWindow) {
     let rules = window.global::<LayoutRules>();
     rules.on_fit(
-        |window_width, patient_width, patient_collapsed, inspector_width, inspector_collapsed| {
-            let widths = layout::fit(
+        |window_width,
+         patient_width,
+         patient_collapsed,
+         inspector_width,
+         inspector_collapsed,
+         inspector_unfolded| {
+            let widths = layout::fit_with_fold(
                 window_width,
                 &PanelPrefs {
                     patient_width,
@@ -275,6 +287,7 @@ fn connect_layout_rules(window: &AppWindow) {
                     inspector_collapsed,
                     ..PanelPrefs::default()
                 },
+                layout::inspector_folded(window_width) && !inspector_unfolded,
             );
             PanelWidths {
                 patient: widths.patient,
@@ -291,6 +304,7 @@ fn connect_layout_rules(window: &AppWindow) {
         layout::drag_width(side, start_width, dx, window_width, other_panel_width)
     });
     rules.on_header_overflows(layout::header_overflows);
+    rules.on_inspector_folded(layout::inspector_folded);
     rules.on_fit_columns(|available, prefs, mins| {
         to_ui_columns(columns::fit(
             available,
@@ -623,6 +637,165 @@ mod tests {
         assert!(!titles.iter().any(|t| t == "CDEB" || t == "TDW-II"));
     }
 
+    // Story 1047: the Compliance view's Check menu and Tools › Compliance
+    // Profiles show one selection: a profile ticked in either is ticked in
+    // the other.
+    #[test]
+    fn the_check_menu_and_tools_compliance_profiles_show_one_selection() {
+        let dir = SessionDir::new("check-menu-and-tools");
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        window.invoke_open_compliance();
+        let check_row = |window: &AppWindow, id: &str| -> ElementHandle {
+            ElementHandle::find_by_accessible_label(window, "Check")
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .expect("the Check menu button")
+                .mock_single_click(PointerEventButton::Left);
+            slint::platform::update_timers_and_animations();
+            ElementHandle::find_by_accessible_label(window, id)
+                .find(|e| e.accessible_role() == Some(AccessibleRole::Checkbox))
+                .unwrap_or_else(|| panic!("the Check menu's {id} row"))
+        };
+        let close_popup = |window: &AppWindow| {
+            let escape = SharedString::from(Key::Escape);
+            window.window().dispatch_event(WindowEvent::KeyPressed {
+                text: escape.clone(),
+            });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: escape });
+            slint::platform::update_timers_and_animations();
+        };
+        let in_check_menu = |window: &AppWindow| -> Vec<String> {
+            ["BRTO-II", "MMRO-III", "TPPC"]
+                .into_iter()
+                .filter(|id| {
+                    let ticked = check_row(window, id).accessible_checked() == Some(true);
+                    close_popup(window);
+                    ticked
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        let in_tools = |window: &AppWindow| -> Vec<String> {
+            submenu_ticks(window, "Tools", "Compliance Profiles")
+                .into_iter()
+                .filter(|(_, ticked)| *ticked)
+                .map(|(title, _)| title)
+                .collect()
+        };
+        assert!(in_check_menu(window).is_empty());
+        assert!(in_tools(window).is_empty());
+        // Ticked in the Check menu: Tools follows.
+        for id in ["MMRO-III", "BRTO-II"] {
+            check_row(window, id).mock_single_click(PointerEventButton::Left);
+            slint::platform::update_timers_and_animations();
+            close_popup(window);
+        }
+        assert_eq!(in_tools(window), ["BRTO-II", "MMRO-III"]);
+        assert_eq!(in_check_menu(window), ["BRTO-II", "MMRO-III"]);
+        // Ticked and unticked in Tools: the Check menu follows.
+        for title in ["TPPC", "MMRO-III"] {
+            let item = open_submenu(window, "Tools", "Compliance Profiles")
+                .into_iter()
+                .find_map(|(row, element)| match row {
+                    Row::Item { title: t, .. } if t == title => element,
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{title}"));
+            item.mock_single_click(PointerEventButton::Left);
+            slint::platform::update_timers_and_animations();
+        }
+        assert_eq!(in_tools(window), ["BRTO-II", "TPPC"]);
+        assert_eq!(in_check_menu(window), ["BRTO-II", "TPPC"]);
+        assert_eq!(
+            session.compliance_profiles(),
+            [
+                sigiledit_model::Profile::BrtoIi,
+                sigiledit_model::Profile::Tppc
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    // Bug 1035: a disabled item is drawn, greyed, not left out: in both
+    // themes, every row of Edit and Tools has its title, at its size, and
+    // a disabled one at half opacity. On Windows the menu bar is drawn in the
+    // window too (`windows_menus`); its pixels are checked by
+    // `tests/integration_windows_menu_bar.rs`.
+    #[test]
+    fn disabled_items_are_drawn_greyed_in_both_themes() {
+        let window = open_window(1440.0, 900.0);
+        for dark in [true, false] {
+            window.set_dark_in_effect(dark);
+            for menu in ["Edit", "Tools"] {
+                let rows = open_menu(&window, menu);
+                let mut disabled = 0;
+                for (row, title) in rows {
+                    let Row::Item {
+                        title: name,
+                        enabled,
+                        ..
+                    } = row
+                    else {
+                        continue;
+                    };
+                    let title = title.expect("a title to draw");
+                    assert!(
+                        title.size().width > 0.0 && title.size().height > 0.0,
+                        "{menu} › {name}, dark {dark}"
+                    );
+                    let opacity = title.computed_opacity();
+                    if enabled {
+                        assert_eq!(opacity, 1.0, "{menu} › {name}");
+                    } else {
+                        disabled += 1;
+                        assert_eq!(opacity, 0.5, "{menu} › {name}, dark {dark}");
+                    }
+                }
+                assert!(disabled > 0, "{menu} has disabled items in a new window");
+                close_menu(&window, menu);
+            }
+        }
+    }
+
+    // Bug 1035: the dialogs' close buttons use ×, which IBM Plex Sans has;
+    // ✕ (U+2715) drew as a missing-glyph box.
+    #[test]
+    fn close_buttons_use_a_glyph_the_font_has() {
+        for (name, source) in [
+            (
+                "save-dialog.slint",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/save-dialog.slint")),
+            ),
+            (
+                "de-identify.slint",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/de-identify.slint")),
+            ),
+            (
+                "app-window.slint",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/app-window.slint")),
+            ),
+            (
+                "reference-graph.slint",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/ui/reference-graph.slint"
+                )),
+            ),
+        ] {
+            assert!(!source.contains('\u{2715}'), "{name} has ✕");
+        }
+        for source in [
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/save-dialog.slint")),
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/de-identify.slint")),
+        ] {
+            assert!(source.contains("text: \"×\";"));
+        }
+    }
+
     /// Whether `menu` › `item` is enabled.
     fn is_enabled(window: &AppWindow, menu: &str, item: &str) -> bool {
         let (row, _) = find_row(window, menu, item);
@@ -829,6 +1002,27 @@ mod tests {
         assert!(is_ticked(&window, "View", "Inspector Panel"));
     }
 
+    // A window that opens at its minimum width has the inspector folded to
+    // its rail from the start, so View › Inspector Panel shows no ✓, and
+    // choosing it opens the inspector, keeping the preference to show it,
+    // rather than saving it collapsed.
+    #[test]
+    fn at_the_minimum_window_the_inspector_panel_item_starts_unticked() {
+        let window = open_window(1024.0, 700.0);
+        assert!(exists(&window, "Expand inspector"), "the rail is shown");
+        assert!(!is_ticked(&window, "View", "Inspector Panel"));
+
+        let changes = count_layout_changes(&window);
+        choose(&window, "View", "Inspector Panel");
+        assert!(!window.get_inspector_collapsed());
+        assert_eq!(changes.get(), 0, "nothing to save");
+        assert!(
+            exists(&window, "Collapse inspector"),
+            "the inspector is open"
+        );
+        assert!(is_ticked(&window, "View", "Inspector Panel"));
+    }
+
     #[test]
     fn view_auto_open_tag_info_toggles_the_header_control() {
         let window = open_window(1440.0, 900.0);
@@ -902,6 +1096,58 @@ mod tests {
         assert!(!exists(&window, about::ABOUT_TEXT));
     }
 
+    // Story 1052: Help › Instructions for Use opens this build's IFU, the
+    // HTML file the build carries, written to the temporary folder and
+    // handed to the system browser. A recording opener stands in for the
+    // browser, so none opens. The web build's path, a new tab on the
+    // `ifu.html` served beside the page, is `web_support`'s and `web`'s.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn help_instructions_for_use_opens_this_builds_ifu() {
+        let links = Rc::new(crate::test_support::FakeLinks::default());
+        let session = crate::test_support::open_session_with_links(Rc::default(), links.clone());
+        let window = session.window();
+        choose(window, "Help", "Instructions for Use");
+        let opened = links.opened.borrow().clone();
+        // This test thread's own folder (`ifu::folder`), not the shared
+        // temporary folder, so tests on other threads never touch it.
+        let expected = ifu::folder().join(ifu::file_name());
+        assert_eq!(opened, [expected.to_string_lossy().into_owned()]);
+        assert_eq!(
+            std::fs::read(&expected).expect("the IFU is written"),
+            ifu::HTML
+        );
+        std::fs::remove_dir_all(ifu::folder()).expect("the test's IFU folder is removed");
+    }
+
+    // Story 1052: Help › About SigilEdit says *Built by Sigil Factory*
+    // beside the *Made with Slint* attribution, and following it opens the
+    // Sigil Factory site; its *Instructions for Use* opens the IFU.
+    #[test]
+    fn the_about_box_says_built_by_sigil_factory_and_links_to_its_site() {
+        let links = Rc::new(crate::test_support::FakeLinks::default());
+        let session = crate::test_support::open_session_with_links(Rc::default(), links.clone());
+        let window = session.window();
+        assert!(!exists(window, ifu::BUILT_BY));
+        choose(window, "Help", "About SigilEdit");
+        assert!(exists(window, about::ABOUT_TEXT));
+        assert!(about::ABOUT_TEXT.contains("Made with Slint"));
+        find(window, ifu::BUILT_BY).invoke_accessible_default_action();
+        assert_eq!(*links.opened.borrow(), [ifu::FACTORY_URL]);
+        assert_eq!(ifu::FACTORY_URL, "https://www.sigil-suite.com/factory/");
+        find(window, ifu::IFU_TITLE).invoke_accessible_default_action();
+        let opened = links.opened.borrow().clone();
+        assert_eq!(opened.len(), 2);
+        let ifu_file = if cfg!(target_arch = "wasm32") {
+            ifu::WEB_IFU_FILE.to_owned()
+        } else {
+            ifu::file_name()
+        };
+        assert!(opened[1].ends_with(&ifu_file), "{opened:?}");
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = std::fs::remove_dir_all(ifu::folder());
+    }
+
     fn press_escape(window: &AppWindow) {
         let escape = SharedString::from(Key::Escape);
         window.window().dispatch_event(WindowEvent::KeyPressed {
@@ -972,6 +1218,64 @@ mod tests {
         assert!(exists(&window, "Keywords"));
     }
 
+    // Bug 1035: at the minimum window, 1024 × 700, the inspector folds to
+    // its rail, its open preference kept; any wider and it is open at its
+    // preferred width.
+    #[test]
+    fn the_inspector_folds_to_its_rail_at_the_minimum_window() {
+        let window = open_window(1024.0, 700.0);
+        assert_eq!(find(&window, "Inspector").size().width, layout::RAIL_WIDTH);
+        assert!(!window.get_inspector_collapsed(), "the preference is kept");
+        assert!(!exists(&window, "Collapse inspector"));
+
+        window.window().set_size(LogicalSize::new(1100.0, 700.0));
+        assert_eq!(find(&window, "Inspector").size().width, 340.0);
+        assert!(exists(&window, "Collapse inspector"));
+        assert!(exists(&window, "Pending changes"));
+        window.window().set_size(LogicalSize::new(1024.0, 700.0));
+        assert_eq!(find(&window, "Inspector").size().width, layout::RAIL_WIDTH);
+    }
+
+    // The folded inspector's rail still opens it, at its preferred width,
+    // for as long as the window stays at its minimum width; nothing is
+    // saved, and a window widened and narrowed again folds it again.
+    #[test]
+    fn the_folded_inspector_opens_from_its_rail() {
+        let window = open_window(1024.0, 700.0);
+        let changes = Rc::new(Cell::new(0));
+        window.on_layout_changed({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        });
+        let expand = find(&window, "Expand inspector");
+        assert_eq!(expand.accessible_enabled(), Some(true));
+        expand.invoke_accessible_default_action();
+        assert_eq!(find(&window, "Inspector").size().width, 340.0);
+        assert_eq!(
+            find(&window, "Tag panel").size().width,
+            1024.0 - 8.0 - 268.0 - 340.0
+        );
+        assert!(exists(&window, "Pending changes"));
+        assert!(!window.get_inspector_collapsed());
+        assert_eq!(changes.get(), 0, "unfolding is not saved");
+
+        // Collapsing it, and opening it again, stays at this width.
+        find(&window, "Collapse inspector").invoke_accessible_default_action();
+        assert!(window.get_inspector_collapsed());
+        assert_eq!(find(&window, "Inspector").size().width, layout::RAIL_WIDTH);
+        find(&window, "Expand inspector").invoke_accessible_default_action();
+        assert!(!window.get_inspector_collapsed());
+        assert_eq!(find(&window, "Inspector").size().width, 340.0);
+
+        // Slint runs `changed` handlers on the next event loop turn.
+        window.window().set_size(LogicalSize::new(1100.0, 700.0));
+        assert_eq!(find(&window, "Inspector").size().width, 340.0);
+        slint::platform::update_timers_and_animations();
+        window.window().set_size(LogicalSize::new(1024.0, 700.0));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(find(&window, "Inspector").size().width, layout::RAIL_WIDTH);
+    }
+
     #[test]
     fn panels_are_drawn_at_the_fitted_widths() {
         let window = open_window(1440.0, 900.0);
@@ -1035,9 +1339,22 @@ mod tests {
             );
 
             // With no settings the inspector is open, not its rail, and the
-            // panel headings stay at the top of the taller panels.
+            // panel headings stay at the top of the taller panels. At the
+            // minimum width it is folded to its rail (bug 1035), its
+            // preference kept.
             assert!(!window.get_inspector_collapsed());
-            for label in ["Collapse patient panel", "Collapse inspector"] {
+            let folded = width <= layout::INSPECTOR_FOLD_WIDTH;
+            assert_eq!(
+                find(&window, "Inspector").size().width == layout::RAIL_WIDTH,
+                folded,
+                "{size}: the inspector's rail"
+            );
+            let labels: &[&str] = if folded {
+                &["Collapse patient panel"]
+            } else {
+                &["Collapse patient panel", "Collapse inspector"]
+            };
+            for label in labels {
                 assert_eq!(
                     vertical_span(&window, label).0,
                     top + 8.0,
@@ -1050,7 +1367,8 @@ mod tests {
 
     #[test]
     fn collapsed_panels_fill_the_window_height() {
-        let window = open_window(1024.0, 900.0);
+        // Wide enough for the inspector to open, so it can be collapsed.
+        let window = open_window(1100.0, 900.0);
         find(&window, "Collapse patient panel").invoke_accessible_default_action();
         find(&window, "Collapse inspector").invoke_accessible_default_action();
         let (status_top, status_bottom) = vertical_span(&window, "Status bar");
@@ -1237,6 +1555,346 @@ mod tests {
             assert_eq!(field.size().height, switch.size().height);
             assert_eq!(field.absolute_position().y, switch.absolute_position().y);
         }
+    }
+
+    /// The view tabs, in the order the row shows them, by title.
+    fn tabs(window: &AppWindow) -> Vec<ElementHandle> {
+        let mut tabs: Vec<ElementHandle> =
+            ElementHandle::find_by_element_type_name(window, "ViewTab")
+                .filter(|tab| tab.accessible_role() == Some(AccessibleRole::Tab))
+                .collect();
+        tabs.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+        tabs
+    }
+
+    fn tab_titles(window: &AppWindow) -> Vec<String> {
+        tabs(window)
+            .iter()
+            .map(|tab| tab.accessible_label().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The title of the tab drawn as active.
+    fn active_tab(window: &AppWindow) -> Option<String> {
+        tabs(window)
+            .iter()
+            .find(|tab| tab.accessible_item_selected() == Some(true))
+            .map(|tab| tab.accessible_label().unwrap_or_default().to_string())
+    }
+
+    /// The tab titled `title`.
+    fn tab(window: &AppWindow, title: &str) -> ElementHandle {
+        tabs(window)
+            .into_iter()
+            .find(|tab| tab.accessible_label().as_deref() == Some(title))
+            .unwrap_or_else(|| panic!("a view tab {title:?}"))
+    }
+
+    /// A window whose Graphics, Beam's-eye view and Compliance commands
+    /// show their views, as Rust's handlers do once a session is built.
+    fn window_with_views(width: f32, height: f32) -> AppWindow {
+        let window = open_window(width, height);
+        for (view, set) in [
+            (
+                ui::MainView::Graphics,
+                AppWindow::on_open_graphics as fn(&AppWindow, _),
+            ),
+            (ui::MainView::BeamsEye, AppWindow::on_open_beams_eye),
+            (ui::MainView::Compliance, AppWindow::on_open_compliance),
+        ] {
+            let weak = window.as_weak();
+            set(
+                &window,
+                Box::new(move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_main_view(view);
+                    }
+                }) as Box<dyn Fn()>,
+            );
+        }
+        window
+    }
+
+    const FOUR_TABS: [&str; 4] = ["Tag tree", "Graphics", "Beam's-eye view", "Compliance"];
+
+    // Bug 1035: every view shows the one tab row, with the four tabs of the
+    // design, the view's own active; a click on each tab reaches its view.
+    #[test]
+    fn every_view_shows_the_same_four_tabs() {
+        let window = window_with_views(1440.0, 900.0);
+        for (view, active) in [
+            (ui::MainView::Tags, "Tag tree"),
+            (ui::MainView::Graphics, "Graphics"),
+            (ui::MainView::BeamsEye, "Beam's-eye view"),
+            (ui::MainView::Compliance, "Compliance"),
+        ] {
+            window.set_main_view(view);
+            assert_eq!(tab_titles(&window), FOUR_TABS, "{view:?}");
+            assert_eq!(active_tab(&window).as_deref(), Some(active), "{view:?}");
+            for (title, to) in [
+                ("Graphics", ui::MainView::Graphics),
+                ("Beam's-eye view", ui::MainView::BeamsEye),
+                ("Compliance", ui::MainView::Compliance),
+                ("Tag tree", ui::MainView::Tags),
+            ] {
+                window.set_main_view(view);
+                tab(&window, title).mock_single_click(PointerEventButton::Left);
+                assert_eq!(window.get_main_view(), to, "{title} from {view:?}");
+            }
+        }
+        // With the reference graph open its tab is the second, in every
+        // view, and its × closes it.
+        window.set_graph_open(true);
+        for view in [
+            ui::MainView::Tags,
+            ui::MainView::Graphics,
+            ui::MainView::Compliance,
+        ] {
+            window.set_main_view(view);
+            assert_eq!(
+                tab_titles(&window),
+                [
+                    "Tag tree",
+                    "Reference graph",
+                    "Graphics",
+                    "Beam's-eye view",
+                    "Compliance"
+                ],
+                "{view:?}"
+            );
+        }
+        tab(&window, "Reference graph").mock_single_click(PointerEventButton::Left);
+        assert_eq!(window.get_main_view(), ui::MainView::Tags);
+        assert!(window.get_graph_active());
+        find(&window, "Close reference graph").invoke_accessible_default_action();
+        assert!(!window.get_graph_open() && !window.get_graph_active());
+        assert_eq!(tab_titles(&window), FOUR_TABS);
+    }
+
+    // Bug 1035: the tabs, the search field and the theme switch share one
+    // row, right under the menu bar, and the panels start right under it.
+    #[test]
+    fn the_tabs_search_and_switch_share_one_row_under_the_menu_bar() {
+        for (width, height) in [(1024.0, 700.0), (1440.0, 900.0)] {
+            let window = open_window(width, height);
+            let size = format!("{width} × {height}");
+            // The window's body starts under the menu bar, drawn in the
+            // window as on Windows, and the row is the first thing in it.
+            let (_, menu_bottom) = vertical_span(&window, "File");
+            let row = ElementHandle::find_by_element_type_name(&window, "ViewTabRow")
+                .next()
+                .expect("the view tab row");
+            let row_top = row.absolute_position().y;
+            assert!(
+                menu_bottom <= row_top && row_top - menu_bottom < 16.0,
+                "{size}"
+            );
+            assert_eq!(row.size().height, layout::TAB_ROW_HEIGHT, "{size}");
+            assert_eq!(
+                ElementHandle::find_by_element_type_name(&window, "ViewTabRow").count(),
+                1,
+                "{size}: one row"
+            );
+            let centre = |element: &ElementHandle| {
+                element.absolute_position().y + element.size().height / 2.0
+            };
+            let row_centre = row_top + layout::TAB_ROW_HEIGHT / 2.0;
+            for element in tabs(&window)
+                .into_iter()
+                .chain([find(&window, "Search tags"), find(&window, "Dark theme")])
+            {
+                assert_eq!(
+                    centre(&element),
+                    row_centre,
+                    "{size}: {:?}",
+                    element.accessible_label()
+                );
+            }
+            let (top, _) = vertical_span(&window, "Tag panel");
+            assert_eq!(
+                top,
+                row_top + layout::TAB_ROW_HEIGHT,
+                "{size}: no second strip"
+            );
+        }
+    }
+
+    // Bug 1035: the tabs keep their whole width and never overlap the
+    // search field; in a row too narrow for both, the field gives way
+    // first, down to its magnifier.
+    #[test]
+    fn a_narrow_row_shrinks_the_search_field_before_the_tabs() {
+        let field = |window: &AppWindow| {
+            ElementHandle::find_by_element_type_name(window, "SearchField")
+                .next()
+                .expect("the search field")
+        };
+        let widths = |window: &AppWindow| -> Vec<f32> {
+            tabs(window).iter().map(|tab| tab.size().width).collect()
+        };
+        let window = open_window(1024.0, 700.0);
+        window.set_graph_open(true);
+        let full = widths(&window);
+        assert_eq!(full.len(), 5);
+        assert_eq!(
+            field(&window).size().width,
+            240.0,
+            "room for the whole field"
+        );
+        // Narrower than the minimum window, as only a test can make it.
+        for width in [700.0, 600.0] {
+            window.window().set_size(LogicalSize::new(width, 700.0));
+            assert_eq!(widths(&window), full, "{width}: the tabs keep their width");
+            let last = tabs(&window).pop().unwrap();
+            let field = field(&window);
+            assert!(field.size().width < 240.0, "{width}: the field gives way");
+            assert!(field.size().width >= 24.0, "{width}: its magnifier stays");
+            assert!(
+                last.absolute_position().x + last.size().width <= field.absolute_position().x,
+                "{width}: the tabs end before the field"
+            );
+        }
+    }
+
+    // Bug 1035: Ctrl+1 to Ctrl+4 are the tabs in the row's order, Ctrl+1
+    // back to the tag tree from any view; with the reference graph open,
+    // Ctrl+1 to Ctrl+5 follow the row it is the second of. While a text
+    // field has the focus they type nothing and switch nothing.
+    #[test]
+    fn ctrl_and_a_number_follow_the_tab_row() {
+        let window = window_with_views(1440.0, 900.0);
+        window.set_beams_eye_available(true);
+        window.on_open_reference_graph({
+            let weak = window.as_weak();
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    window.set_main_view(ui::MainView::Tags);
+                    window.set_graph_open(true);
+                    window.set_graph_active(true);
+                }
+            }
+        });
+        window.set_has_files(true);
+        let shown = |window: &AppWindow| active_tab(window).unwrap_or_default();
+        for (key, title) in [
+            ('2', "Graphics"),
+            ('1', "Tag tree"),
+            ('3', "Beam's-eye view"),
+            ('1', "Tag tree"),
+            ('4', "Compliance"),
+            ('1', "Tag tree"),
+        ] {
+            press_ctrl(&window, key);
+            assert_eq!(shown(&window), title, "Ctrl+{key}");
+        }
+        // Ctrl+5 opens the reference graph, which is then the second tab.
+        press_ctrl(&window, '5');
+        assert_eq!(shown(&window), "Reference graph");
+        let row = tab_titles(&window);
+        for (index, title) in row.iter().enumerate() {
+            let key = char::from_digit(index as u32 + 1, 10).unwrap();
+            press_ctrl(&window, key);
+            assert_eq!(&shown(&window), title, "Ctrl+{key} with the graph open");
+        }
+        press_ctrl(&window, '1');
+        assert_eq!(shown(&window), "Tag tree");
+
+        // The View menu shows each item's shortcut as the row gives it.
+        let rows: Vec<(String, String)> = open_menu(&window, "View")
+            .into_iter()
+            .filter_map(|(row, _)| match row {
+                Row::Item {
+                    title, shortcut, ..
+                } => Some((title, shortcut)),
+                Row::Separator => None,
+            })
+            .collect();
+        close_menu(&window, "View");
+        for (title, shortcut) in menus::GRAPH_OPEN_VIEW_SHORTCUTS {
+            let keys = menus::keys(shortcut).unwrap().to_string();
+            assert!(
+                rows.contains(&(title.to_string(), keys.clone())),
+                "View › {title} is {keys} with the graph open: {rows:?}"
+            );
+        }
+
+        // Typing in the search field, Ctrl+3 stays there.
+        press_ctrl(&window, 'f');
+        press_ctrl(&window, '3');
+        assert_eq!(shown(&window), "Tag tree");
+        assert_eq!(window.get_main_view(), ui::MainView::Tags);
+    }
+
+    // Bug 1035: leaving the tag tree with the focus in the search field
+    // takes the focus out of it as it is disabled, so Ctrl+1 still goes
+    // back to the tag tree and Ctrl+F finds the field again there.
+    #[test]
+    fn leaving_the_tag_tree_from_the_search_field_keeps_the_view_shortcuts() {
+        let window = window_with_views(1440.0, 900.0);
+        window.set_beams_eye_available(true);
+        window.set_has_files(true);
+        for title in ["Graphics", "Beam's-eye view", "Compliance"] {
+            press_ctrl(&window, 'f');
+            // With the focus in the field, Ctrl+2 is the field's own.
+            press_ctrl(&window, '2');
+            assert_eq!(active_tab(&window).as_deref(), Some("Tag tree"));
+            tab(&window, title).mock_single_click(PointerEventButton::Left);
+            assert_eq!(active_tab(&window).as_deref(), Some(title));
+            press_ctrl(&window, '1');
+            assert_eq!(window.get_main_view(), ui::MainView::Tags, "{title}");
+            assert_eq!(active_tab(&window).as_deref(), Some("Tag tree"));
+        }
+        // Ctrl+F still finds the field once back in the tag tree.
+        press_ctrl(&window, 'f');
+        let text = SharedString::from("x");
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(
+            find(&window, "Search tags").accessible_value().as_deref(),
+            Some("x")
+        );
+    }
+
+    // Bug 1035: View › Tag Tree goes back to the tag tree, from the
+    // reference graph too.
+    #[test]
+    fn view_tag_tree_shows_the_tag_tree() {
+        let window = open_window(1440.0, 900.0);
+        window.set_main_view(ui::MainView::Compliance);
+        choose(&window, "View", "Tag Tree");
+        assert_eq!(window.get_main_view(), ui::MainView::Tags);
+        window.set_graph_open(true);
+        window.set_graph_active(true);
+        choose(&window, "View", "Tag Tree");
+        assert!(!window.get_graph_active());
+        assert!(window.get_graph_open(), "the graph's tab stays open");
+    }
+
+    // Bug 1035: outside the tag tree the search field stays in its place,
+    // disabled, and Ctrl+F does not focus it.
+    #[test]
+    fn the_search_field_is_disabled_where_there_is_no_tag_table() {
+        let window = open_window(1440.0, 900.0);
+        assert_eq!(
+            find(&window, "Search tags").accessible_enabled(),
+            Some(true)
+        );
+        window.set_main_view(ui::MainView::Compliance);
+        let input = find(&window, "Search tags");
+        assert_eq!(input.accessible_enabled(), Some(false));
+        press_ctrl(&window, 'f');
+        let text = SharedString::from("x");
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(input.accessible_value().as_deref(), Some(""));
     }
 
     #[test]

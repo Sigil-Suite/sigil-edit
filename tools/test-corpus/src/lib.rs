@@ -125,6 +125,7 @@
 //! | [`structure_session`] | [`mu_session`] with [`LABELLED_RTSTRUCT`]'s RT ROI Observations item labelled [`LABELLED_ROI`], its structure's name, for renaming and recolouring a structure |
 //! | [`dose_session`] | The small session with its RT Dose ([`DOSE_FILE`]) replaced by an [`AnalyticDose`], one linear field ([`dose_field`]) whose value is known at every point: on the planning CT's grid, on another grid of uneven frames, or with Dose Units RELATIVE; its plan ([`DOSE_PLAN`]) prescribes [`DOSE_PRESCRIPTION`]. [`DOSE_TEST_POINTS`] names points to read it at, for the dose on images |
 //! | [`scene3d_session`] | [`dose_session`] with the gradient dose, its plan given a third beam, [`SCENE3D_BEAM`], at the angles [`SCENE3D_ANGLES`] (gantry, collimator, couch), its isocentre at [`SCENE3D_ISOCENTRE`] and its jaws [`SCENE3D_JAWS`], and its planning CT's pixels a ramp down the rows ([`scene3d_ct_value`]), for the 3D view (11.4 to 11.10) |
+//! | [`hnc_session`], [`hnc_session_files`] | A head-and-neck patient shaped like the TCIA HNC-IMRT-70-33 patient HNC_001 (Feature F16): a CT of 176 slices of 512 × 512 ([`HncSpec::FULL`]; [`HncSpec::QUICK`] is smaller) of a head-like phantom from [`HNC_HU_MIN`] to [`HNC_HU_MAX`] HU, an RT Structure Set of 49 structures, [`HNC_BODY`] first, written as a segmentation tool writes it, and three RT Plans and three RT Doses, all on the CT's Frame of Reference. The later F16 items extend its [`HncSpec`] |
 //! | [`replace_session`] | The small session with Study Description [`REPLACE_STUDY_DESCRIPTION`] in every planning CT file and its RT Structure Set's ROI named [`REPLACE_OLD`], for find and replace |
 //!
 //! Tests write these to a temporary folder of their own and remove it; they
@@ -137,6 +138,7 @@ mod dose;
 mod editing;
 mod encode;
 mod find;
+mod hnc;
 mod manifest;
 mod objects;
 mod patients;
@@ -165,6 +167,11 @@ pub use editing::{
 pub use find::{
     FIND_CREATOR, FIND_PRIVATE_VALUE, FIND_ROI_NAMES, REPLACE_OLD, REPLACE_STUDY_DESCRIPTION,
     find_session, replace_session,
+};
+pub use hnc::{
+    HNC_BODY, HNC_CT_DESCRIPTION, HNC_CT_SPAN, HNC_HU_MAX, HNC_HU_MIN, HNC_ISOCENTRE,
+    HNC_PATIENT_ID, HNC_PATIENT_NAME, HNC_PRESCRIPTION, HNC_ROI_NAMES, HNC_RTSTRUCT_DESCRIPTION,
+    HNC_RTSTRUCT_MANUFACTURER, HncSpec, hnc_roi_names, hnc_session, hnc_session_files,
 };
 pub use manifest::{Entry, Finding, Manifest, Reference, Target};
 pub use objects::{

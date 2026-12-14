@@ -459,3 +459,75 @@ fn pixel_data_is_byte_identical_in_every_copy() {
     drop(workspace);
     drop(dir);
 }
+
+// @req-7.1 @integration: on the HNC_001-shaped patient's RT Structure Set
+// of 49 structures, the Basic Profile with Modified Dates and Keep
+// structure names keeps every ROI Name, so the views name each structure
+// as the original does, not *ROI n*; without Keep structure names, or with
+// Clean Descriptors, every ROI Name is emptied, as Table E.1-1 says.
+#[test]
+fn structure_names_are_kept_on_the_hnc_structure_set() {
+    use sigiledit_model::graphics::contours::structure_contours;
+    use test_corpus::{HncSpec, hnc_roi_names, hnc_session};
+
+    let spec = HncSpec::QUICK;
+    let rtstruct = hnc_session(DEFAULT_SEED, &spec)
+        .into_iter()
+        .find(|file| file.name.ends_with("rtstruct.dcm"))
+        .expect("the RT Structure Set");
+    let original = sigiledit_dicom::parse_bytes(&rtstruct.bytes, LoadMode::Full).unwrap();
+    let names = |file: &DicomFile| -> Vec<Option<String>> {
+        let mut structures = structure_contours(file);
+        structures.sort_by_key(|s| s.roi_number.parse::<u32>().unwrap_or(u32::MAX));
+        structures.into_iter().map(|s| s.name).collect()
+    };
+    let expected: Vec<Option<String>> = hnc_roi_names(spec.structures)
+        .iter()
+        .map(|name| Some((*name).to_owned()))
+        .collect();
+    assert_eq!(expected.len(), 49);
+    assert_eq!(names(&original), expected, "the fixture's own names");
+
+    let mut options = DeidOptions::with(&[DeidOption::RetainLongitudinalModifiedDates]);
+    options.keep_structure_names = true;
+    let input = std::slice::from_ref(&original);
+    let kept = deidentify(input, &options, -30, &Replacements::new()).unwrap();
+    assert_eq!(kept.failures().count(), 0);
+    assert_eq!(names(&kept.files[0]), expected, "every name kept");
+    let roi_name_changes: Vec<&DeidChange> = kept
+        .changes
+        .iter()
+        .filter(|change| change.tag() == 0x3006_0026)
+        .collect();
+    assert_eq!(roi_name_changes.len(), 49);
+    assert!(
+        roi_name_changes
+            .iter()
+            .all(|change| change.action == DeidAction::Kept && change.resolved.rule == Rule::Keep)
+    );
+    // Other structure text keeps the profile's action: removed.
+    for change in kept
+        .changes
+        .iter()
+        .filter(|change| [0x3006_0028, 0x3006_0038].contains(&change.tag()))
+    {
+        assert_eq!(change.action, DeidAction::Removed, "{:?}", change.path);
+    }
+
+    for options in [
+        DeidOptions::with(&[DeidOption::RetainLongitudinalModifiedDates]),
+        DeidOptions {
+            keep_structure_names: true,
+            ..DeidOptions::with(&[
+                DeidOption::RetainLongitudinalModifiedDates,
+                DeidOption::CleanDescriptors,
+            ])
+        },
+    ] {
+        let emptied = deidentify(input, &options, -30, &Replacements::new()).unwrap();
+        assert!(
+            names(&emptied.files[0]).iter().all(Option::is_none),
+            "{options:?}: every name emptied"
+        );
+    }
+}

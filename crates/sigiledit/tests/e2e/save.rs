@@ -4,7 +4,8 @@
 
 //! End-to-end tests of saving in place (requirement 9.1, #582) and of
 //! saving clearing the undo history (requirement 4.3, #547), driven
-//! through the window, at the minimum window, 1024 × 700, on synthetic
+//! through the window, 1025 × 700 (the narrowest with the inspector open;
+//! at the minimum, 1024, it folds to its rail), on synthetic
 //! sessions written to a temporary folder.
 //!
 //! - `smoke_save_in_place_writes_safely_and_keeps_a_backup` is the `@smoke`
@@ -95,7 +96,7 @@ fn open(dir: &TempDir, spec: &SessionSpec) -> Session {
     session
         .window()
         .window()
-        .set_size(LogicalSize::new(1024.0, 700.0));
+        .set_size(LogicalSize::new(1025.0, 700.0));
     session.window().show().expect("the window shows");
     session.open_paths(vec![dir.path().to_path_buf()]);
     assert_eq!(session.workspace().files().len(), spec.file_count());

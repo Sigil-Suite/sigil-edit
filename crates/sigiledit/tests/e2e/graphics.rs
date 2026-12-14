@@ -1015,23 +1015,24 @@ fn e2e_3d_view_places_the_volume_and_steps_the_slice_plane_with_2d() {
     assert_eq!(files_in(&dir.0), before, "nothing is written");
 }
 
-// @req-11.7 @e2e: the RTSTRUCT in 3D: stacked contours in their colours,
-// surfaces that can be switched on, and a structure hidden by its
-// checkbox hidden in 3D too.
+// @req-11.7 @e2e: the RTSTRUCT in 3D: each structure's contour on the
+// slice plane shown, in its colour (bug 1034: no longer every slice's,
+// stacked), surfaces that can be switched on, and a structure hidden by
+// its checkbox hidden in 3D too.
 #[test]
 #[ignore = "e2e"]
 fn e2e_rtstruct_in_3d_stacks_contours_with_optional_surfaces() {
     let (dir, session) = open_3d("3d-rtstruct");
     let before = files_in(&dir.0);
     let window = session.window();
-    // The view turned a little, so the stacked contour is seen as the
-    // square it is rather than edge on.
+    // The view turned a little, so the contour on the slice plane is seen
+    // as the square it is rather than edge on.
     for _ in 0..6 {
         click_3d_menu(window, "Orbit up");
     }
 
     // When the user shows the RTSTRUCT in the 3D view, its structure, PTV,
-    // is drawn as stacked contours in its colour, red.
+    // is drawn on the slice plane in its colour, red.
     find(window, "PTV show");
     let (_, _, pixels) = three_d_pixels(window);
     let red = count(&pixels, [255, 0, 0]);

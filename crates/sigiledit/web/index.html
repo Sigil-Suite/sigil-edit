@@ -18,7 +18,9 @@
   nothing on it opens the editor. A browser with JavaScript turned off
   never runs `start.js`, and shows the page's `<noscript>` copy instead,
   with the same text and the same link targets as `unsupported.js` sets (a
-  unit test in `src/web_support.rs` keeps the two the same).
+  unit test in `src/web_support.rs` keeps the two the same). Both link to
+  the Instructions for Use, `ifu.html`, which `ci/web/package.sh` puts
+  beside this page.
 -->
 <html lang="en">
   <head>
@@ -238,7 +240,7 @@
             </a>
           </li>
         </ul>
-        <footer class="muted">Not for clinical use. <a data-link="statement">Read the statement</a></footer>
+        <footer class="muted">Not for clinical use. <a data-link="statement">Read the statement</a> · <a href="ifu.html">Instructions for Use</a></footer>
       </div>
     </main>
 
@@ -283,7 +285,7 @@
               </a>
             </li>
           </ul>
-          <footer class="muted">Not for clinical use. <a data-link="statement" href="https://www.sigil-suite.com/sigiledit/#not-for-clinical-use" rel="noopener noreferrer">Read the statement</a></footer>
+          <footer class="muted">Not for clinical use. <a data-link="statement" href="https://www.sigil-suite.com/sigiledit/#not-for-clinical-use" rel="noopener noreferrer">Read the statement</a> · <a href="ifu.html">Instructions for Use</a></footer>
         </div>
       </main>
     </noscript>

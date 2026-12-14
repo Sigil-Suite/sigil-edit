@@ -15,8 +15,8 @@
 //!   texture, never interpolated across a missing-slice gap.
 //! - [`slab`]: the slab's thickness, mode (MIP, MinIP, Average) and depth,
 //!   and the CPU reference of the shader's ray.
-//! - [`stacking`]: structures as stacked contours, and their occupancy
-//!   grids for surfaces.
+//! - [`stacking`]: structures' contours on the slice plane shown, and their
+//!   occupancy grids for surfaces.
 //! - [`isosurface`]: the surface at a level: the dose's, and a structure's.
 //! - [`beams`]: the plan's isocentres, central axes and field outlines.
 //! - [`camera`]: orbit, roll, zoom, pan, fit and the standard views.
@@ -70,6 +70,11 @@ pub const EDGE_ALPHA: u8 = 110;
 
 /// A structure's surface's alpha.
 pub const SURFACE_ALPHA: u8 = 150;
+
+/// The patient's outline's surface's alpha (an EXTERNAL structure, such as
+/// Body): faint, so the structures and the volume inside it still show
+/// (bug 1034).
+pub const EXTERNAL_SURFACE_ALPHA: u8 = 36;
 
 /// The dose's isodose surface's alpha.
 pub const DOSE_SURFACE_ALPHA: u8 = 130;
@@ -198,7 +203,7 @@ pub struct SceneInputs<'a> {
     pub volume: VolumeBox,
     /// The current slice's plane, if any.
     pub plane: Option<[Vec3; 4]>,
-    /// The structures' stacked contours.
+    /// The structures' contours on the slice plane shown.
     pub contours: Vec<Line3>,
     /// The surfaces: the structures' and the dose's.
     pub surfaces: Vec<Surface<'a>>,

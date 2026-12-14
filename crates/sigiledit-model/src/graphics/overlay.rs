@@ -68,6 +68,9 @@ pub struct Drawn<'a> {
     pub roi_number: &'a str,
     /// Its ROI Display Color.
     pub color: [u8; 3],
+    /// Whether it is the patient's outline, drawn so that it never hides
+    /// the anatomy ([`super::contours::is_external`]).
+    pub external: bool,
     /// Its contours, in patient mm.
     pub contours: &'a [Contour],
     /// The Contour Sequence item of each of `contours`.
@@ -177,6 +180,48 @@ impl StructureOverlays {
         }
     }
 
+    /// Shows every structure when `visible`, else hides every one: *Show
+    /// all* and *Hide all*. Gives whether any changed: never while overlays
+    /// are not enabled.
+    pub fn set_visible_all(&mut self, visible: bool) -> bool {
+        let rows: Vec<usize> = (0..self.layers.len()).collect();
+        self.set_visible(&rows, visible)
+    }
+
+    /// Shows structures `rows` when `visible`, else hides them; a row past
+    /// the list is passed over. Gives whether any changed: never while
+    /// overlays are not enabled.
+    pub fn set_visible(&mut self, rows: &[usize], visible: bool) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let mut changed = false;
+        for row in rows {
+            if let Some(layer) = self.layers.get_mut(*row)
+                && layer.visible != visible
+            {
+                layer.visible = visible;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Toggles structures `rows` together: shows them all when any is
+    /// hidden, else hides them all. Gives whether any changed: never while
+    /// overlays are not enabled.
+    pub fn toggle_visible_together(&mut self, rows: &[usize]) -> bool {
+        let any_hidden = rows
+            .iter()
+            .any(|row| *row < self.layers.len() && !self.visible(*row));
+        self.set_visible(rows, any_hidden)
+    }
+
+    /// How many structures show.
+    pub fn visible_count(&self) -> usize {
+        self.layers.iter().filter(|layer| layer.visible).count()
+    }
+
     /// Switches structure `index` between line and fill. Gives whether it
     /// changed: never while overlays are not enabled.
     pub fn toggle_style(&mut self, index: usize) -> bool {
@@ -209,6 +254,7 @@ impl StructureOverlays {
                 Some(Drawn {
                     roi_number: &structure.roi_number,
                     color: structure.color?,
+                    external: structure.external,
                     contours: &structure.contours,
                     items: &structure.items,
                     style: layer.style,
@@ -248,6 +294,7 @@ mod tests {
             roi_number: roi_number.to_owned(),
             name: None,
             color,
+            external: false,
             contours: vec![square(); contours],
             items: (0..contours).collect(),
         }
@@ -283,6 +330,45 @@ mod tests {
         assert_eq!(overlays.style(0), DrawStyle::Line);
         assert!(!overlays.toggle_visible(5));
         assert!(!overlays.toggle_style(5));
+    }
+
+    #[test]
+    fn show_all_hide_all_and_several_rows_at_once() {
+        let mut overlays = StructureOverlays::new();
+        overlays.show(FileId(1), &numbers(&["1", "2", "3", "4"]), true);
+        assert_eq!(overlays.visible_count(), 4);
+        assert!(!overlays.set_visible_all(true), "all shown already");
+        assert!(overlays.set_visible_all(false));
+        assert_eq!(overlays.visible_count(), 0);
+        assert!(!overlays.set_visible_all(false));
+        // Several rows, a row past the list passed over.
+        assert!(overlays.set_visible(&[1, 3, 9], true));
+        assert!(!overlays.visible(0) && overlays.visible(1));
+        assert!(!overlays.visible(2) && overlays.visible(3));
+        assert!(!overlays.set_visible(&[1, 3], true), "nothing changed");
+        assert!(!overlays.set_visible(&[], false));
+        // Together: one hidden among them shows them all; all shown hides
+        // them all.
+        assert!(overlays.toggle_visible_together(&[0, 1]));
+        assert!(overlays.visible(0) && overlays.visible(1));
+        assert!(overlays.toggle_visible_together(&[0, 1]));
+        assert!(!overlays.visible(0) && !overlays.visible(1));
+        assert!(overlays.visible(3), "the others kept");
+        // The style is left as it was.
+        overlays.toggle_style(2);
+        overlays.set_visible_all(true);
+        assert_eq!(overlays.style(2), DrawStyle::Fill);
+    }
+
+    #[test]
+    fn bulk_changes_take_no_clicks_on_another_frame_of_reference() {
+        let mut overlays = StructureOverlays::new();
+        assert!(!overlays.set_visible_all(false), "no structure set");
+        overlays.show(FileId(1), &numbers(&["1", "2"]), false);
+        assert!(!overlays.set_visible_all(false));
+        assert!(!overlays.set_visible(&[0], false));
+        assert!(!overlays.toggle_visible_together(&[0, 1]));
+        assert_eq!(overlays.visible_count(), 2, "still ticked");
     }
 
     #[test]

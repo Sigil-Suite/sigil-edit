@@ -1188,11 +1188,19 @@ mod tests {
     }
 
     /// Scrolls the tag table down until an element labelled `label` is
-    /// built, and returns it.
+    /// built and clear of the table's bottom edge, or the table scrolls no
+    /// further, and returns it.
     fn reveal(window: &AppWindow, label: &str) -> ElementHandle {
+        let mut last = None;
         for _ in 0..200 {
             if let Some(element) = ElementHandle::find_by_accessible_label(window, label).next() {
-                return element;
+                let table = find(window, "Tag table");
+                let bottom = table.absolute_position().y + table.size().height;
+                let top = element.absolute_position().y;
+                if top + element.size().height <= bottom - 28.0 || last == Some(top) {
+                    return element;
+                }
+                last = Some(top);
             }
             scroll(window, -84.0);
         }

@@ -56,7 +56,9 @@ impl Drop for TempDir {
     }
 }
 
-/// SigilEdit at its minimum window, 1024 × 700, with `dir` open.
+/// SigilEdit at the narrowest window that shows the inspector open,
+/// 1025 × 700 (at the minimum, 1024, it folds to its rail), with `dir`
+/// open.
 fn open(dir: &TempDir) -> Session {
     if !BACKEND_READY.replace(true) {
         i_slint_backend_testing::init_no_event_loop();
@@ -74,7 +76,7 @@ fn open(dir: &TempDir) -> Session {
     session
         .window()
         .window()
-        .set_size(LogicalSize::new(1024.0, 700.0));
+        .set_size(LogicalSize::new(1025.0, 700.0));
     session.window().show().expect("the window shows");
     session.open_paths(vec![dir.0.clone()]);
     session

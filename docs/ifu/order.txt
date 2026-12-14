@@ -1,0 +1,25 @@
+# The sections of SigilEdit's Instructions for Use, in order: the headings
+# of EU MDR Annex I 23.4 that apply, as the first section explains.
+# `cargo run -p ifu -- update` fills their generated parts and
+# `cargo run -p ifu -- check` checks them (see CLAUDE.md).
+00-title.md
+01-intended-purpose.md
+02-system-requirements.md
+03-installing.md
+04-getting-started.md
+05-tag-tree-and-editing.md
+06-graphics.md
+07-beams-eye-view-and-drr.md
+08-saving-and-write-copies.md
+09-find-and-bulk-edit.md
+10-compliance.md
+11-de-identify.md
+12-compare.md
+13-patient-tools.md
+14-agent-access.md
+15-job-history.md
+16-warnings-and-precautions.md
+17-known-limitations.md
+18-troubleshooting.md
+19-menus-and-keyboard-shortcuts.md
+20-document-history.md

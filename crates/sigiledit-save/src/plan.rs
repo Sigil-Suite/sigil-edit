@@ -53,7 +53,7 @@
 //! Planning reads stamps and folder listings, and writes nothing.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -168,6 +168,12 @@ pub struct SaveOptions {
     pub pattern: String,
     /// *Also copy the N unedited files*: off by default.
     pub include_unedited: bool,
+    /// *Write copies* of these files only, the files selected in the
+    /// patient tree (story 1044): their edited ones, and with
+    /// [`Self::include_unedited`] their unedited ones too, which are then
+    /// the ones counted. `None`, the default, takes every open file. A save
+    /// in place ignores it.
+    pub only_files: Option<BTreeSet<FileId>>,
     /// *Also export it as CSV and JSON*: on by default. The change log is
     /// written with every save whatever it says; it only decides whether
     /// the CSV and JSON are exported beside the save (9.5).
@@ -214,6 +220,7 @@ impl SaveOptions {
             clash: ClashPolicy::default(),
             pattern: DEFAULT_PATTERN.to_owned(),
             include_unedited: false,
+            only_files: None,
             export_change_log: true,
             stale_doses: Vec::new(),
             rebuild_dicomdir: false,
@@ -489,6 +496,7 @@ fn plan_prepared(
         workspace
             .files()
             .iter()
+            .filter(|open| copies_may_take(options, open.id))
             .filter(|open| !pending.contains(&open.id) && !is_dicomdir(&open.file))
             .count()
     };
@@ -817,6 +825,16 @@ impl Folders<'_> {
     }
 }
 
+/// Whether a write of copies with `options` may take file `id`: any file,
+/// or with [`SaveOptions::only_files`], those it lists. Always in place.
+fn copies_may_take(options: &SaveOptions, id: FileId) -> bool {
+    options.mode != SaveMode::Copies
+        || options
+            .only_files
+            .as_ref()
+            .is_none_or(|only| only.contains(&id))
+}
+
 /// [`plan()`] as copies.
 fn plan_copies(
     workspace: &Workspace,
@@ -829,6 +847,7 @@ fn plan_copies(
         .files()
         .iter()
         .filter(|open| options.include_unedited || pending.contains(&open.id))
+        .filter(|open| copies_may_take(options, open.id))
         .filter(|open| !is_dicomdir(&open.file))
         .collect();
 
@@ -1249,9 +1268,10 @@ impl SavePlan {
             .into_iter()
             .filter(|&id| {
                 self.options.mode == SaveMode::InPlace
-                    || workspace
-                        .get(id)
-                        .is_some_and(|open| !is_dicomdir(&open.file))
+                    || (copies_may_take(&self.options, id)
+                        && workspace
+                            .get(id)
+                            .is_some_and(|open| !is_dicomdir(&open.file)))
             })
             .collect();
         workspace.pending().len() == self.pending_commands && pending == files
@@ -1949,6 +1969,67 @@ mod tests {
         assert_eq!(temps.len(), 10);
         // In place, the count is the same.
         assert_eq!(plan(&workspace, &date(), &disk).unedited_count, 9);
+    }
+
+    // Story 1044: Write copies of the files selected in the patient tree
+    // takes only those, edited, and unedited when asked, which are then the
+    // ones counted; in place, the selection is ignored.
+    #[test]
+    fn copies_of_the_selection_take_only_its_files() {
+        let (disk, mut workspace) = opened();
+        set(
+            &mut workspace,
+            &["ct/ct-001.dcm", "ct/ct-002.dcm", "rt/rtplan-01.dcm"],
+        );
+        let id = |name: &str| {
+            workspace
+                .files()
+                .iter()
+                .find(|open| open.location.file_name() == name)
+                .unwrap()
+                .id
+        };
+        let only: BTreeSet<FileId> = [id("ct-001.dcm"), id("rtplan-01.dcm"), id("ct-003.dcm")]
+            .into_iter()
+            .collect();
+        let options = SaveOptions {
+            layout: Layout::MirrorSource,
+            only_files: Some(only.clone()),
+            ..copies(&["out"])
+        };
+        let edited = plan(&workspace, &options, &disk);
+        let files: BTreeSet<FileId> = edited.entries.iter().map(|entry| entry.file).collect();
+        assert_eq!(
+            files,
+            [id("ct-001.dcm"), id("rtplan-01.dcm")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(edited.unedited_count, 1, "ct-003 is the one unedited");
+        let all = plan(
+            &workspace,
+            &SaveOptions {
+                include_unedited: true,
+                ..options.clone()
+            },
+            &disk,
+        );
+        let files: BTreeSet<FileId> = all.entries.iter().map(|entry| entry.file).collect();
+        assert_eq!(files, only);
+        assert!(
+            all.is_current(&workspace),
+            "the edits outside it do not count"
+        );
+        // In place, every edited file is written.
+        let in_place = plan(
+            &workspace,
+            &SaveOptions {
+                only_files: Some(only),
+                ..date()
+            },
+            &disk,
+        );
+        assert_eq!(in_place.entries.len(), 3);
     }
 
     // @req-9.3 @unit: *Mirror source* keeps each file's path under the

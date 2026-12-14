@@ -326,6 +326,19 @@ impl Workspace {
         self.private_dictionaries.add(dictionary);
     }
 
+    /// Closes the open files `ids` (story 1046): they leave the workspace,
+    /// with a zip entry's bytes, and so do their pending changes and their
+    /// place in the undo and redo history. A command that also changed
+    /// files still open keeps its changes to those. Nothing is written to
+    /// disk, and the ids are never given again. An id not open is passed
+    /// over. The revision rises.
+    pub fn close_files(&mut self, ids: &[FileId]) {
+        let closed: HashSet<FileId> = ids.iter().copied().collect();
+        self.files.retain(|open| !closed.contains(&open.id));
+        self.history.forget(&closed);
+        self.revision += 1;
+    }
+
     /// Reads `paths` from `fs` and adds what they hold: see [`open::read`]
     /// and [`Workspace::add`].
     pub fn open(&mut self, paths: &[PathBuf], fs: &dyn FileSource) -> OpenReport {

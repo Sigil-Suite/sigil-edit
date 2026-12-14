@@ -51,7 +51,9 @@ impl Drop for TempDir {
     }
 }
 
-/// SigilEdit at its minimum window, 1024 × 700, with `dir` open.
+/// SigilEdit at the narrowest window that shows the inspector open,
+/// 1025 × 700 (at the minimum, 1024, it folds to its rail), with `dir`
+/// open.
 fn open(dir: &TempDir) -> Session {
     if !BACKEND_READY.replace(true) {
         i_slint_backend_testing::init_no_event_loop();
@@ -69,7 +71,7 @@ fn open(dir: &TempDir) -> Session {
     session
         .window()
         .window()
-        .set_size(LogicalSize::new(1024.0, 700.0));
+        .set_size(LogicalSize::new(1025.0, 700.0));
     session.window().show().expect("the window shows");
     session.open_paths(vec![dir.0.clone()]);
     session
@@ -213,7 +215,7 @@ fn e2e_a_plan_edit_flags_its_doses_as_stale() {
 
     // And the save dialog repeats the flag: the *stale dose* tile and its
     // note, and the save is not blocked. *Review & save…* stays below the
-    // pending cards and the stale-dose strip, in the 1024 × 700 window,
+    // pending cards and the stale-dose strip, in the 1025 × 700 window,
     // and opens it.
     let review = find(window, "Review & save…");
     let (at, size) = (review.absolute_position(), review.size());

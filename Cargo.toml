@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/sigiledit-dicom",
     "crates/sigiledit-standard",
+    "crates/sigiledit-facts",
     "crates/sigiledit-model",
     "crates/sigiledit-save",
     "crates/sigiledit-render",
@@ -12,6 +13,7 @@ members = [
     "tools/dmg-layout",
     "tools/gate-report",
     "tools/icon-gen",
+    "tools/ifu",
     "tools/installer-meta",
     "tools/macos-bundle",
     "tools/repo-rules",
@@ -20,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

@@ -12,15 +12,17 @@
 //!   user's own choices ([`Expansion`]) are kept across rebuilds.
 //! - A series holding a file with a pending edit has the pending dot
 //!   ([`DotKind::Pending`]); its instances keep their series' colour.
-//! - One series, or a set of instances, is selected ([`Selection`]).
-//!   Selection is by [`SeriesKey`] and [`FileId`], which do not change when
-//!   more files are opened.
+//! - What is selected marks its rows: one series or a set of instances
+//!   ([`Selection`]), or in the patient tree any rows of any kind
+//!   ([`TreeSelection`], story 1044). Selection is by [`RowKey`], which does
+//!   not change when more files are opened.
 //!
 //! Only the rows of open series are listed, so a UI drawing these rows in a
 //! virtualized list builds the rows on screen and no more.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::selection::RowSelection;
 use crate::workspace::{FileId, Workspace};
 
 use super::labels::{self, DotKind};
@@ -135,6 +137,385 @@ impl Selection {
     }
 }
 
+/// What marks rows selected when [`rows`] lists them: a [`Selection`], or
+/// the patient tree's [`TreeSelection`].
+pub trait SelectedRows {
+    /// Whether the row `key` is selected.
+    fn contains(&self, key: &RowKey) -> bool;
+}
+
+impl SelectedRows for Selection {
+    fn contains(&self, key: &RowKey) -> bool {
+        Selection::contains(self, key)
+    }
+}
+
+/// The rows selected in the patient tree (story 1044): patients, studies,
+/// series and instances, mixed as the user picks them, with the rules of
+/// [`RowSelection`] (Feature F16, decision 3). A click selects one row,
+/// Shift + click the rows from the anchor to it, and Ctrl + click (Cmd +
+/// click on macOS) adds or removes one.
+///
+/// The rows are kept by [`RowKey`], not by place, as the rows on screen
+/// change when a series opens or closes. Each click makes a
+/// [`RowSelection`] of the rows on screen, clicks it, and reads the keys
+/// back. A selected instance in a closed series stays selected, though no
+/// row draws it: a Ctrl + click keeps it, and a click or a Shift + click,
+/// which replace the selection, drop it.
+///
+/// The *(no Patient ID)* group is never selected: it is not one patient.
+/// A range over it selects the rows around it.
+///
+/// - [`Self::files`] gives every file the selection covers.
+/// - [`Self::shown`] gives the [`Selection`] the tag table and Graphics
+///   show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TreeSelection {
+    /// The rows selected, in the order they were selected.
+    keys: Vec<RowKey>,
+    /// The same, to look up.
+    set: HashSet<RowKey>,
+    /// Where a Shift + click's range starts.
+    anchor: Option<RowKey>,
+    /// The row last clicked.
+    cursor: Option<RowKey>,
+}
+
+impl SelectedRows for TreeSelection {
+    fn contains(&self, key: &RowKey) -> bool {
+        self.set.contains(key)
+    }
+}
+
+/// Whether the row `key` can be selected: any but the *(no Patient ID)*
+/// group.
+fn selectable(key: &RowKey) -> bool {
+    !matches!(key, RowKey::Patient(patient) if !patient.is_patient())
+}
+
+impl TreeSelection {
+    /// Nothing selected.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What `selection` selects: its series, or its instances in order.
+    pub fn of(selection: &Selection) -> Self {
+        match selection {
+            Selection::None => TreeSelection::new(),
+            Selection::Series(key) => Self::of_rows([RowKey::Series(key.clone())]),
+            Selection::Instances(ids) => Self::of_rows(ids.iter().map(|id| RowKey::Instance(*id))),
+        }
+    }
+
+    /// The rows `keys` selected, in that order, the first the anchor. The
+    /// *(no Patient ID)* group is left out.
+    pub fn of_rows(keys: impl IntoIterator<Item = RowKey>) -> Self {
+        let mut keys: Vec<RowKey> = keys.into_iter().filter(selectable).collect();
+        let mut seen = HashSet::new();
+        keys.retain(|key| seen.insert(key.clone()));
+        let mut tree = TreeSelection {
+            anchor: keys.first().cloned(),
+            cursor: keys.last().cloned(),
+            ..TreeSelection::default()
+        };
+        tree.set_keys(keys);
+        tree
+    }
+
+    fn set_keys(&mut self, keys: Vec<RowKey>) {
+        self.set = keys.iter().cloned().collect();
+        self.keys = keys;
+    }
+
+    /// The rows selected, in the order they were selected.
+    pub fn keys(&self) -> &[RowKey] {
+        &self.keys
+    }
+
+    /// Whether nothing is selected.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Whether the row `key` is selected.
+    pub fn contains(&self, key: &RowKey) -> bool {
+        self.set.contains(key)
+    }
+
+    /// Where a Shift + click's range starts, if anywhere.
+    pub fn anchor(&self) -> Option<&RowKey> {
+        self.anchor.as_ref()
+    }
+
+    /// A click on row `index` of `rows`, the rows on screen, with Shift
+    /// held (`shift`) or Ctrl or Cmd held (`ctrl`): see the type's
+    /// description. A row past `rows`, or the *(no Patient ID)* group,
+    /// changes nothing. Gives whether the selection changed.
+    pub fn click_with(&mut self, rows: &[RowKey], index: usize, shift: bool, ctrl: bool) -> bool {
+        if !rows.get(index).is_some_and(selectable) {
+            return false;
+        }
+        let place = |key: &Option<RowKey>| {
+            key.as_ref()
+                .and_then(|key| rows.iter().position(|row| row == key))
+        };
+        let selected = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| self.set.contains(*key))
+            .map(|(at, _)| at);
+        let mut picked = RowSelection::from_rows(
+            rows.len(),
+            selected,
+            place(&self.anchor),
+            place(&self.cursor),
+        );
+        picked.click_with(index, shift, ctrl);
+        let anchor = picked.anchor().map(|at| rows[at].clone());
+        let cursor = picked.cursor().map(|at| rows[at].clone());
+        let picked: HashSet<&RowKey> = picked
+            .rows()
+            .into_iter()
+            .map(|at| &rows[at])
+            .filter(|key| selectable(key))
+            .collect();
+        let on_screen: HashSet<&RowKey> = rows.iter().collect();
+        // Those kept in the order they were selected, then those new in the
+        // rows' order; a Ctrl + click keeps the rows not on screen.
+        let mut keys: Vec<RowKey> = self
+            .keys
+            .iter()
+            .filter(|key| picked.contains(key) || (ctrl && !on_screen.contains(key)))
+            .cloned()
+            .collect();
+        let had: HashSet<&RowKey> = self.keys.iter().collect();
+        keys.extend(
+            rows.iter()
+                .filter(|key| picked.contains(key) && !had.contains(key))
+                .cloned(),
+        );
+        let changed = keys != self.keys || anchor != self.anchor;
+        self.set_keys(keys);
+        self.anchor = anchor;
+        self.cursor = cursor;
+        changed
+    }
+
+    /// A plain click on row `index` of `rows`: it alone is selected.
+    pub fn click(&mut self, rows: &[RowKey], index: usize) -> bool {
+        self.click_with(rows, index, false, false)
+    }
+
+    /// Shift + click on row `index` of `rows`: the rows from the anchor to
+    /// it.
+    pub fn shift_click(&mut self, rows: &[RowKey], index: usize) -> bool {
+        self.click_with(rows, index, true, false)
+    }
+
+    /// Ctrl + click (Cmd + click on macOS) on row `index` of `rows`: it is
+    /// added, or taken out.
+    pub fn ctrl_click(&mut self, rows: &[RowKey], index: usize) -> bool {
+        self.click_with(rows, index, false, true)
+    }
+
+    /// The context menu opens on row `index` of `rows`: a row outside the
+    /// selection is selected first, as a click selects it; a row in it
+    /// keeps the selection, so the menu acts on all of it. Gives whether
+    /// the selection changed.
+    pub fn context_open(&mut self, rows: &[RowKey], index: usize) -> bool {
+        match rows.get(index) {
+            Some(key) if self.contains(key) => false,
+            Some(_) => self.click(rows, index),
+            None => false,
+        }
+    }
+
+    /// Every file the selection covers, once each, in the patient tree's
+    /// order: a patient's, a study's and a series' instances, and each
+    /// instance selected. A selection that mixes levels, such as a patient
+    /// and a file under another patient, covers all of them. A row no
+    /// longer in `tree` covers nothing.
+    pub fn files(&self, tree: &PatientTree) -> Vec<FileId> {
+        let mut files = Vec::new();
+        for patient in &tree.patients {
+            let whole_patient =
+                patient.key.is_patient() && self.contains(&RowKey::Patient(patient.key.clone()));
+            for study in &patient.studies {
+                let whole_study = whole_patient
+                    || self.contains(&RowKey::Study {
+                        patient: patient.key.clone(),
+                        uid: study.uid.clone(),
+                    });
+                for series in &study.series {
+                    let whole_series =
+                        whole_study || self.contains(&RowKey::Series(series.key.clone()));
+                    files.extend(
+                        series
+                            .instances
+                            .iter()
+                            .filter(|instance| {
+                                whole_series || self.contains(&RowKey::Instance(instance.id))
+                            })
+                            .map(|instance| instance.id),
+                    );
+                }
+            }
+        }
+        files
+    }
+
+    /// The topmost patients, studies and series selected, in the patient
+    /// tree's order: what Close acts on (story 1046). A row under another
+    /// row selected is left out, as its parent covers it. Instances are
+    /// never in it, as Close closes a patient, a study or a series, not one
+    /// file: a selection of instances alone gives none. A row no longer in
+    /// `tree` is left out.
+    pub fn topmost(&self, tree: &PatientTree) -> Vec<RowKey> {
+        let mut topmost = Vec::new();
+        for patient in &tree.patients {
+            let key = RowKey::Patient(patient.key.clone());
+            if patient.key.is_patient() && self.contains(&key) {
+                topmost.push(key);
+                continue;
+            }
+            for study in &patient.studies {
+                let key = RowKey::Study {
+                    patient: patient.key.clone(),
+                    uid: study.uid.clone(),
+                };
+                if self.contains(&key) {
+                    topmost.push(key);
+                    continue;
+                }
+                topmost.extend(
+                    study
+                        .series
+                        .iter()
+                        .map(|series| RowKey::Series(series.key.clone()))
+                        .filter(|key| self.contains(key)),
+                );
+            }
+        }
+        topmost
+    }
+
+    /// Every file under [`Self::topmost`], once each, in the patient tree's
+    /// order: the files Close closes.
+    pub fn files_of_topmost(&self, tree: &PatientTree) -> Vec<FileId> {
+        TreeSelection::of_rows(self.topmost(tree)).files(tree)
+    }
+
+    /// What the tag table, Graphics and the reference graph show for the
+    /// selection, as a [`Selection`]:
+    ///
+    /// - instances only: those instances, in the order selected, so
+    ///   Compare Files puts the first selected on the left;
+    /// - one series alone: that series;
+    /// - otherwise the first series or instance selected, or with only
+    ///   patients and studies selected, the first series of the first.
+    pub fn shown(&self, tree: &PatientTree) -> Selection {
+        if self.keys.is_empty() {
+            return Selection::None;
+        }
+        let instances: Option<Vec<FileId>> = self
+            .keys
+            .iter()
+            .map(|key| match key {
+                RowKey::Instance(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if let Some(ids) = instances {
+            return Selection::Instances(ids);
+        }
+        if let Some(found) = self.keys.iter().find_map(|key| match key {
+            RowKey::Series(series) => Some(Selection::Series(series.clone())),
+            RowKey::Instance(id) => Some(Selection::Instances(vec![*id])),
+            _ => None,
+        }) {
+            return found;
+        }
+        self.keys
+            .iter()
+            .find_map(|key| first_series_of(tree, key))
+            .map_or(Selection::None, Selection::Series)
+    }
+
+    /// The tree was grouped again, from `before` to `after`: each row
+    /// still in it stays selected; a series no longer in it gives way to
+    /// the series now holding its first instance, as an edit can regroup a
+    /// series; any other row gone is dropped.
+    pub fn regroup(&mut self, before: &PatientTree, after: &PatientTree) {
+        let carry = |key: &RowKey| -> Option<RowKey> {
+            if holds(after, key) {
+                return Some(key.clone());
+            }
+            let RowKey::Series(series) = key else {
+                return None;
+            };
+            let first = before.find_series(series)?.instances.first()?.id;
+            after
+                .series()
+                .find(|series| series.instances.iter().any(|i| i.id == first))
+                .map(|series| RowKey::Series(series.key.clone()))
+        };
+        let mut keys: Vec<RowKey> = Vec::new();
+        for key in self.keys.iter().filter_map(carry) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        self.anchor = self.anchor.as_ref().and_then(carry);
+        self.cursor = self.cursor.as_ref().and_then(carry);
+        self.set_keys(keys);
+    }
+}
+
+/// The first series under the row `key` in `tree`: a patient's or a
+/// study's first, or the series itself.
+fn first_series_of(tree: &PatientTree, key: &RowKey) -> Option<SeriesKey> {
+    match key {
+        RowKey::Patient(patient) => tree
+            .patients
+            .iter()
+            .find(|p| &p.key == patient)?
+            .studies
+            .iter()
+            .flat_map(|study| &study.series)
+            .next()
+            .map(|series| series.key.clone()),
+        RowKey::Study { patient, uid } => tree
+            .patients
+            .iter()
+            .find(|p| &p.key == patient)?
+            .studies
+            .iter()
+            .find(|study| &study.uid == uid)?
+            .series
+            .first()
+            .map(|series| series.key.clone()),
+        RowKey::Series(series) => Some(series.clone()),
+        RowKey::Instance(_) => None,
+    }
+}
+
+/// Whether `tree` has the row `key`.
+fn holds(tree: &PatientTree, key: &RowKey) -> bool {
+    match key {
+        RowKey::Patient(patient) => tree.patients.iter().any(|p| &p.key == patient),
+        RowKey::Study { patient, uid } => tree
+            .patients
+            .iter()
+            .filter(|p| &p.key == patient)
+            .any(|p| p.studies.iter().any(|study| &study.uid == uid)),
+        RowKey::Series(series) => tree.find_series(series).is_some(),
+        RowKey::Instance(id) => tree
+            .series()
+            .any(|series| series.instances.iter().any(|i| i.id == *id)),
+    }
+}
+
 /// The kind of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowKind {
@@ -228,7 +609,7 @@ impl TreeRow {
     }
 
     /// Fills in the accessible label from the row's texts.
-    fn finish(mut self, selection: &Selection) -> Self {
+    fn finish(mut self, selection: &impl SelectedRows) -> Self {
         self.selected = selection.contains(&self.key);
         let mut parts = vec![self.label.as_str()];
         for part in [self.location.as_str(), self.right.as_str()] {
@@ -256,7 +637,7 @@ impl TreeRow {
 pub fn rows(
     tree: &PatientTree,
     expansion: &Expansion,
-    selection: &Selection,
+    selection: &impl SelectedRows,
     duplicates: &HashMap<FileId, Duplicate>,
     pending: &HashSet<FileId>,
 ) -> Vec<TreeRow> {
@@ -275,7 +656,7 @@ pub fn rows(
 pub fn rows_with_issues(
     tree: &PatientTree,
     expansion: &Expansion,
-    selection: &Selection,
+    selection: &impl SelectedRows,
     duplicates: &HashMap<FileId, Duplicate>,
     pending: &HashSet<FileId>,
     issues: &HashMap<FileId, usize>,
@@ -740,6 +1121,377 @@ mod tests {
         assert_eq!(selected.toggled(&plan), Selection::clicked(&plan));
         // Patient and study rows are not selected.
         assert_eq!(two.toggled(&rows[0].key), None);
+    }
+
+    /// An HNC_001-shaped patient (Feature F16, decision 2), its CT made
+    /// small, a second patient and the *(no Patient ID)* group, by folder.
+    fn hnc_sets() -> Vec<(&'static str, Vec<test_corpus::CorpusFile>)> {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        vec![
+            (
+                "hnc",
+                test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+            ),
+            ("second", files_of(11, &SECOND_PATIENT)),
+            ("group", files_of(12, &NO_PATIENT_ID)),
+        ]
+    }
+
+    fn workspace_of_sets(sets: &[(&str, Vec<test_corpus::CorpusFile>)]) -> Workspace {
+        let borrowed: Vec<(&str, &[test_corpus::CorpusFile])> = sets
+            .iter()
+            .map(|(folder, files)| (*folder, files.as_slice()))
+            .collect();
+        workspace_of(&borrowed)
+    }
+
+    /// [`hnc_sets`], opened: its tree and workspace.
+    fn hnc_and_two_more() -> (PatientTree, Workspace) {
+        let workspace = workspace_of_sets(&hnc_sets());
+        (build(&workspace), workspace)
+    }
+
+    fn keys_of(tree: &PatientTree, selection: &TreeSelection) -> (Vec<RowKey>, Vec<TreeRow>) {
+        let rows = rows(
+            tree,
+            &Expansion::new(),
+            selection,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        (rows.iter().map(|row| row.key.clone()).collect(), rows)
+    }
+
+    fn at(rows: &[TreeRow], label: &str) -> usize {
+        rows.iter()
+            .position(|row| row.label == label || row.accessible == label)
+            .unwrap_or_else(|| panic!("a row {label:?}"))
+    }
+
+    fn file_named(workspace: &Workspace, folder: &str, name: &str) -> FileId {
+        workspace
+            .files()
+            .iter()
+            .find(|f| {
+                f.location.file_name() == name
+                    && matches!(&f.location, crate::workspace::Location::Disk(path)
+                        if path.starts_with(format!("/{folder}")))
+            })
+            .unwrap_or_else(|| panic!("{folder}/{name}"))
+            .id
+    }
+
+    fn patient_files(tree: &PatientTree, index: usize) -> Vec<FileId> {
+        tree.patients[index]
+            .studies
+            .iter()
+            .flat_map(|study| &study.series)
+            .flat_map(|series| series.instances.iter().map(|i| i.id))
+            .collect()
+    }
+
+    // Story 1044: a patient, a study and a series each cover all their
+    // files, in the tree's order.
+    #[test]
+    fn a_patient_study_or_series_covers_all_its_files() {
+        let (tree, _) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, rows) = keys_of(&tree, &selection);
+        assert_eq!(rows[0].label, test_corpus::HNC_PATIENT_NAME);
+        let hnc = patient_files(&tree, 0);
+        assert_eq!(hnc.len(), 6 + 1 + 3 + 3);
+
+        assert!(selection.click(&keys, 0));
+        assert_eq!(selection.files(&tree), hnc);
+        assert!(selection.click(&keys, 1));
+        assert_eq!(selection.files(&tree), hnc, "its one study");
+        let ct = at(
+            &rows,
+            &format!("{} · 6 instances", test_corpus::HNC_CT_DESCRIPTION),
+        );
+        selection.click(&keys, ct);
+        assert_eq!(selection.files(&tree), hnc[..6]);
+        // A series alone is shown as itself.
+        assert!(matches!(selection.shown(&tree), Selection::Series(_)));
+        // A patient is shown as its first series.
+        selection.click(&keys, 0);
+        assert_eq!(
+            selection.shown(&tree),
+            Selection::Series(tree.patients[0].studies[0].series[0].key.clone())
+        );
+    }
+
+    // Story 1044: a selection that mixes levels covers every file it
+    // covers, each once, in the tree's order.
+    #[test]
+    fn a_mixed_selection_covers_every_file_once() {
+        let (tree, workspace) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, rows) = keys_of(&tree, &selection);
+        let second = at(&rows, "SYNTHETIC^SECOND");
+        let plan = file_named(&workspace, "second", "rtplan-01.dcm");
+        let plan_row = keys
+            .iter()
+            .position(|key| key == &RowKey::Instance(plan))
+            .unwrap();
+        // The HNC patient, then a file under the second patient.
+        selection.click(&keys, 0);
+        selection.ctrl_click(&keys, plan_row);
+        let mut expected = patient_files(&tree, 0);
+        expected.push(plan);
+        assert_eq!(selection.files(&tree), expected);
+        // The second patient's series and the file in it overlap: once.
+        let series = keys
+            .iter()
+            .position(|key| matches!(key, RowKey::Series(_)) && key == &keys[plan_row - 1])
+            .unwrap();
+        selection.ctrl_click(&keys, series);
+        assert_eq!(selection.files(&tree), expected);
+        // The second patient as well covers all of its files.
+        selection.ctrl_click(&keys, second);
+        let mut both = patient_files(&tree, 0);
+        both.extend(patient_files(&tree, 1));
+        assert_eq!(selection.files(&tree), both);
+        // Mixed, it is shown as its first series or file.
+        assert_eq!(selection.shown(&tree), Selection::Instances(vec![plan]));
+    }
+
+    // Story 1046: Close acts on the topmost patients, studies and series
+    // selected; what is under one of them, and a file alone, are not
+    // targets of their own.
+    #[test]
+    fn close_acts_on_the_topmost_patients_studies_and_series() {
+        let (tree, workspace) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, rows) = keys_of(&tree, &selection);
+        let hnc = RowKey::Patient(tree.patients[0].key.clone());
+        let study = keys[1].clone();
+        let ct = at(
+            &rows,
+            &format!("{} · 6 instances", test_corpus::HNC_CT_DESCRIPTION),
+        );
+        let series: Vec<usize> = (0..keys.len())
+            .filter(|&at| matches!(keys[at], RowKey::Series(_)))
+            .collect();
+
+        // A patient with its study, a series and a file reduces to the
+        // patient, and covers its files.
+        selection.click(&keys, 0);
+        selection.ctrl_click(&keys, 1);
+        selection.ctrl_click(&keys, ct);
+        selection.ctrl_click(&keys, ct + 1);
+        assert_eq!(selection.topmost(&tree), [hnc]);
+        assert_eq!(selection.files_of_topmost(&tree), patient_files(&tree, 0));
+
+        // A study and a file in another patient: the study alone, and the
+        // file is not closed.
+        let plan = file_named(&workspace, "second", "rtplan-01.dcm");
+        let plan_row = keys
+            .iter()
+            .position(|key| key == &RowKey::Instance(plan))
+            .unwrap();
+        selection.click(&keys, 1);
+        selection.ctrl_click(&keys, plan_row);
+        assert_eq!(selection.topmost(&tree), [study]);
+        assert!(!selection.files_of_topmost(&tree).contains(&plan));
+
+        // Two series stay two, in the tree's order.
+        selection.click(&keys, series[1]);
+        selection.ctrl_click(&keys, series[0]);
+        assert_eq!(
+            selection.topmost(&tree),
+            [keys[series[0]].clone(), keys[series[1]].clone()]
+        );
+        let RowKey::Series(first) = &keys[series[0]] else {
+            unreachable!()
+        };
+        let RowKey::Series(second) = &keys[series[1]] else {
+            unreachable!()
+        };
+        let mut expected: Vec<FileId> = tree
+            .find_series(first)
+            .unwrap()
+            .instances
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        expected.extend(
+            tree.find_series(second)
+                .unwrap()
+                .instances
+                .iter()
+                .map(|i| i.id),
+        );
+        assert_eq!(selection.files_of_topmost(&tree), expected);
+
+        // A file alone is not a target.
+        selection.click(&keys, ct + 1);
+        assert!(selection.topmost(&tree).is_empty());
+        assert!(selection.files_of_topmost(&tree).is_empty());
+        assert!(TreeSelection::new().topmost(&tree).is_empty());
+    }
+
+    // Story 1044: the *(no Patient ID)* group is not selected, and a range
+    // over it selects the rows around it; its studies cover their files.
+    #[test]
+    fn the_group_is_never_selected_but_its_studies_are() {
+        let (tree, _) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, rows) = keys_of(&tree, &selection);
+        let group = at(&rows, "(no Patient ID)");
+        assert!(!selection.click(&keys, group));
+        assert!(selection.is_empty());
+        selection.click(&keys, group - 1);
+        selection.shift_click(&keys, group + 2);
+        assert!(!selection.contains(&keys[group]));
+        assert_eq!(selection.keys().len(), 3);
+        // The second patient's last file, and the group's study and first
+        // series, which the study covers.
+        let unnamed = patient_files(&tree, 2);
+        let RowKey::Instance(last) = keys[group - 1] else {
+            panic!("the second patient's last row is a file");
+        };
+        let mut expected = vec![last];
+        expected.extend(&unnamed);
+        assert_eq!(selection.files(&tree), expected);
+        selection.click(&keys, group + 1);
+        assert_eq!(selection.files(&tree), unnamed);
+    }
+
+    // Story 1044, with RowSelection's rules (bug 1034): Shift + click
+    // selects a range of rows of any kind, Ctrl + click adds or removes
+    // one, and a Shift + click after it ranges from there.
+    #[test]
+    fn shift_ranges_and_ctrl_toggles_across_row_kinds() {
+        let (tree, _) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, _) = keys_of(&tree, &selection);
+        // The rows selected, by place.
+        let places = |selection: &TreeSelection| -> Vec<usize> {
+            (0..keys.len())
+                .filter(|&at| selection.contains(&keys[at]))
+                .collect()
+        };
+        selection.click(&keys, 1);
+        assert!(selection.shift_click(&keys, 4));
+        assert_eq!(places(&selection), [1, 2, 3, 4]);
+        assert_eq!(selection.anchor(), Some(&keys[1]));
+        // Backwards from the same anchor, over the patient row.
+        selection.shift_click(&keys, 0);
+        assert_eq!(places(&selection), [0, 1]);
+        // Ctrl adds a row, and again takes it out.
+        assert!(selection.ctrl_click(&keys, 6));
+        assert_eq!(places(&selection), [0, 1, 6]);
+        assert!(selection.ctrl_click(&keys, 6));
+        assert_eq!(places(&selection), [0, 1]);
+        assert_eq!(selection.anchor(), Some(&keys[6]));
+        selection.shift_click(&keys, 8);
+        assert_eq!(places(&selection), [6, 7, 8], "from the row ctrl-clicked");
+        // The rows marked are the rows selected.
+        let (_, rows) = keys_of(&tree, &selection);
+        let marked: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].selected).collect();
+        assert_eq!(marked, [6, 7, 8]);
+        // A plain click replaces it all.
+        selection.click(&keys, 2);
+        assert_eq!(places(&selection), [2]);
+    }
+
+    // Story 1044: instances selected in the order clicked, so Compare Files
+    // puts the first on the left.
+    #[test]
+    fn instances_are_shown_in_the_order_selected() {
+        let (tree, workspace) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, _) = keys_of(&tree, &selection);
+        let row = |id: FileId| {
+            keys.iter()
+                .position(|key| key == &RowKey::Instance(id))
+                .unwrap()
+        };
+        let (plan, dose) = (
+            file_named(&workspace, "second", "rtplan-01.dcm"),
+            file_named(&workspace, "second", "rtdose-01.dcm"),
+        );
+        selection.click(&keys, row(plan));
+        selection.ctrl_click(&keys, row(dose));
+        assert_eq!(
+            selection.shown(&tree),
+            Selection::Instances(vec![plan, dose])
+        );
+        assert_eq!(
+            TreeSelection::of(&Selection::Instances(vec![plan, dose])).keys(),
+            [RowKey::Instance(plan), RowKey::Instance(dose)]
+        );
+    }
+
+    // Story 1044: the context menu on a row outside the selection selects
+    // it; on a row in it, the selection stays.
+    #[test]
+    fn the_context_menu_selects_a_row_outside_the_selection_only() {
+        let (tree, _) = hnc_and_two_more();
+        let mut selection = TreeSelection::new();
+        let (keys, _) = keys_of(&tree, &selection);
+        selection.click(&keys, 2);
+        selection.shift_click(&keys, 5);
+        assert!(!selection.context_open(&keys, 3));
+        assert_eq!(selection.keys(), &keys[2..=5]);
+        assert!(selection.context_open(&keys, 7));
+        assert_eq!(selection.keys(), &keys[7..=7]);
+    }
+
+    // Story 1044: a selected instance stays selected while its series is
+    // closed, and across a rebuild with more files opened.
+    #[test]
+    fn the_selection_survives_a_series_closing_and_a_rebuild() {
+        let (tree, _) = hnc_and_two_more();
+        let mut expansion = Expansion::new();
+        let mut selection = TreeSelection::new();
+        let (keys, _) = keys_of(&tree, &selection);
+        let ct = tree
+            .series()
+            .find(|series| series.label.starts_with(test_corpus::HNC_CT_DESCRIPTION))
+            .unwrap()
+            .clone();
+        let slice = ct.instances[0].id;
+        let slice_row = keys
+            .iter()
+            .position(|key| key == &RowKey::Instance(slice))
+            .unwrap();
+        selection.click(&keys, slice_row);
+        selection.ctrl_click(&keys, 0);
+        // The CT closes: its slice is not on screen, and stays selected.
+        expansion.toggle(&ct, &HashMap::new());
+        let shown = rows(
+            &tree,
+            &expansion,
+            &selection,
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let closed: Vec<RowKey> = shown.iter().map(|row| row.key.clone()).collect();
+        assert!(!closed.contains(&RowKey::Instance(slice)));
+        assert!(selection.contains(&RowKey::Instance(slice)));
+        // A Ctrl + click keeps it.
+        selection.ctrl_click(&closed, 1);
+        assert!(selection.contains(&RowKey::Instance(slice)));
+        // More files open: the tree is grouped again, and all of it stays.
+        let mut sets = hnc_sets();
+        sets.push(("more", files_of(13, &test_corpus::CORPUS_PATIENT)));
+        let after = build(&workspace_of_sets(&sets));
+        let before = selection.clone();
+        selection.regroup(&tree, &after);
+        assert_eq!(selection, before);
+        // A plain click drops what is not on screen.
+        selection.click(&closed, 2);
+        assert!(!selection.contains(&RowKey::Instance(slice)));
+        // A row no longer in the tree is dropped.
+        let mut gone = TreeSelection::of(&Selection::Instances(vec![FileId(9_999)]));
+        gone.regroup(&tree, &after);
+        assert!(gone.is_empty());
     }
 
     #[test]

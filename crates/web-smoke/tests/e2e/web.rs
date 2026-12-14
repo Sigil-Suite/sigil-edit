@@ -1026,6 +1026,7 @@ const READ_PAGE: &str = "
         })),
         footer: text(page.querySelector('footer')),
         statement: page.querySelector('footer a').href,
+        ifu: (page.querySelector('footer a[href=\"ifu.html\"]') || {}).href || null,
         links: document.querySelectorAll('a').length,
         controls: document.querySelectorAll('button, form, input, select, textarea, [onclick]').length,
         column: column.getBoundingClientRect().width,
@@ -1141,12 +1142,14 @@ fn smoke_unsupported_browser_shows_the_warning_and_loads_nothing() {
         );
         assert_eq!(
             page["footer"],
-            json!("Not for clinical use. Read the statement")
+            json!("Not for clinical use. Read the statement · Instructions for Use")
         );
         assert!(page["statement"].as_str().unwrap().starts_with("https://"));
-        // Three cards and the statement: nothing else to follow, and no
-        // control that could open the editor.
-        assert_eq!(page["links"], json!(4));
+        // The Instructions for Use, served beside the page.
+        assert_eq!(page["ifu"], json!(format!("{address}/ifu.html")), "{page}");
+        // Three cards, the statement and the IFU: nothing else to follow,
+        // and no control that could open the editor.
+        assert_eq!(page["links"], json!(5));
         assert_eq!(page["controls"], json!(0), "no continue anyway");
 
         // One column of at most 560 px, at the minimum window, with nothing
@@ -1260,14 +1263,22 @@ fn smoke_browser_without_javascript_shows_the_warning() {
         .iter()
         .map(|href| href.as_str().unwrap())
         .collect();
-    assert_eq!(hrefs.len(), 4, "three cards and the statement: {page}");
+    // Three cards, the statement, and the Instructions for Use served
+    // beside the page.
+    let ifu = format!("{address}/ifu.html");
+    assert_eq!(
+        hrefs.len(),
+        5,
+        "three cards, the statement and the IFU: {page}"
+    );
+    assert_eq!(hrefs.last(), Some(&ifu.as_str()), "{page}");
     assert!(
-        hrefs.iter().all(|href| href.starts_with("https://")),
+        hrefs[..4].iter().all(|href| href.starts_with("https://")),
         "{page}"
     );
     assert_eq!(
         page["footer"],
-        json!("Not for clinical use. Read the statement")
+        json!("Not for clinical use. Read the statement · Instructions for Use")
     );
 
     let log = log.lock().unwrap();

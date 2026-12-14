@@ -13,12 +13,14 @@
 //!   it never checks by itself. They are checked again after every change,
 //!   so the view follows pending edits; *Re-check* runs the checks again
 //!   on demand. While a check runs, the last rows stay, dimmed.
-//! - **Scope.** *All open files*, the files selected in the patient tree,
+//! - **Scope.** *All open files*, every file the patient tree's selection
+//!   covers (story 1044: patients, studies, series and files, mixed),
 //!   each patient, each study and each series. The view opens on the tree's
 //!   selection when there is one, otherwise on every open file.
 //! - **Check.** The bundled DICOM edition, always checked, and the profiles
-//!   selected in Tools › Compliance Profiles, which the Check menu shows
-//!   but does not change.
+//!   selected. A profile is ticked or unticked in the Check menu or in
+//!   Tools › Compliance Profiles (story 1047): both change the one
+//!   selection the session keeps, which checks again, and both show it.
 //! - **Export.** One HTML and one CSV file, named `compliance-report`, with
 //!   ` (2)` and so on when either name is taken in the folder, ignoring
 //!   case, each created new so no file is ever replaced. Nothing else is
@@ -38,7 +40,7 @@ use slint::{Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 use sigiledit_model::tree::labels::count_text;
 use sigiledit_model::{
     BulkScope, FileId, Finding, Fix, ObjectId, PatientTree, Profile, Report, ReportFilter,
-    ReportRow, Results, Selection, Verdict, Workspace, fix_for, object_of,
+    ReportRow, Results, Verdict, Workspace, fix_for, object_of,
 };
 use sigiledit_save::{SaveFs, unique_pair};
 use sigiledit_standard::EDITION;
@@ -103,15 +105,6 @@ impl ScopeOption {
     }
 }
 
-/// The files `selection` selects in `tree`, in the tree's order.
-fn selected_files(tree: &PatientTree, selection: &Selection) -> Vec<FileId> {
-    match selection {
-        Selection::None => Vec::new(),
-        Selection::Series(key) => BulkScope::Series(key.clone()).files(tree),
-        Selection::Instances(ids) => BulkScope::Files(ids.clone()).files(tree),
-    }
-}
-
 /// The number of objects `files` make up.
 fn object_count(workspace: &Workspace, files: &[FileId]) -> usize {
     files
@@ -129,7 +122,7 @@ fn object_count(workspace: &Workspace, files: &[FileId]) -> usize {
 pub fn scope_options(
     workspace: &Workspace,
     tree: &PatientTree,
-    selection: &Selection,
+    selected: &[FileId],
 ) -> Vec<ScopeOption> {
     let option = |name: String, choice: ScopeChoice, files: Vec<FileId>| ScopeOption {
         objects: object_count(workspace, &files),
@@ -140,12 +133,11 @@ pub fn scope_options(
     let all: Vec<FileId> = workspace.files().iter().map(|open| open.id).collect();
     let all = BulkScope::Files(all).files(tree);
     let mut options = vec![option("All open files".to_owned(), ScopeChoice::All, all)];
-    let selected = selected_files(tree, selection);
     if !selected.is_empty() {
         options.push(option(
             "Selected files".to_owned(),
             ScopeChoice::Selection,
-            selected,
+            BulkScope::Files(selected.to_vec()).files(tree),
         ));
     }
     for patient in &tree.patients {
@@ -392,10 +384,11 @@ impl ComplianceViewState {
 
     /// View › Compliance: covers the files selected in the patient tree
     /// when there are any, otherwise every open file.
-    pub fn open(&mut self, selection: &Selection) {
-        self.scope = match selection {
-            Selection::None => ScopeChoice::All,
-            _ => ScopeChoice::Selection,
+    pub fn open(&mut self, selected: &[FileId]) {
+        self.scope = if selected.is_empty() {
+            ScopeChoice::All
+        } else {
+            ScopeChoice::Selection
         };
     }
 
@@ -468,11 +461,11 @@ impl ComplianceViewState {
         &mut self,
         workspace: &Workspace,
         tree: &PatientTree,
-        selection: &Selection,
+        selected: &[FileId],
         results: Option<&Results>,
         checking: bool,
     ) {
-        self.options = scope_options(workspace, tree, selection);
+        self.options = scope_options(workspace, tree, selected);
         self.chosen = self
             .options
             .iter()
@@ -708,6 +701,49 @@ mod tests {
         session.window().invoke_tree_row_clicked(index);
     }
 
+    // Story 1044: *Selected files* covers exactly the files the patient
+    // tree's selection covers, when it mixes levels across two patients:
+    // the HNC_001-shaped patient whole, and one file of another.
+    #[test]
+    fn selected_files_covers_a_mixed_selection_across_patients() {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = SessionDir::with_files(
+            "compliance-mixed-selection",
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        test_corpus::write_files(
+            test_corpus::patient_session(
+                41,
+                &test_corpus::SessionSpec::SMALL,
+                &test_corpus::SECOND_PATIENT,
+            ),
+            &dir.path("second"),
+        )
+        .unwrap();
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient"), dir.path("second")]);
+        let window = session.window();
+        let rows: Vec<_> = window.get_tree_rows().iter().collect();
+        let plan = rows
+            .iter()
+            .find(|row| row.label == "rtplan-01.dcm")
+            .unwrap()
+            .index;
+        window.invoke_tree_row_clicked(0);
+        window.invoke_tree_row_ctrl_clicked(plan);
+        let selected: HashSet<FileId> = session.selected_files().into_iter().collect();
+        assert_eq!(selected.len(), 6 + 1 + 3 + 3 + 1);
+        window.invoke_open_compliance();
+        assert_eq!(window.get_compliance_scope_index(), 1);
+        let report = session.compliance_report();
+        let files: HashSet<FileId> = report.rows.iter().map(|row| row.file).collect();
+        assert_eq!(files, selected);
+    }
+
     /// The names in `folder`, sorted.
     fn listing(folder: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(folder)
@@ -738,6 +774,35 @@ mod tests {
         assert!(!Rc::ptr_eq(&shown, &checked), "checked again");
         assert_eq!(checked.revision(), session.workspace().revision());
         assert_eq!(*checked.options(), *shown.options());
+    }
+
+    // Bug 1035: in a tall window the Result panel is packed to the top: its
+    // headline, counts and object list keep their own heights rather than
+    // spreading down the window.
+    #[test]
+    fn the_result_panel_is_packed_to_the_top() {
+        use crate::test_support::find;
+        use slint::ComponentHandle;
+        let (_dir, session) = opened("compliance-packed", Rc::default());
+        let window = session.window();
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1440.0, 1200.0));
+        window.invoke_open_compliance();
+        slint::platform::update_timers_and_animations();
+        let summary = find(window, "Summary");
+        let result = find(window, "Result");
+        let objects = find(window, "Objects");
+        let top = summary.absolute_position().y;
+        assert!(result.absolute_position().y - top < 80.0);
+        // RESULT, the headline, the subline, the counts and OBJECTS take
+        // about 200 px at their own heights.
+        assert!(
+            objects.absolute_position().y - top < 280.0,
+            "the object list starts at {} in a panel from {top}",
+            objects.absolute_position().y
+        );
+        assert!(summary.size().height > 900.0, "the panel itself fills");
     }
 
     // @req-13.3 @unit: Re-check runs the checks again, for the profiles
@@ -792,6 +857,97 @@ mod tests {
             format!("Check: DICOM {EDITION}")
         );
         assert!(!window.get_compliance_note().contains("IHE-RO"));
+    }
+
+    /// Opens the Check menu and gives its row for the profile `id`.
+    fn check_menu_row(window: &AppWindow, id: &str) -> i_slint_backend_testing::ElementHandle {
+        use i_slint_backend_testing::ElementHandle;
+        use i_slint_core::items::AccessibleRole;
+        ElementHandle::find_by_accessible_label(window, "Check")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .expect("the Check menu button")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
+        ElementHandle::find_by_accessible_label(window, id)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Checkbox))
+            .unwrap_or_else(|| panic!("the Check menu's {id} row"))
+    }
+
+    // Story 1047: ticking or unticking BRTO-II, MMRO-III or TPPC in the
+    // Check menu turns the profile on or off, checks again with it, and
+    // the ticks Tools › Compliance Profiles shows follow.
+    #[test]
+    fn the_check_menu_turns_each_profile_on_or_off_and_checks_again() {
+        let (_dir, session) = opened("compliance-check-menu", Rc::default());
+        let window = session.window();
+        window.invoke_open_compliance();
+        let ticks = |window: &AppWindow| {
+            [
+                window.get_brto_ii_ticked(),
+                window.get_mmro_iii_ticked(),
+                window.get_tppc_ticked(),
+            ]
+        };
+        for (index, id) in ["BRTO-II", "MMRO-III", "TPPC"].into_iter().enumerate() {
+            let profile = Profile::from_id(id).unwrap();
+            for _ in 0..2 {
+                let was = session.compliance_profiles().contains(&profile);
+                let text = window.get_compliance_check_text();
+                let row = check_menu_row(window, id);
+                assert_eq!(row.accessible_checked(), Some(was), "{id}");
+                assert_eq!(row.accessible_enabled(), Some(true), "{id}");
+                row.mock_single_click(slint::platform::PointerEventButton::Left);
+                slint::platform::update_timers_and_animations();
+                let profiles = session.compliance_profiles();
+                assert_eq!(profiles.contains(&profile), !was, "{id}");
+                // Checked again with the profiles now selected.
+                let results = session.compliance().expect("results");
+                assert_eq!(results.options().profiles, profiles, "{id}");
+                assert_ne!(window.get_compliance_check_text(), text, "{id}");
+                assert_eq!(
+                    window.get_compliance_check_text().contains(id),
+                    !was,
+                    "{id}"
+                );
+                let origins: HashSet<String> = ui_rows(&session)
+                    .iter()
+                    .map(|row| row.origin.to_string())
+                    .collect();
+                assert_eq!(origins.contains(id), !was, "{id}: {origins:?}");
+                // Tools › Compliance Profiles shows the same.
+                assert_eq!(ticks(window)[index], !was, "{id}");
+                // The menu shows the tick it set.
+                let row = check_menu_row(window, id);
+                assert_eq!(row.accessible_checked(), Some(!was), "{id}");
+                close_popup(window);
+            }
+        }
+        // The edition is always checked, and is not a choice.
+        let edition = check_menu_row(window, &format!("DICOM {EDITION} (always checked)"));
+        assert_eq!(edition.accessible_checked(), Some(true));
+        assert_eq!(edition.accessible_enabled(), Some(false));
+        close_popup(window);
+        // The footer sends the user to Tools for the details.
+        check_menu_row(window, "TPPC");
+        assert!(crate::test_support::exists(
+            window,
+            "Details in Tools › Compliance Profiles"
+        ));
+        close_popup(window);
+    }
+
+    /// Presses Esc, which closes an open popup.
+    fn close_popup(window: &AppWindow) {
+        use slint::ComponentHandle;
+        use slint::platform::WindowEvent;
+        let escape = SharedString::from(slint::platform::Key::Escape);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: escape.clone(),
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: escape });
+        slint::platform::update_timers_and_animations();
     }
 
     // @req-13.3 @unit: the Scope menu offers every open file, the

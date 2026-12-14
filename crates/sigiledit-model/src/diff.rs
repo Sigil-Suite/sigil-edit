@@ -24,6 +24,11 @@
 //!   for byte, numbers in one byte order. A value is compared whole, even where it is shown cut or
 //!   summarized. Pixel Data not read (header-first) is compared by its
 //!   length, encapsulation and frame count: its bytes are never read here.
+//!   When those differ it is *Changed*; when they match it is *Not
+//!   compared*, not *Same*, as the pixels may still differ, and it is no
+//!   difference. A file compared before and after its pending edits has
+//!   its Pixel Data *Same*: no edit changes it, and both sides are read
+//!   from the one file.
 //!   A sequence on both sides is never a difference itself: its differences
 //!   are in its items.
 //! - **Group lengths** (gggg,0000), at any depth and in any group, are left
@@ -91,6 +96,10 @@ pub enum DiffStatus {
     Same,
     /// On both sides, with different values.
     Changed,
+    /// On both sides, but its value read from neither: Pixel Data read
+    /// header-first, alike in what was read (its length, encapsulation and
+    /// frame count), its bytes not compared. Not a difference.
+    NotCompared,
     /// Only in the second file, or only in the edited model.
     Added,
     /// Only in the first file.
@@ -98,11 +107,13 @@ pub enum DiffStatus {
 }
 
 impl DiffStatus {
-    /// The status as a word: *Same*, *Changed*, *Added* or *Removed*.
+    /// The status as a word: *Same*, *Changed*, *Not compared*, *Added* or
+    /// *Removed*.
     pub fn label(self) -> &'static str {
         match self {
             DiffStatus::Same => "Same",
             DiffStatus::Changed => "Changed",
+            DiffStatus::NotCompared => "Not compared",
             DiffStatus::Added => "Added",
             DiffStatus::Removed => "Removed",
         }
@@ -168,7 +179,7 @@ pub struct Diff {
 
 impl Diff {
     /// The rows to show: with `differences_only`, those that are not the
-    /// same in both; otherwise all of them.
+    /// same in both, *Not compared* among them; otherwise all of them.
     pub fn visible(&self, differences_only: bool) -> impl Iterator<Item = &DiffRow> {
         self.rows
             .iter()
@@ -178,10 +189,18 @@ impl Diff {
 
 /// Compares `left`, the first file, with `right`, the second.
 pub fn diff(left: &DicomFile, right: &DicomFile, options: &DiffOptions) -> Diff {
+    diff_files(left, right, options, false)
+}
+
+/// Compares `left` with `right`; `one_file` when both are read from the one
+/// file, before and after its edits, so a value read from neither is the
+/// same.
+fn diff_files(left: &DicomFile, right: &DicomFile, options: &DiffOptions, one_file: bool) -> Diff {
     let mut walk = Walk {
         dictionaries: options.dictionaries,
         left: ValueContexts::of(left),
         right: ValueContexts::of(right),
+        one_file,
         rows: Vec::new(),
         differences: 0,
     };
@@ -211,7 +230,7 @@ pub fn diff_edits(
 ) -> Option<Diff> {
     let after = &workspace.get(file)?.file;
     let before = edits.original_file(file)?;
-    Some(diff(before, after, options))
+    Some(diff_files(before, after, options, true))
 }
 
 /// Which file a one-sided row is from.
@@ -283,6 +302,8 @@ struct Walk<'a> {
     dictionaries: &'a PrivateDictionaries,
     left: ValueContexts,
     right: ValueContexts,
+    /// Whether both sides are read from the one file.
+    one_file: bool,
     rows: Vec<DiffRow>,
     differences: usize,
 }
@@ -410,9 +431,15 @@ impl Walk<'_> {
             (Value::Sequence(_), _) | (_, Value::Sequence(_)) => TagRowKind::Sequence,
             _ => TagRowKind::Element,
         };
+        let unread = matches!(
+            (&left.value, &right.value),
+            (Value::NotLoaded, Value::NotLoaded)
+        );
         self.rows.push(DiffRow {
             status: if changed {
                 DiffStatus::Changed
+            } else if unread && !self.one_file {
+                DiffStatus::NotCompared
             } else {
                 DiffStatus::Same
             },
@@ -1096,14 +1123,27 @@ mod tests {
         file
     }
 
+    // Pixel Data not read on either side, alike in what was read, is *Not
+    // compared*, never *Same*: the pixels may still differ. It is no
+    // difference, and *Differences only* still lists it.
     #[test]
     fn pixel_data_not_read_compares_by_its_length_and_frames() {
         let a = header_first(Length::Defined(512), false, None);
         let diff = compare(&a, &a);
         assert_eq!(diff.differences, 0);
         let pixels = row(&diff, "(7FE0,0010)");
+        assert_eq!(pixels.status, DiffStatus::NotCompared);
+        assert_eq!(pixels.status.label(), "Not compared");
         assert_eq!(value(&pixels.left), Some("512 bytes · 1 frame"));
         assert_eq!(pixels.left.as_ref().unwrap().kind, ValueKind::Summary);
+        assert_eq!(
+            differing(&diff),
+            [(
+                DiffStatus::NotCompared,
+                "(7FE0,0010)".to_owned(),
+                "Pixel Data".to_owned()
+            )]
+        );
 
         let longer = header_first(Length::Defined(1_024), false, None);
         assert_eq!(compare(&a, &longer).differences, 1);
@@ -1223,6 +1263,43 @@ mod tests {
                 "Patient's Name".to_owned(),
                 Some("A^B"),
                 Some("LONGER^NAME")
+            )]
+        );
+    }
+
+    // A file read header-first, compared before and after its pending
+    // edits: its Pixel Data, read from the one file and changed by no edit,
+    // is the same, so only the edited element is listed.
+    #[test]
+    fn pixel_data_not_read_is_the_same_before_and_after_an_edit() {
+        let mut before = header_first(Length::Defined(512), false, None);
+        before.body.elements = vec![
+            text(0x0008_0005, b"CS", b"ISO_IR 100"),
+            text(0x0010_0010, b"PN", b"A^B "),
+            before.body.elements.pop().expect("Pixel Data"),
+        ];
+        let (mut workspace, id) = workspace_holding(before);
+        workspace
+            .apply(
+                crate::CommandKind::SetValue,
+                vec![crate::Edit::set_value(
+                    id,
+                    ElementPath::top(0x0010_0010),
+                    "C^D",
+                )],
+                crate::Source::User,
+            )
+            .unwrap();
+        let dictionaries = PrivateDictionaries::new();
+        let options = DiffOptions::new(&dictionaries);
+        let diff = diff_edits(&workspace, id, &workspace, &options).unwrap();
+        assert_eq!(row(&diff, "(7FE0,0010)").status, DiffStatus::Same);
+        assert_eq!(
+            differing(&diff),
+            [(
+                DiffStatus::Changed,
+                "(0010,0010)".to_owned(),
+                "Patient's Name".to_owned()
             )]
         );
     }

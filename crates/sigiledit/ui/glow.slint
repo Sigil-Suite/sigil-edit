@@ -1,0 +1,46 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The glow that draws the eye to a small confirmation dialog (story 1046:
+// *Discard pending changes?* was easy to miss over the tag table). Keyed on
+// the dialog's size class: a small dialog's edge glows in the accent colour
+// (the error colour on a danger card) and pulses slowly; a large one, such
+// as De-identify or Save changes, shows none. With reduced motion asked
+// for, the glow stays lit, still.
+
+import { Tokens } from "tokens.slint";
+
+// How big a dialog is: a small card that asks one question, or a large
+// dialog the user works in.
+export enum DialogSize { small, large }
+
+// Whether the system asks for less motion. Rust sets it from the system's
+// setting (`src/reduced_motion.rs`).
+export global Motion {
+    in property <bool> reduced: false;
+}
+
+// The ring round a dialog's edge, filling its parent, in `ring-color`. Its
+// parent lays its own drop shadow in the same colour with `strength`, so
+// the glow spreads outside the edge too.
+export component Glow inherits Rectangle {
+    in property <DialogSize> size-class: DialogSize.small;
+    // The ring's colour: the accent, or the error colour on a danger card,
+    // whose edge the ring is drawn over.
+    in property <color> ring-color: Tokens.accent;
+    // Whether the dialog asks for a glow at all.
+    in property <bool> on: true;
+    // Whether it is drawn: a small dialog's only.
+    out property <bool> lit: root.on && root.size-class == DialogSize.small;
+    // Whether it pulses: lit, and no reduced motion.
+    out property <bool> pulsing: root.lit && !Motion.reduced;
+    // How strong it is now, 0 when not lit: a sine of 2.4 s between 0.35
+    // and 1 while it pulses, and 1 while it is still.
+    out property <float> strength: !root.lit ? 0 : !root.pulsing ? 1 : 0.675 + 0.325 * Math.sin(animation-tick() / 2400ms * 360deg);
+
+    background: transparent;
+    border-width: 2px;
+    border-color: root.ring-color;
+    opacity: root.strength;
+}

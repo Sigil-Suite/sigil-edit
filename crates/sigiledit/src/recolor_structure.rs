@@ -209,6 +209,7 @@ mod tests {
             test_corpus::structure_session(test_corpus::DEFAULT_SEED),
         );
         let session = open_session(std::rc::Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         let index = session
             .window()

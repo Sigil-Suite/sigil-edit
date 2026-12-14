@@ -1,0 +1,10 @@
+[package]
+name = "sigiledit-facts"
+description = "The facts SigilEdit shows and its Instructions for Use state: the menu table, the \"Not for clinical use\" statement and the known limitations. Without Slint, so the IFU tool can read them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -518,7 +518,8 @@ pub struct Opener {
 impl Default for Opener {
     /// The system's file dialogs, browser and disk on the desktop, read in
     /// the background; on the web, the browser's pickers and the folders
-    /// picked in it, read inline, and no links.
+    /// picked in it, read inline, and new tabs for the IFU and the About
+    /// box's links (the tag info card shows none there).
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let (picker, links, disk): (Rc<dyn Picker>, Rc<dyn LinkOpener>, Rc<dyn Disk>) = (
@@ -531,7 +532,7 @@ impl Default for Opener {
             let files = crate::web::WebFiles::new();
             (
                 Rc::new(crate::web::WebPicker(files.clone())),
-                Rc::new(crate::links::NoLinks),
+                Rc::new(crate::web::NewTab),
                 Rc::new(files),
             )
         };
@@ -638,8 +639,13 @@ struct Inner {
     /// The *Save changes* dialog.
     save: RefCell<SaveState>,
     /// Whether the window closes once the save under way is done: the
-    /// close prompt's *Save…*.
+    /// close prompt's *Save…*. When [`Inner::closing`] holds files, they
+    /// are closed instead, and the window stays.
     closing_after_save: std::cell::Cell<bool>,
+    /// The files File › Close Patient or the tree's *Close* is closing,
+    /// while the close prompt asks about their pending changes (story
+    /// 1046); `None` while the prompt, if shown, is for quitting.
+    closing: RefCell<Option<Vec<FileId>>>,
     /// The app's settings, which remember the output folder of copies.
     settings: SharedSettings,
     /// Opens the info card's links.
@@ -811,6 +817,7 @@ impl Session {
             waiting_fix_all: RefCell::new(None),
             save: RefCell::new(SaveState::new()),
             closing_after_save: std::cell::Cell::new(false),
+            closing: RefCell::new(None),
             settings,
             links: opener.links,
             disk: opener.disk,
@@ -934,6 +941,12 @@ impl Session {
         window.on_choose_profile(move |id, on| inner.choose_profile(&id, on));
         self.inner.sync_profile_ticks();
 
+        // A small confirmation's glow stays still while the system asks for
+        // reduced motion (story 1046).
+        window
+            .global::<crate::ui::Motion>()
+            .set_reduced(crate::reduced_motion::reduced());
+
         // The patient tree: one model for the window's life, refilled.
         crate::patient_tree::set_texts(window);
         window.set_tree_rows(self.inner.tree.borrow().model());
@@ -949,6 +962,59 @@ impl Session {
             if let Ok(index) = usize::try_from(index) {
                 inner.tree.borrow_mut().ctrl_click(index);
                 inner.show_selected();
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_tree_row_shift_clicked(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                inner.tree.borrow_mut().shift_click(index);
+                inner.show_selected();
+            }
+        });
+        // A row's context menu (story 1044): a row outside the selection is
+        // selected first, before the menu shows; De-identify… and Check
+        // compliance… then act on the selection, through the window's own
+        // callbacks.
+        let inner = self.inner.clone();
+        window.on_tree_context_opened(move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                let changed = inner.tree.borrow_mut().context_open(index);
+                if changed {
+                    inner.show_selected();
+                }
+            }
+        });
+        // Close closes the topmost patients, studies and series selected
+        // (story 1046), as File › Close Patient does. Compare… opens Compare
+        // files on the two files the selection covers (story 1047); the
+        // menu enables it only then.
+        let inner = self.inner.clone();
+        window.on_tree_close(move |_| inner.close_selection());
+        let inner = self.inner.clone();
+        window.on_close_patient_requested(move || inner.close_selection());
+        let inner = self.inner.clone();
+        window.on_tree_compare(move |_| inner.compare_selected_pair());
+        window.set_tree_compare_available(true);
+        window.set_can_show_in_folder(crate::links::CAN_SHOW_IN_FOLDER);
+        let inner = self.inner.clone();
+        window.on_tree_show_in_folder(move |index| {
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let file = inner.tree.borrow().first_file_at(index);
+            let location = file.and_then(|file| {
+                inner
+                    .workspace
+                    .borrow()
+                    .get(file)
+                    .map(|open| open.location.clone())
+            });
+            if crate::links::CAN_SHOW_IN_FOLDER
+                && let Some(location) = location
+            {
+                inner
+                    .links
+                    .show_in_folder(&crate::links::on_disk(&location));
             }
         });
         let inner = self.inner.clone();
@@ -986,6 +1052,12 @@ impl Session {
                 inner.sync_tag_notice();
             }
         });
+        // Help › Instructions for Use and the About box's links (story
+        // 1052): this build's IFU, and the Sigil Factory site.
+        let inner = self.inner.clone();
+        window.on_ifu_requested(move || crate::ifu::open(inner.links.as_ref()));
+        let inner = self.inner.clone();
+        window.on_factory_site_requested(move || inner.links.open(crate::ifu::FACTORY_URL));
         // Only a link of the card on screen opens: the URL is never taken
         // from the window as it is.
         window.set_can_open_links(crate::links::CAN_OPEN_LINKS);
@@ -1286,20 +1358,7 @@ impl Session {
         self.inner.sync_compare();
 
         let inner = self.inner.clone();
-        window.on_open_compare(move || {
-            {
-                let workspace = inner.workspace.borrow();
-                let tree = inner.tree.borrow();
-                inner
-                    .compare
-                    .borrow_mut()
-                    .open(&workspace, tree.selection(), &*workspace);
-            }
-            inner.sync_compare();
-            if let Some(window) = inner.window.upgrade() {
-                window.set_main_view(MainView::Compare);
-            }
-        });
+        window.on_open_compare(move || inner.open_compare());
         let inner = self.inner.clone();
         window.on_compare_back(move || {
             if let Some(window) = inner.window.upgrade() {
@@ -1335,6 +1394,8 @@ impl Session {
             if let Some(window) = inner.window.upgrade() {
                 // The overlays were not read while the tab was closed.
                 inner.sync_graphics_series_and(true);
+                // The series the select shows is the one loaded (bug 1032).
+                inner.choose_shown_graphics_series();
                 crate::graphics::open(&inner.graphics, &window);
             }
         });
@@ -1597,6 +1658,18 @@ impl Session {
         window.on_graphics_structure_style(move |index| {
             if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
                 crate::graphics::toggle_structure_style(&inner.graphics, &window, index);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_structure_clicked(move |index, shift, ctrl| {
+            if let (Some(window), Ok(index)) = (inner.window.upgrade(), usize::try_from(index)) {
+                crate::graphics::click_structure(&inner.graphics, &window, index, shift, ctrl);
+            }
+        });
+        let inner = self.inner.clone();
+        window.on_graphics_structures_show_all(move |visible| {
+            if let Some(window) = inner.window.upgrade() {
+                crate::graphics::show_all_structures(&inner.graphics, &window, visible);
             }
         });
         let inner = self.inner.clone();
@@ -1982,21 +2055,25 @@ impl Session {
             }
         });
 
-        // A *De-identify* run writing is cancelled first, and waited for,
-        // so it removes what it made before the app can end. With pending
-        // changes, closing then asks: Discard closes, and Cancel keeps the
-        // window and the changes.
+        // Closing the window, and File › Exit (story 1046), take one path
+        // ([`Inner::request_exit`]): with pending changes it asks, Discard
+        // closes, and Cancel keeps the window and the changes.
         let inner = self.inner.clone();
         window.window().on_close_requested(move || {
-            inner.stop_deidentify_run();
-            if inner.workspace.borrow().pending().is_empty() {
-                return CloseRequestResponse::HideWindow;
+            if inner.request_exit() {
+                CloseRequestResponse::HideWindow
+            } else {
+                CloseRequestResponse::KeepWindowShown
             }
-            if let Some(window) = inner.window.upgrade() {
-                window.invoke_show_close_prompt();
-            }
-            CloseRequestResponse::KeepWindowShown
         });
+        let inner = self.inner.clone();
+        window.on_exit_requested(move || {
+            if inner.request_exit() {
+                inner.quit();
+            }
+        });
+        // The prompt's *Save…* and *Discard*: for Close, they act on the
+        // files being closed, and the window stays.
         let inner = self.inner.clone();
         window.on_close_saving(move || {
             inner.closing_after_save.set(true);
@@ -2006,13 +2083,17 @@ impl Session {
         });
         let inner = self.inner.clone();
         window.on_close_discarding(move || {
-            inner.discard();
-            if let Some(window) = inner.window.upgrade() {
-                let _ = window.hide();
+            let closing = inner.closing.borrow_mut().take();
+            if let Some(files) = closing {
+                inner.close_files(&files);
+                return;
             }
-            // Without a running event loop, as in tests, there is nothing to
-            // end.
-            let _ = slint::quit_event_loop();
+            inner.discard();
+            inner.quit();
+        });
+        let inner = self.inner.clone();
+        window.on_close_prompt_cancelled(move || {
+            inner.closing.replace(None);
         });
     }
 
@@ -2628,6 +2709,10 @@ impl Session {
             inner.change_deidentify(false, DeidentifyState::forget_saved);
         });
         let inner = self.inner.clone();
+        window.on_deid_keep_names_toggled(move |on| {
+            inner.change_deidentify(true, |state| state.set_keep_structure_names(on));
+        });
+        let inner = self.inner.clone();
         window.on_deid_regenerate_toggled(move |on| {
             inner.change_deidentify(true, |state| state.set_regenerate(on));
         });
@@ -3081,6 +3166,13 @@ impl Session {
         self.inner.graphics.borrow().counts()
     }
 
+    /// Times the beam's-eye view projected its structures since the
+    /// session started, a reuse of its last projection not counted (bug
+    /// 1034).
+    pub fn bev_projections(&self) -> u64 {
+        self.inner.graphics.borrow().bev_projections()
+    }
+
     /// Times the beam's-eye view's DRR was rendered since the session
     /// started, a reuse of its last image not counted (SE-79): what the
     /// pilot gate measures and the tests of its redraws count.
@@ -3208,9 +3300,17 @@ impl Session {
         self.inner.workspace.borrow()
     }
 
-    /// What is selected in the patient tree: one series, or instances.
+    /// What the patient tree's selection shows: one series, or instances
+    /// (see [`TreeState::selection`]).
     pub fn selection(&self) -> Selection {
         self.inner.tree.borrow().selection().clone()
+    }
+
+    /// Every file the patient tree's selection covers, in tree order
+    /// (story 1044): what *Selected files* holds and the context menu acts
+    /// on.
+    pub fn selected_files(&self) -> Vec<FileId> {
+        self.inner.selected_files()
     }
 
     /// The file the tag table shows.
@@ -3299,6 +3399,47 @@ impl Session {
 }
 
 impl Inner {
+    /// View › Compare Files…: compares the two files the tree's selection
+    /// covers ([`crate::patient_tree::TreeState::compare_pair`]), or else
+    /// one selected file before and after its pending edits, or says what
+    /// to select; and shows the view.
+    fn open_compare(&self) {
+        {
+            let workspace = self.workspace.borrow();
+            let tree = self.tree.borrow();
+            let mut compare = self.compare.borrow_mut();
+            match tree.compare_pair() {
+                Some(files) => compare.open_files(&workspace, files, &*workspace),
+                None => compare.open(&workspace, tree.selection(), &*workspace),
+            }
+        }
+        self.show_compare();
+    }
+
+    /// The tree's right-click Compare… (story 1047): compares the two files
+    /// the selection covers and shows the view. Does nothing unless the
+    /// selection covers exactly two files, as the menu then disables it.
+    fn compare_selected_pair(&self) {
+        let Some(files) = self.tree.borrow().compare_pair() else {
+            return;
+        };
+        {
+            let workspace = self.workspace.borrow();
+            self.compare
+                .borrow_mut()
+                .open_files(&workspace, files, &*workspace);
+        }
+        self.show_compare();
+    }
+
+    /// Gives Compare files' texts to the window and shows the view.
+    fn show_compare(&self) {
+        self.sync_compare();
+        if let Some(window) = self.window.upgrade() {
+            window.set_main_view(MainView::Compare);
+        }
+    }
+
     /// Gives Compare files' texts to the window.
     fn sync_compare(&self) {
         if let Some(window) = self.window.upgrade() {
@@ -4697,13 +4838,10 @@ impl Inner {
         Ok(command)
     }
 
-    /// The files selected in the patient tree: a selected series'
-    /// instances, or the selected instances, in tree order.
+    /// Every file the patient tree's selection covers, in tree order: see
+    /// [`TreeState::selected_files`].
     fn selected_files(&self) -> Vec<FileId> {
-        let tree = self.tree.borrow();
-        tree.selection_scope()
-            .map(|scope| scope.files(tree.tree()))
-            .unwrap_or_default()
+        self.tree.borrow().selected_files()
     }
 
     /// Changes the patient dialog's state with `change`, given the
@@ -5248,6 +5386,16 @@ impl Inner {
             remembered,
             stale,
         );
+        // File › Write Copies… with files selected copies only those (story
+        // 1044).
+        if mode == SaveMode::Copies {
+            let selected = self.tree.borrow().selected_files();
+            if !selected.is_empty() {
+                let mut save = self.save.borrow_mut();
+                save.copy_only(selected);
+                save.replan(&self.workspace.borrow(), self.disk.save_fs());
+            }
+        }
         window.set_save_show_dry_run(false);
         self.sync_save();
         window.set_bulk_open(false);
@@ -5549,10 +5697,7 @@ impl Inner {
             return;
         }
         if self.closing_after_save.replace(false) {
-            let _ = window.hide();
-            // Without a running event loop, as in tests, there is nothing to
-            // end.
-            let _ = slint::quit_event_loop();
+            self.closed_after_save();
         }
     }
 
@@ -5598,7 +5743,21 @@ impl Inner {
         if let Some(reason) = &report.left_behind {
             eprintln!("SigilEdit wrote the copies, but {reason}.");
         }
-        self.discard();
+        // Copies of the selection only (story 1044): while files outside it
+        // have edits, every edit stays pending, so none is lost; otherwise
+        // the edits are dropped, as after any write of copies.
+        let others_pending = plan.options.only_files.as_ref().is_some_and(|only| {
+            self.workspace
+                .borrow()
+                .pending_files()
+                .iter()
+                .any(|id| !only.contains(id))
+        });
+        if others_pending {
+            self.closing_after_save.set(false);
+        } else {
+            self.discard();
+        }
         self.agent_saved(SaveMode::Copies, report.copies.len(), log_error.is_none());
         let Some(window) = self.window.upgrade() else {
             return;
@@ -5622,11 +5781,96 @@ impl Inner {
             return;
         }
         if self.closing_after_save.replace(false) {
-            let _ = window.hide();
-            // Without a running event loop, as in tests, there is nothing to
-            // end.
-            let _ = slint::quit_event_loop();
+            self.closed_after_save();
         }
+    }
+
+    /// The close prompt's *Save…* is done: the files being closed close,
+    /// or with none, the app quits.
+    fn closed_after_save(&self) {
+        let closing = self.closing.borrow_mut().take();
+        match closing {
+            Some(files) => self.close_files(&files),
+            None => self.quit(),
+        }
+    }
+
+    /// Hides the window and ends the event loop: the app quits.
+    fn quit(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let _ = window.hide();
+        }
+        // Without a running event loop, as in tests, there is nothing to
+        // end.
+        let _ = slint::quit_event_loop();
+    }
+
+    /// The window is asked to close, or File › Exit was chosen (story
+    /// 1046). A *De-identify* run writing is cancelled first, and waited
+    /// for, so it removes what it made before the app can end. Gives
+    /// whether the app can quit now: with nothing pending in any patient
+    /// open. Otherwise the close prompt asks about every pending change,
+    /// and the app stays open until it is answered.
+    fn request_exit(&self) -> bool {
+        self.stop_deidentify_run();
+        self.closing.replace(None);
+        if self.workspace.borrow().pending().is_empty() {
+            return true;
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.set_close_prompt_files(false);
+            window.invoke_show_close_prompt();
+        }
+        false
+    }
+
+    /// File › Close Patient (Ctrl+W) and the tree's *Close* (story 1046):
+    /// closes the topmost patients, studies and series selected, at once
+    /// when none of their files has a pending change. Otherwise the close
+    /// prompt asks once, counting the pending changes of everything being
+    /// closed: *Discard* closes them and drops those changes, *Cancel*
+    /// keeps everything open. *Save…* is offered only when those are all
+    /// the pending changes, as a save writes every one. Nothing while a
+    /// save or a *De-identify* run is writing.
+    fn close_selection(&self) {
+        if self.persisting.get() || self.deidentify.borrow().is_running() {
+            return;
+        }
+        let files = self.tree.borrow().files_to_close();
+        if files.is_empty() {
+            return;
+        }
+        let (closed, total) = {
+            let workspace = self.workspace.borrow();
+            (
+                workspace.pending_in(&files).len(),
+                workspace.pending().len(),
+            )
+        };
+        if closed == 0 {
+            self.close_files(&files);
+            return;
+        }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        self.closing.replace(Some(files));
+        window
+            .set_close_files_text(crate::pending::close_files_text(closed, total - closed).into());
+        window.set_close_files_can_save(closed == total);
+        window.set_close_prompt_files(true);
+        window.invoke_show_close_prompt();
+    }
+
+    /// Closes the open files `files`, dropping their pending changes, and
+    /// shows the workspace without them everywhere: the patient tree, its
+    /// selection, the tag table, Graphics, the pending changes and the
+    /// status bar. Nothing is written to disk.
+    fn close_files(&self, files: &[FileId]) {
+        self.workspace.borrow_mut().close_files(files);
+        self.edits_changed();
+        self.refresh_regenerate();
+        self.refresh_deidentify();
     }
 
     /// See [`Session::discard`].
@@ -5843,7 +6087,7 @@ impl Inner {
         self.pending
             .borrow_mut()
             .refresh(&workspace, self.tree.borrow().tree());
-        self.pending.borrow().sync(&window);
+        self.pending.borrow_mut().sync(&window);
         window.set_can_undo(workspace.can_undo());
         window.set_can_redo(workspace.can_redo());
         window.set_can_save(!workspace.pending().is_empty());
@@ -5932,9 +6176,8 @@ impl Inner {
         let Some(window) = self.window.upgrade() else {
             return;
         };
-        self.compliance_view
-            .borrow_mut()
-            .open(self.tree.borrow().selection());
+        let selected = self.tree.borrow().selected_files();
+        self.compliance_view.borrow_mut().open(&selected);
         window.set_compliance_export_open(false);
         window.set_main_view(MainView::Compliance);
         self.sync_compliance_view();
@@ -5984,7 +6227,7 @@ impl Inner {
             self.compliance_view.borrow_mut().refresh(
                 &workspace,
                 tree.tree(),
-                tree.selection(),
+                &tree.selected_files(),
                 results.as_deref(),
                 checking,
             );
@@ -6252,6 +6495,23 @@ impl Inner {
     fn show_selected(&self) {
         let file = self.tree.borrow().shown_file();
         let changed = self.tags.borrow_mut().show(&self.workspace.borrow(), file);
+        if let Some(window) = self.window.upgrade() {
+            // The files the selection covers, for the context menu's
+            // Compare….
+            let files = self.tree.borrow().selected_files().len();
+            window.set_tree_selected_files(i32::try_from(files).unwrap_or(i32::MAX));
+            // File › Close Patient and the context menu's Close: a patient,
+            // study or series is selected (story 1046).
+            let can_close = self.tree.borrow().can_close();
+            window.set_can_close(can_close);
+            window.set_tree_close_available(can_close);
+            // *Instance N of M* in the tag header: 0 of 0 with no file.
+            let (index, count) = file
+                .and_then(|file| self.tree.borrow().instance_position(file))
+                .unwrap_or((0, 0));
+            window.set_tag_instance_index(i32::try_from(index).unwrap_or(i32::MAX));
+            window.set_tag_instance_count(i32::try_from(count).unwrap_or(i32::MAX));
+        }
         self.reference_graph
             .borrow_mut()
             .select(self.tree.borrow().selection());
@@ -6278,7 +6538,10 @@ impl Inner {
     /// Lists the workspace's image series again in the Graphics tab's
     /// select, keeping the one chosen while it is open, and the structures
     /// shown on it. While the tab is closed the overlays are not read
-    /// again: opening it does that.
+    /// again, and no pixels are loaded (2.3): opening it does that. While
+    /// it is shown, a series is chosen and loaded when none is, as when
+    /// the first image series is added or the one chosen was closed (bug
+    /// 1032).
     fn sync_graphics_series(&self) {
         let shown = self.window.upgrade().is_some_and(|window| {
             matches!(
@@ -6287,6 +6550,29 @@ impl Inner {
             )
         });
         self.sync_graphics_series_and(shown);
+        if shown {
+            self.choose_shown_graphics_series();
+        }
+    }
+
+    /// With no series chosen in the Graphics tab, chooses the one it is to
+    /// show, as the user would ([`Inner::choose_graphics_series`]): the
+    /// series selected in the patient tree when the select lists it, else
+    /// the first listed ([`crate::graphics::GraphicsState::series_to_choose`]).
+    /// Its overlays are read and its pixels loaded. Nothing when a series
+    /// is chosen already, loaded or loading, or none is listed (bug 1032:
+    /// in 0.3.0 the select showed a series that nothing loaded, and the
+    /// views kept the renderer's test slice).
+    fn choose_shown_graphics_series(&self) {
+        let index = {
+            let tree = self.tree.borrow();
+            self.graphics
+                .borrow()
+                .series_to_choose(tree.tree(), tree.selection())
+        };
+        if let Some(index) = index {
+            self.choose_graphics_series(index);
+        }
     }
 
     /// [`Inner::sync_graphics_series`], reading the overlays again only
@@ -6446,8 +6732,17 @@ impl Inner {
                         }
                     }
                 };
-                let mut dose = crate::graphics::dose_for(&workspace, &index, tree.tree(), &key);
-                let plan = crate::graphics::plan_for(&workspace, &index, tree.tree(), &key);
+                let wanted = self.graphics.borrow().wanted_plan();
+                let plan = crate::graphics::plan_for(&workspace, &index, tree.tree(), &key, wanted);
+                // The shown plan's own dose, so its beams are never drawn
+                // over another plan's dose (PR 496's review).
+                let mut dose = crate::graphics::dose_for(
+                    &workspace,
+                    &index,
+                    tree.tree(),
+                    &key,
+                    plan.as_ref().map(|plan| plan.file),
+                );
                 let series = crate::graphics::series_frame(&workspace, &index, tree.tree(), &key);
                 let check = crate::graphics::frame_check(
                     series.as_deref(),
@@ -6640,6 +6935,11 @@ impl Inner {
             return;
         };
         if self.graphics.borrow().beam_layers().plan() != Some(file) {
+            // Another plan on the same CT (bug 1032): the overlays are read
+            // again for it even when its series is chosen already.
+            if self.graphics.borrow_mut().want_plan(file) {
+                self.graphics_seen.replace(None);
+            }
             self.show_series_for_plan(file);
         }
         if self.graphics.borrow().beam_layers().plan() != Some(file) {
@@ -6667,7 +6967,13 @@ impl Inner {
                 .iter()
                 .enumerate()
                 .filter_map(|(at, key)| {
-                    let plan = crate::graphics::plan_for(&workspace, &index, tree.tree(), key)?;
+                    let plan = crate::graphics::plan_for(
+                        &workspace,
+                        &index,
+                        tree.tree(),
+                        key,
+                        Some(file),
+                    )?;
                     (plan.file == file).then(|| {
                         let series =
                             crate::graphics::series_frame(&workspace, &index, tree.tree(), key);
@@ -7696,7 +8002,12 @@ impl Inner {
         state.open(patient, selection, &workspace, tree, None);
         if let Some(files) = &spec.files {
             state.choose_scope(1);
-            if state.scope_index() != 1 || state.files().len() != files.len() {
+            // The agent's tool stays on one patient; the dialog can span
+            // several (story 1044).
+            if state.scope_index() != 1
+                || state.files().len() != files.len()
+                || state.spans_patients()
+            {
                 return Err(
                     "file_ids must all be files of one patient. Nothing was written.".to_owned(),
                 );
@@ -8184,7 +8495,9 @@ mod tests {
     /// The small session, opened, with ct-001.dcm's Patient's Name set to
     /// `EDITED^NAME` through the session, as the UI and an agent do.
     fn edited(test: &str) -> (SessionDir, Session) {
-        edited_on(test, open_session(Rc::default()))
+        let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
+        edited_on(test, session)
     }
 
     /// [`edited`], on `session`.
@@ -11758,6 +12071,449 @@ mod tests {
         assert!(!window.window().is_visible());
     }
 
+    /// The HNC_001-shaped patient (Feature F16, decision 2), its CT made
+    /// small, in `patient/`, with a second patient in `second/` when
+    /// `second`, opened in a session whose output folder is `out/`.
+    fn hnc_open(test: &str, second: bool) -> (SessionDir, Session) {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = SessionDir::with_files(
+            test,
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let mut paths = vec![dir.path("patient")];
+        if second {
+            let files = test_corpus::patient_session(
+                21,
+                &test_corpus::SessionSpec::SMALL,
+                &test_corpus::SECOND_PATIENT,
+            );
+            test_corpus::write_files(files, &dir.path("second")).unwrap();
+            paths.push(dir.path("second"));
+        }
+        let session = open_session(Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..crate::test_support::FakePicker::default()
+        }));
+        session.open_paths(paths);
+        (dir, session)
+    }
+
+    /// The labels of the patient rows, in the tree's order.
+    fn patient_rows(session: &Session) -> Vec<String> {
+        session
+            .window()
+            .get_tree_rows()
+            .iter()
+            .filter(|row| row.kind == crate::ui::TreeRowKind::Patient)
+            .map(|row| row.label.to_string())
+            .collect()
+    }
+
+    /// The tree row labelled `label`, from row `from` on.
+    fn tree_row_from(session: &Session, from: usize, label: &str) -> crate::ui::PatientTreeRow {
+        session
+            .window()
+            .get_tree_rows()
+            .iter()
+            .skip(from)
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("a tree row {label:?}"))
+    }
+
+    /// The open file `name` under the folder `folder` of `dir`.
+    fn file_in(session: &Session, dir: &SessionDir, folder: &str, name: &str) -> FileId {
+        let folder = dir.path(folder);
+        session
+            .workspace()
+            .files()
+            .iter()
+            .find(|open| {
+                open.location.file_name() == name
+                    && matches!(&open.location, Location::Disk(path) if path.starts_with(&folder))
+            })
+            .unwrap_or_else(|| panic!("{name} in {}", folder.display()))
+            .id
+    }
+
+    /// Sets the Institution Name of `file`, as one pending command.
+    fn edit_institution(session: &Session, file: FileId, value: &str) {
+        session
+            .apply(
+                CommandKind::SetValue,
+                vec![Edit::set_value(
+                    file,
+                    sigiledit_model::ElementPath::top(0x0008_0080),
+                    value,
+                )],
+                Source::User,
+            )
+            .unwrap();
+    }
+
+    /// Presses Control (Cmd on macOS) and `key` together.
+    fn press_ctrl(window: &AppWindow, key: char) {
+        let control = slint::SharedString::from(slint::platform::Key::Control);
+        let key = slint::SharedString::from(key.to_string());
+        for event in [
+            slint::platform::WindowEvent::KeyPressed {
+                text: control.clone(),
+            },
+            slint::platform::WindowEvent::KeyPressed { text: key.clone() },
+            slint::platform::WindowEvent::KeyReleased { text: key },
+            slint::platform::WindowEvent::KeyReleased { text: control },
+        ] {
+            window.window().dispatch_event(event);
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    const CLOSE_TITLE: &str = "Close with pending changes?";
+
+    // Story 1046: File › Close Patient (Ctrl+W) is enabled with a patient
+    // selected, on the HNC_001-shaped original and on its de-identified
+    // copy, and closes one with no pending changes at once: the tree, the
+    // selection and the status bar show what is left.
+    #[test]
+    fn close_patient_closes_a_clean_original_or_copy_at_once() {
+        let (dir, session) = hnc_open("close-patient-clean", false);
+        let window = session.window();
+        window.invoke_deidentify_requested();
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run(), "{}", window.get_deid_blocked());
+        window.invoke_deid_confirmed();
+        assert!(!window.get_deid_result_failed());
+        window.invoke_deid_cancelled();
+        session.open_paths(vec![dir.path("out")]);
+        let original = test_corpus::HNC_PATIENT_NAME.to_owned();
+        let copy = "ANON-0001".to_owned();
+        let mut patients = patient_rows(&session);
+        patients.sort();
+        assert_eq!(patients, [copy.clone(), original.clone()]);
+        let files = session.workspace().files().len();
+        assert!(!window.get_can_close(), "nothing is selected");
+        assert!(!window.get_tree_close_available());
+
+        // The copy, by Ctrl+W.
+        let row = tree_row_from(&session, 0, &copy);
+        window.invoke_tree_row_clicked(row.index);
+        assert!(window.get_can_close());
+        assert!(window.get_tree_close_available());
+        press_ctrl(window, 'w');
+        assert!(!exists(window, CLOSE_TITLE), "nothing was pending");
+        assert_eq!(patient_rows(&session), std::slice::from_ref(&original));
+        assert_eq!(session.workspace().files().len(), files / 2);
+        assert!(
+            window
+                .get_status_left()
+                .starts_with("1 patient · 1 study · "),
+            "{}",
+            window.get_status_left()
+        );
+        assert_eq!(session.selection(), Selection::None);
+        assert!(!window.get_can_close());
+
+        // The original, by the menu's callback.
+        click_tree_row(&session, &original);
+        assert!(window.get_can_close());
+        window.invoke_close_patient_requested();
+        assert!(session.workspace().files().is_empty());
+        assert!(patient_rows(&session).is_empty());
+        assert_eq!(window.get_status_left(), "No files open");
+        assert!(
+            window.window().is_visible(),
+            "closing a patient keeps the app"
+        );
+    }
+
+    // Story 1046: with pending changes in what is closing, Close asks once,
+    // counting only those; Cancel keeps every file and change, and Discard
+    // closes, dropping them, while the other patient's change stays. Save…
+    // is offered only when what is closing holds every pending change.
+    #[test]
+    fn close_with_pending_changes_asks_once_and_cancel_keeps_everything() {
+        let (dir, session) = hnc_open("close-patient-pending", true);
+        let window = session.window();
+        let ct = file_in(&session, &dir, "patient", "ct-001.dcm");
+        let plan = file_in(&session, &dir, "patient", "rtplan-1.dcm");
+        let other = file_in(&session, &dir, "second", "ct-001.dcm");
+        edit_institution(&session, ct, "CT EDIT");
+        edit_institution(&session, plan, "PLAN EDIT");
+        edit_institution(&session, other, "OTHER EDIT");
+        let files = session.workspace().files().len();
+
+        window.invoke_tree_row_clicked(0);
+        window.invoke_close_patient_requested();
+        assert!(exists(window, CLOSE_TITLE));
+        assert!(exists(window, &crate::pending::close_files_text(2, 1)));
+        assert!(
+            !exists(window, "Save…"),
+            "the second patient's edit is pending too"
+        );
+        // Cancel keeps it all.
+        prompt_button(window, "Cancel")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert!(!exists(window, CLOSE_TITLE));
+        assert_eq!(session.workspace().files().len(), files);
+        assert_eq!(session.workspace().pending().len(), 3);
+        // Escape does too.
+        window.invoke_close_patient_requested();
+        press_key(
+            window,
+            slint::SharedString::from(slint::platform::Key::Escape),
+        );
+        assert!(!exists(window, CLOSE_TITLE));
+        assert_eq!(session.workspace().files().len(), files);
+
+        // Discard closes the patient, and drops its two edits only.
+        window.invoke_close_patient_requested();
+        prompt_button(window, "Discard")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(patient_rows(&session), ["SYNTHETIC^SECOND"]);
+        assert_eq!(session.workspace().pending().len(), 1);
+        assert_eq!(session.workspace().pending_files(), HashSet::from([other]));
+        assert_eq!(window.get_pending_count(), 1);
+        assert!(window.window().is_visible());
+
+        // Closing what holds every pending change offers Save… as well.
+        window.invoke_tree_row_clicked(0);
+        window.invoke_close_patient_requested();
+        assert!(exists(window, &crate::pending::close_files_text(1, 0)));
+        assert_eq!(
+            prompt_button(window, "Save…").accessible_enabled(),
+            Some(true)
+        );
+        prompt_button(window, "Discard")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert!(session.workspace().files().is_empty());
+        assert!(session.workspace().pending().is_empty());
+        assert!(window.window().is_visible());
+    }
+
+    // Story 1046: the close prompt's Save… for Close saves, then closes
+    // the files, and the window stays.
+    #[test]
+    fn saving_from_the_close_prompt_of_close_patient_closes_the_files() {
+        let (dir, session) = hnc_open("close-patient-save", false);
+        let window = session.window();
+        let ct = file_in(&session, &dir, "patient", "ct-001.dcm");
+        edit_institution(&session, ct, "SAVED EDIT");
+        window.invoke_tree_row_clicked(0);
+        window.invoke_close_patient_requested();
+        prompt_button(window, "Save…").mock_single_click(slint::platform::PointerEventButton::Left);
+        assert!(window.get_save_open());
+        click_button(window, "Overwrite 1 file");
+        assert!(session.workspace().files().is_empty());
+        assert!(window.window().is_visible(), "the window stays");
+        let bytes = std::fs::read(dir.path("patient/ct/ct-001.dcm")).unwrap();
+        let on_disk = sigiledit_dicom::parse_bytes(&bytes, sigiledit_dicom::LoadMode::Full)
+            .expect("a whole file");
+        match &on_disk.body.get(0x0008_0080).unwrap().value {
+            sigiledit_dicom::Value::Bytes(bytes) => {
+                assert_eq!(String::from_utf8_lossy(bytes).trim_end(), "SAVED EDIT");
+            }
+            _ => panic!("a value"),
+        }
+    }
+
+    // Story 1046: with several rows selected, Close closes the topmost
+    // patients, studies and series: two series close as two, and a patient
+    // with one of its series as the patient; the rest stays open.
+    #[test]
+    fn close_acts_on_the_topmost_rows_selected() {
+        let (_dir, session) = hnc_open("close-patient-topmost", true);
+        let window = session.window();
+        let series_of = |label: &str| -> Vec<FileId> {
+            let tree = sigiledit_model::build_tree(&session.workspace());
+            tree.series()
+                .find(|series| series.label.starts_with(label))
+                .unwrap_or_else(|| panic!("a series {label:?}"))
+                .instances
+                .iter()
+                .map(|instance| instance.id)
+                .collect()
+        };
+        let ct_label = format!("{} · 6 instances", test_corpus::HNC_CT_DESCRIPTION);
+        let ct = tree_row_from(&session, 0, &ct_label);
+        let ct_files = series_of(test_corpus::HNC_CT_DESCRIPTION);
+        let rows: Vec<crate::ui::PatientTreeRow> = window.get_tree_rows().iter().collect();
+        let other_series = rows
+            .iter()
+            .find(|row| row.kind == crate::ui::TreeRowKind::Series && row.index != ct.index)
+            .unwrap()
+            .clone();
+        let before = session.workspace().files().len();
+
+        // Two series, and a file inside the first: the two series close.
+        window.invoke_tree_row_clicked(ct.index);
+        window.invoke_tree_row_ctrl_clicked(other_series.index);
+        window.invoke_tree_row_ctrl_clicked(ct.index + 1);
+        let closing = session.inner.tree.borrow().files_to_close();
+        assert!(closing.starts_with(&ct_files), "{closing:?}");
+        assert!(closing.len() > ct_files.len());
+        window.invoke_tree_close(ct.index);
+        let after = session.workspace().files().len();
+        assert_eq!(after, before - closing.len());
+        assert!(
+            ct_files
+                .iter()
+                .all(|id| session.workspace().get(*id).is_none())
+        );
+        assert_eq!(patient_rows(&session).len(), 2, "both patients stay");
+
+        // The HNC patient with one of its series left: the patient closes.
+        window.invoke_tree_row_clicked(0);
+        let series = tree_row_from(&session, 0, &other_series_label(&session));
+        window.invoke_tree_row_ctrl_clicked(series.index);
+        window.invoke_tree_close(0);
+        assert_eq!(patient_rows(&session), ["SYNTHETIC^SECOND"]);
+
+        // A file alone is not closed: Close is not available.
+        let file = window
+            .get_tree_rows()
+            .iter()
+            .find(|row| row.kind == crate::ui::TreeRowKind::Instance)
+            .unwrap();
+        window.invoke_tree_row_clicked(file.index);
+        assert!(!window.get_can_close());
+        assert!(!window.get_tree_close_available());
+        let left = session.workspace().files().len();
+        window.invoke_close_patient_requested();
+        assert_eq!(session.workspace().files().len(), left);
+    }
+
+    /// The label of the first series row of the first patient.
+    fn other_series_label(session: &Session) -> String {
+        session
+            .window()
+            .get_tree_rows()
+            .iter()
+            .find(|row| row.kind == crate::ui::TreeRowKind::Series)
+            .unwrap()
+            .label
+            .to_string()
+    }
+
+    // Story 1046: File › Exit quits at once with nothing pending in any
+    // patient; with a change pending it asks first, as closing the window
+    // does, and Cancel keeps the window and the change.
+    #[test]
+    fn exit_quits_and_asks_first_with_pending_changes() {
+        let (_dir, session) = hnc_open("exit-clean", false);
+        window_is_shown(&session);
+        session.window().invoke_exit_requested();
+        assert!(!session.window().window().is_visible());
+
+        let (dir, session) = hnc_open("exit-pending", true);
+        let window = session.window();
+        let other = file_in(&session, &dir, "second", "ct-001.dcm");
+        edit_institution(&session, other, "OTHER EDIT");
+        window_is_shown(&session);
+        window.invoke_exit_requested();
+        assert!(exists(window, "Close SigilEdit with pending changes?"));
+        assert!(exists(window, &crate::pending::close_text(1)));
+        prompt_button(window, "Cancel")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert!(window.window().is_visible());
+        assert_eq!(session.workspace().pending().len(), 1);
+        // A Close prompt cancelled before does not turn Exit's Discard into
+        // a Close.
+        window.invoke_tree_row_clicked(0);
+        window.invoke_close_patient_requested();
+        assert!(!exists(window, CLOSE_TITLE), "the HNC patient is clean");
+        window.invoke_tree_row_clicked(0);
+        window.invoke_close_patient_requested();
+        assert!(exists(window, CLOSE_TITLE));
+        prompt_button(window, "Cancel")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        window.invoke_exit_requested();
+        prompt_button(window, "Discard")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        assert!(!window.window().is_visible());
+        assert!(session.workspace().pending().is_empty());
+    }
+
+    /// Shows `session`'s window, as a running app's is.
+    fn window_is_shown(session: &Session) {
+        session.window().show().unwrap();
+        assert!(session.window().window().is_visible());
+    }
+
+    /// The `Glow` elements on screen, with their opacity now.
+    fn glows(window: &AppWindow) -> Vec<f32> {
+        i_slint_backend_testing::ElementHandle::find_by_element_type_name(window, "Glow")
+            .map(|glow| glow.computed_opacity())
+            .collect()
+    }
+
+    // Story 1046: a small confirmation, such as Discard pending changes,
+    // has the accent glow, which pulses slowly; with reduced motion it
+    // stays lit. The large dialogs, Save changes and De-identify, and the
+    // Compliance view, where the profiles are chosen, have none.
+    #[test]
+    fn small_confirmations_glow_and_large_dialogs_do_not() {
+        let (_dir, session) = edited("confirm-glow");
+        let window = session.window();
+        // The session starts with the machine's own setting, which is
+        // reduced on a Windows agent with animations off: pin it.
+        window.global::<crate::ui::Motion>().set_reduced(false);
+        assert!(glows(window).is_empty(), "no dialog is open");
+        crate::test_support::find(window, "Discard")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
+        assert!(exists(window, "Discard pending changes?"));
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+            slint::platform::update_timers_and_animations();
+            let now = glows(window);
+            assert_eq!(now.len(), 1, "one glow, the card's");
+            seen.push(now[0]);
+        }
+        let (low, high) = seen
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        assert!(low >= 0.34 && high <= 1.0, "{seen:?}");
+        assert!(high - low > 0.3, "it pulses over 2.4 s: {seen:?}");
+
+        // Reduced motion: lit, and still.
+        window.global::<crate::ui::Motion>().set_reduced(true);
+        for _ in 0..4 {
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));
+            slint::platform::update_timers_and_animations();
+            assert_eq!(glows(window), [1.0]);
+        }
+        press_key(
+            window,
+            slint::SharedString::from(slint::platform::Key::Escape),
+        );
+        assert!(!exists(window, "Discard pending changes?"));
+        window.global::<crate::ui::Motion>().set_reduced(false);
+
+        // The close prompt is one of the small ones too.
+        window.invoke_exit_requested();
+        assert!(exists(window, "Close SigilEdit with pending changes?"));
+        assert_eq!(glows(window).len(), 1);
+        prompt_button(window, "Cancel")
+            .mock_single_click(slint::platform::PointerEventButton::Left);
+
+        // The large dialogs have none.
+        assert!(session.open_save_dialog());
+        assert!(window.get_save_open());
+        assert!(glows(window).is_empty(), "Save changes");
+        click_button(window, "Cancel");
+        window.invoke_deidentify_requested();
+        assert!(window.get_deid_open());
+        assert!(glows(window).is_empty(), "De-identify");
+        window.invoke_deid_cancelled();
+        window.invoke_open_compliance();
+        assert_eq!(window.get_main_view(), crate::ui::MainView::Compliance);
+        assert!(glows(window).is_empty(), "Compliance");
+    }
+
     // Story rules (1.12, 1.13): the dialog fits the 1024 × 700 window in
     // both themes, its buttons in view.
     #[test]
@@ -11815,6 +12571,198 @@ mod tests {
             assert!(window.get_save_copies_mode());
             click_button(window, "Cancel");
         }
+    }
+
+    /// The `.dcm` files under `dir`, at any depth.
+    fn dcm_files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "dcm") {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    // Story 1044: File › Write Copies… with files selected in the patient
+    // tree writes copies of those only, on the HNC_001-shaped patient and
+    // another; the edits of the files outside the selection stay pending,
+    // and so do the rest, so none is lost.
+    #[test]
+    fn write_copies_writes_only_the_files_selected() {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = crate::test_support::SessionDir::with_files(
+            "copies-of-selection",
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        test_corpus::write_files(
+            test_corpus::patient_session(
+                51,
+                &test_corpus::SessionSpec::SMALL,
+                &test_corpus::SECOND_PATIENT,
+            ),
+            &dir.path("second"),
+        )
+        .unwrap();
+        let picker = Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..Default::default()
+        });
+        std::fs::create_dir_all(dir.path("out")).unwrap();
+        let session = open_session(picker.clone());
+        session.open_paths(vec![dir.path("patient"), dir.path("second")]);
+        let window = session.window();
+        let id = |folder: &str, name: &str| {
+            let path = dir.path(&format!("{folder}/{name}"));
+            session
+                .workspace()
+                .files()
+                .iter()
+                .find(|f| f.location == Location::Disk(path.clone()))
+                .unwrap()
+                .id
+        };
+        let (plan, dose, other) = (
+            id("patient", "rt/rtplan-1.dcm"),
+            id("patient", "rt/rtdose-1.dcm"),
+            id("second", "rt/rtplan-01.dcm"),
+        );
+        for file in [plan, dose, other] {
+            session
+                .apply(
+                    CommandKind::SetValue,
+                    vec![Edit::set_value(
+                        file,
+                        sigiledit_dicom::ElementPath::top(0x0008_0080),
+                        "SELECTED",
+                    )],
+                    Source::User,
+                )
+                .unwrap();
+        }
+        let row = |file: FileId| {
+            let label = session.workspace().get(file).unwrap().location.file_name();
+            let skip = if file == other {
+                window
+                    .get_tree_rows()
+                    .iter()
+                    .position(|r| r.label == "SYNTHETIC^SECOND")
+                    .unwrap()
+            } else {
+                0
+            };
+            window
+                .get_tree_rows()
+                .iter()
+                .skip(skip)
+                .find(|r| r.label == label)
+                .unwrap()
+                .index
+        };
+
+        // Two of the three edited files, of one patient.
+        window.invoke_tree_row_clicked(row(plan));
+        window.invoke_tree_row_ctrl_clicked(row(dose));
+        assert!(session.open_copies_dialog());
+        click_button(window, "Choose…");
+        // The dialog says the copies take the selection only, counts what
+        // it writes, and that the other edits stay pending.
+        assert_eq!(
+            window.get_save_summary(),
+            "2 edits · 2 tags · 2 of 3 edited files · 1 patient"
+        );
+        assert_eq!(
+            window.get_save_copies_note(),
+            "Copies of the selection: 2 of 3 edited files. The other 1 keeps its edits pending."
+        );
+        assert_eq!(
+            window.get_save_undo_note(),
+            crate::save_dialog::UNDO_NOTE_SELECTION
+        );
+        assert_eq!(window.get_save_primary_text(), "Write 2 copies");
+        // In place saves every file, and says so.
+        window.invoke_save_mode_chosen(false);
+        assert_eq!(
+            window.get_save_summary(),
+            "3 edits · 3 tags · 3 files · 2 patients"
+        );
+        assert_eq!(window.get_save_copies_note(), "");
+        assert_eq!(
+            window.get_save_undo_note(),
+            crate::save_dialog::UNDO_NOTE_IN_PLACE
+        );
+        window.invoke_save_mode_chosen(true);
+        assert_eq!(
+            window.get_save_undo_note(),
+            crate::save_dialog::UNDO_NOTE_SELECTION
+        );
+        click_button(window, "Write 2 copies");
+        assert!(
+            !window.get_save_open(),
+            "the dialog closes: {}",
+            window.get_save_error()
+        );
+        assert_eq!(dcm_files_under(&dir.path("out")).len(), 2);
+        assert_eq!(session.workspace().pending().len(), 3, "nothing is lost");
+
+        // One file of each patient.
+        let _ = std::fs::remove_dir_all(dir.path("out"));
+        std::fs::create_dir_all(dir.path("out")).unwrap();
+        window.invoke_tree_row_clicked(row(plan));
+        window.invoke_tree_row_ctrl_clicked(row(other));
+        assert_eq!(session.selected_files(), [plan, other]);
+        assert!(session.open_copies_dialog());
+        click_button(window, "Choose…");
+        click_button(window, "Write 2 copies");
+        let written = dcm_files_under(&dir.path("out"));
+        assert_eq!(written.len(), 2);
+        let ids: BTreeSet<String> = written
+            .iter()
+            .map(|path| {
+                let file = sigiledit_dicom::parse_bytes(
+                    &std::fs::read(path).unwrap(),
+                    sigiledit_dicom::LoadMode::Full,
+                )
+                .unwrap();
+                sigiledit_model::text::string(
+                    &file.body,
+                    0x0010_0020,
+                    &sigiledit_standard::SpecificCharacterSet::default(),
+                )
+                .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                test_corpus::HNC_PATIENT_ID.to_owned(),
+                test_corpus::SECOND_PATIENT.id.unwrap().to_owned()
+            ]
+            .into_iter()
+            .collect()
+        );
+
+        // Every edited file selected: the edits are dropped, as after any
+        // write of copies.
+        let _ = std::fs::remove_dir_all(dir.path("out"));
+        std::fs::create_dir_all(dir.path("out")).unwrap();
+        window.invoke_tree_row_ctrl_clicked(row(dose));
+        assert!(session.open_copies_dialog());
+        click_button(window, "Choose…");
+        click_button(window, "Write 3 copies");
+        assert_eq!(dcm_files_under(&dir.path("out")).len(), 3);
+        assert!(session.workspace().pending().is_empty());
     }
 
     /// The *Interrupted save* dialog's OK.
@@ -12136,6 +13084,7 @@ mod tests {
     fn rtstruct_shown(test: &str) -> (SessionDir, Session, FileId) {
         let dir = SessionDir::new(test);
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         click_tree_row(&session, "rtstruct-01.dcm");
         let file = session.shown_file().expect("the structure set is shown");
@@ -12316,6 +13265,7 @@ mod tests {
         let dir = SessionDir::new("structure-view-fit");
         for theme in [crate::ui::ThemeChoice::Dark, crate::ui::ThemeChoice::Light] {
             let session = open_session(Rc::default());
+            crate::test_support::unfold_inspector(&session);
             session.window().invoke_choose_theme(theme);
             session.open_paths(vec![dir.path("patient")]);
             click_tree_row(&session, "rtstruct-01.dcm");
@@ -12332,7 +13282,7 @@ mod tests {
                 assert!(
                     at.x >= 0.0
                         && at.y >= 0.0
-                        && at.x + size.width <= 1024.5
+                        && at.x + size.width <= crate::test_support::INSPECTOR_WINDOW_WIDTH + 0.5
                         && at.y + size.height <= 700.5,
                     "{theme:?}: {label} at {at:?}, {size:?}"
                 );
@@ -12353,6 +13303,7 @@ mod tests {
     fn rtplan_shown(test: &str) -> (SessionDir, Session, FileId) {
         let dir = SessionDir::new(test);
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         click_tree_row(&session, "rtplan-01.dcm");
         let file = session.shown_file().expect("the plan is shown");
@@ -12571,6 +13522,7 @@ mod tests {
             test_corpus::plans_session(test_corpus::DEFAULT_SEED),
         );
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         let window = session.window();
         let is_angle = |label: &str| {
@@ -12650,6 +13602,7 @@ mod tests {
         );
         for theme in [crate::ui::ThemeChoice::Dark, crate::ui::ThemeChoice::Light] {
             let session = open_session(Rc::default());
+            crate::test_support::unfold_inspector(&session);
             session.window().invoke_choose_theme(theme);
             session.open_paths(vec![dir.path("patient")]);
             click_tree_row(&session, "photon.dcm");
@@ -12679,7 +13632,7 @@ mod tests {
                 assert!(
                     at.x >= 0.0
                         && at.y >= 0.0
-                        && at.x + size.width <= 1024.5
+                        && at.x + size.width <= crate::test_support::INSPECTOR_WINDOW_WIDTH + 0.5
                         && at.y + size.height <= 700.5,
                     "{theme:?}: {:?} at {at:?}, {size:?}",
                     element.accessible_label()
@@ -12712,10 +13665,77 @@ mod tests {
         }
     }
 
+    /// What the tag header's instance stepper reads.
+    fn instance_text(session: &Session) -> (i32, i32) {
+        let window = session.window();
+        (
+            window.get_tag_instance_index(),
+            window.get_tag_instance_count(),
+        )
+    }
+
+    // Bug 1035: the tag header reads *Instance N of M*, the shown file's
+    // place in its series and the series' count: 1 of 1 for an RT Plan,
+    // Structure Set or Dose alone in its series, N of 176 in the CT of the
+    // HNC_001-shaped patient, and 0 of 0 with nothing shown.
+    #[test]
+    fn the_tag_header_counts_the_instances_of_the_series() {
+        let spec = test_corpus::HncSpec {
+            image_size: 16,
+            structures: 2,
+            ..test_corpus::HncSpec::FULL
+        };
+        let dir = SessionDir::with_files(
+            "instance-count",
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let session = open_session(Rc::default());
+        // Wide enough for the header to show the stepper rather than its
+        // overflow menu.
+        session
+            .window()
+            .window()
+            .set_size(slint::LogicalSize::new(1440.0, 900.0));
+        session.open_paths(vec![dir.path("patient")]);
+        assert_eq!(instance_text(&session), (0, 0));
+        for name in ["rtplan-1.dcm", "rtstruct.dcm", "rtdose-1.dcm"] {
+            click_tree_row(&session, name);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(instance_text(&session), (1, 1), "{name}");
+            assert!(exists(session.window(), "Instance 1 of 1"), "{name}");
+        }
+        click_tree_row(&session, test_corpus::HNC_CT_DESCRIPTION);
+        assert_eq!(instance_text(&session), (1, 176));
+        // Stepping and the varying-tags filter are not built, so their
+        // controls stay disabled even with 176 instances, and say why.
+        for label in ["Previous instance", "Next instance", "Varying tags only"] {
+            let control = crate::test_support::find(session.window(), label);
+            assert_eq!(control.accessible_enabled(), Some(false), "{label}");
+            assert_eq!(
+                control.accessible_description().as_deref(),
+                Some("Not built yet"),
+                "{label}"
+            );
+        }
+        let tree = session.inner.tree.borrow();
+        let ct = tree
+            .tree()
+            .series()
+            .find(|series| series.instances.len() == 176)
+            .expect("the CT series");
+        for at in [0, 41, 175] {
+            assert_eq!(
+                tree.instance_position(ct.instances[at].id),
+                Some((at + 1, 176))
+            );
+        }
+    }
+
     /// The small session, opened, with its first RT Dose shown.
     fn rtdose_shown(test: &str) -> (SessionDir, Session, FileId) {
         let dir = SessionDir::new(test);
         let session = open_session(Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         click_tree_row(&session, "rtdose-01.dcm");
         let file = session.shown_file().expect("the dose is shown");
@@ -12886,6 +13906,7 @@ mod tests {
         let dir = SessionDir::new("dose-view-fit");
         for theme in [crate::ui::ThemeChoice::Dark, crate::ui::ThemeChoice::Light] {
             let session = open_session(Rc::default());
+            crate::test_support::unfold_inspector(&session);
             session.window().invoke_choose_theme(theme);
             session.open_paths(vec![dir.path("patient")]);
             click_tree_row(&session, "rtdose-01.dcm");
@@ -12898,7 +13919,7 @@ mod tests {
                 assert!(
                     at.x >= 0.0
                         && at.y >= 0.0
-                        && at.x + size.width <= 1024.5
+                        && at.x + size.width <= crate::test_support::INSPECTOR_WINDOW_WIDTH + 0.5
                         && at.y + size.height <= 700.5,
                     "{theme:?}: {label} at {at:?}, {size:?}"
                 );

@@ -37,10 +37,17 @@ pub const MIN_INSPECTOR_WIDTH: f32 = 260.0;
 /// At this tag-header width or less, the optional header controls move into
 /// the » overflow menu.
 pub const HEADER_OVERFLOW_WIDTH: f32 = 760.0;
-/// The height of the top row (menus, search and status).
-pub const TOP_ROW_HEIGHT: f32 = 32.0;
-/// The height of the view row (view tabs and checks).
-pub const VIEW_ROW_HEIGHT: f32 = 48.0;
+/// The height of the view tab row under the menu bar, which every view
+/// shares: the view tabs, the *Search tags* field and the moon/sun switch
+/// (`ui/view-tab-row.slint`). One row since bug 1035, which merged the
+/// 32 px top row and the 48 px view row.
+pub const TAB_ROW_HEIGHT: f32 = 40.0;
+/// At this window width or less the inspector is drawn as its rail, open
+/// or not (Minimum window page): at the minimum window the right-hand
+/// panel folds. The user's choice is kept, so a wider window brings the
+/// open inspector back. Its rail's expand button still opens it, for the
+/// session only ([`fit_with_fold`]).
+pub const INSPECTOR_FOLD_WIDTH: f32 = MIN_WINDOW_WIDTH;
 
 /// One of the two side panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +142,9 @@ pub fn drag_width(
 
 /// The widths to draw the panels at in a window `window_width` wide.
 ///
-/// A collapsed panel is drawn as its rail. An open panel is drawn at its
+/// A collapsed panel is drawn as its rail, and so is the inspector in a
+/// window [`INSPECTOR_FOLD_WIDTH`] wide or less ([`inspector_folded`]). An
+/// open panel is drawn at its
 /// preferred width, at least its minimum. When that leaves the tag panel less
 /// than its minimum, the inspector gives way first and then the patient
 /// panel, each down to its own minimum. `prefs` is not changed, so a wider
@@ -144,6 +153,14 @@ pub fn drag_width(
 /// The three widths and the splitters add up to the window width, so the
 /// panels always fit side by side in one row.
 pub fn fit(window_width: f32, prefs: &PanelPrefs) -> PanelWidths {
+    fit_with_fold(window_width, prefs, inspector_folded(window_width))
+}
+
+/// [`fit`], with whether the inspector is folded given by the caller rather
+/// than by the window width: the window passes `false` at the minimum
+/// width once the user opened the folded inspector from its rail, a choice
+/// that lasts only while the window stays that narrow and is never saved.
+pub fn fit_with_fold(window_width: f32, prefs: &PanelPrefs, fold_inspector: bool) -> PanelWidths {
     let open_width = |side: Side, width: f32| {
         if width.is_finite() {
             width.max(side.min_width())
@@ -156,7 +173,8 @@ pub fn fit(window_width: f32, prefs: &PanelPrefs) -> PanelWidths {
     } else {
         open_width(Side::Patient, prefs.patient_width)
     };
-    let mut inspector = if prefs.inspector_collapsed {
+    let inspector_rail = prefs.inspector_collapsed || fold_inspector;
+    let mut inspector = if inspector_rail {
         RAIL_WIDTH
     } else {
         open_width(Side::Inspector, prefs.inspector_width)
@@ -164,7 +182,7 @@ pub fn fit(window_width: f32, prefs: &PanelPrefs) -> PanelWidths {
 
     let mut shortfall =
         MIN_TAG_PANEL_WIDTH - (window_width - SPLITTERS_WIDTH - patient - inspector);
-    if shortfall > 0.0 && !prefs.inspector_collapsed {
+    if shortfall > 0.0 && !inspector_rail {
         let give = shortfall.min(inspector - MIN_INSPECTOR_WIDTH).max(0.0);
         inspector -= give;
         shortfall -= give;
@@ -180,6 +198,13 @@ pub fn fit(window_width: f32, prefs: &PanelPrefs) -> PanelWidths {
         tag,
         inspector,
     }
+}
+
+/// Whether the inspector folds to its rail in a window `window_width` wide,
+/// whether or not the user collapsed it: at [`INSPECTOR_FOLD_WIDTH`] or
+/// less.
+pub fn inspector_folded(window_width: f32) -> bool {
+    window_width <= INSPECTOR_FOLD_WIDTH
 }
 
 /// Whether a tag header `header_width` wide moves its optional controls into
@@ -207,13 +232,43 @@ mod tests {
         }
     }
 
+    // At the minimum window the open inspector folds to its rail (bug
+    // 1035): 1024 − 8 − 268 − 36 leaves 712 for tags.
     #[test]
-    fn minimum_window_with_both_panels_open_leaves_408_for_tags() {
+    fn minimum_window_folds_the_open_inspector_and_leaves_712_for_tags() {
         let widths = fit(MIN_WINDOW_WIDTH, &PanelPrefs::default());
         assert_eq!(widths.patient, 268.0);
-        assert_eq!(widths.inspector, 340.0);
+        assert_eq!(widths.inspector, RAIL_WIDTH);
+        assert_eq!(widths.tag, 712.0);
+        assert!(inspector_folded(MIN_WINDOW_WIDTH));
+    }
+
+    // One pixel wider, the open inspector is back at its preferred width:
+    // folding never changed the preference.
+    #[test]
+    fn a_wider_window_brings_the_open_inspector_back() {
+        let prefs = PanelPrefs::default();
+        let widths = fit(MIN_WINDOW_WIDTH + 1.0, &prefs);
+        assert!(!inspector_folded(MIN_WINDOW_WIDTH + 1.0));
+        assert_eq!(widths.inspector, DEFAULT_INSPECTOR_WIDTH);
+        assert_eq!(widths.tag, 1025.0 - 8.0 - 268.0 - 340.0);
+        let widths = fit(1100.0, &prefs);
+        assert_eq!(widths.inspector, DEFAULT_INSPECTOR_WIDTH);
+        assert_eq!(prefs, PanelPrefs::default());
+    }
+
+    // Opened from its rail at the minimum window, the inspector is back at
+    // its preferred width, as before the fold: 1024 − 8 − 268 − 340 leaves
+    // 408 for tags.
+    #[test]
+    fn an_unfolded_inspector_at_the_minimum_window_leaves_408_for_tags() {
+        let widths = fit_with_fold(MIN_WINDOW_WIDTH, &PanelPrefs::default(), false);
+        assert_eq!(widths.patient, 268.0);
+        assert_eq!(widths.inspector, DEFAULT_INSPECTOR_WIDTH);
         assert_eq!(widths.tag, 408.0);
-        assert!(widths.tag >= MIN_TAG_PANEL_WIDTH);
+        // A collapsed inspector stays a rail, folded or not.
+        let widths = fit_with_fold(MIN_WINDOW_WIDTH, &prefs(268.0, false, 340.0, true), false);
+        assert_eq!(widths.inspector, RAIL_WIDTH);
     }
 
     #[test]
@@ -300,18 +355,28 @@ mod tests {
 
     #[test]
     fn fit_shrinks_the_inspector_before_the_patient_panel() {
-        // 1024 − 8 − 360 = 656 for the side panels; 300 + 500 is 144 too much.
-        let widths = fit(1024.0, &prefs(300.0, false, 500.0, false));
+        // 1100 − 8 − 360 = 732 for the side panels; 300 + 500 is 68 too much.
+        let widths = fit(1100.0, &prefs(300.0, false, 500.0, false));
         assert_eq!(widths.patient, 300.0);
-        assert_eq!(widths.inspector, 356.0);
+        assert_eq!(widths.inspector, 432.0);
         assert_eq!(widths.tag, MIN_TAG_PANEL_WIDTH);
     }
 
     #[test]
     fn fit_shrinks_the_patient_panel_once_the_inspector_is_at_its_minimum() {
-        let widths = fit(1024.0, &prefs(600.0, false, 600.0, false));
+        let widths = fit(1100.0, &prefs(600.0, false, 600.0, false));
         assert_eq!(widths.inspector, MIN_INSPECTOR_WIDTH);
-        assert_eq!(widths.patient, 1024.0 - 8.0 - 360.0 - MIN_INSPECTOR_WIDTH);
+        assert_eq!(widths.patient, 1100.0 - 8.0 - 360.0 - MIN_INSPECTOR_WIDTH);
+        assert_eq!(widths.tag, MIN_TAG_PANEL_WIDTH);
+    }
+
+    // Folded at the minimum window, the inspector leaves the patient panel
+    // its whole preferred width where it can.
+    #[test]
+    fn at_the_minimum_window_only_the_patient_panel_gives_way() {
+        let widths = fit(MIN_WINDOW_WIDTH, &prefs(700.0, false, 600.0, false));
+        assert_eq!(widths.inspector, RAIL_WIDTH);
+        assert_eq!(widths.patient, 1024.0 - 8.0 - 360.0 - RAIL_WIDTH);
         assert_eq!(widths.tag, MIN_TAG_PANEL_WIDTH);
     }
 
@@ -372,6 +437,9 @@ mod tests {
                             );
                             assert!(w.patient >= 0.0 && w.inspector >= 0.0, "{p:?} at {window}");
                             assert!(w.tag >= MIN_TAG_PANEL_WIDTH, "{p:?} at {window}");
+                            if window <= INSPECTOR_FOLD_WIDTH {
+                                assert_eq!(w.inspector, RAIL_WIDTH, "{p:?} at {window}");
+                            }
                         }
                     }
                 }

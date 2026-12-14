@@ -428,7 +428,7 @@ export component DryRunColumn inherits Rectangle {
 // later story. Drawn from `Tokens` only, so both themes work.
 //
 // Rust works out everything shown (`src/save_dialog.rs`). Nothing is
-// written until the primary button; *Cancel*, ✕ and Esc write nothing.
+// written until the primary button; *Cancel*, × and Esc write nothing.
 export component SaveDialog inherits Rectangle {
     // *3 edits · 267 tags · 90 files · 1 patient*.
     in property <string> summary;
@@ -610,7 +610,7 @@ export component SaveDialog inherits Rectangle {
                 }
 
                 Text {
-                    text: "✕";
+                    text: "×";
                     color: Tokens.muted;
                     horizontal-alignment: center;
                     vertical-alignment: center;

@@ -131,6 +131,14 @@ fn find_in(window: &AppWindow, within: &str, label: &str) -> ElementHandle {
         .unwrap_or_else(|| panic!("{within} holds no element labelled {label:?}"))
 }
 
+/// The view tab titled `title`, in the window's one view tab row (bug
+/// 1035).
+fn view_tab(window: &AppWindow, title: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(window, title)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Tab))
+        .unwrap_or_else(|| panic!("the {title} tab"))
+}
+
 /// A click on `element`.
 fn click(element: &ElementHandle) {
     element.mock_single_click(PointerEventButton::Left);
@@ -296,15 +304,22 @@ fn e2e_beams_eye_view_opens_from_a_beam_and_steps_with_its_control_points() {
     find(window, "Jaw X \u{2212}50.0 / 50.0");
     find(window, "Jaw Y \u{2212}60.0 / 60.0");
     find(window, "Open leaves 4 of 4 pairs");
-    // ...the structure and the jaws in the legend...
+    // ...the structure, with its checkbox, and the jaws in the legend...
     let legend: Vec<String> = view
         .legend
         .iter()
         .map(|entry| entry.label.to_string())
         .collect();
-    assert_eq!(legend.len(), 2, "{legend:?}");
-    assert_eq!(legend[1], "Jaws");
-    find_in(window, "Legend", &legend[0]);
+    assert_eq!(legend, ["Jaws"]);
+    find_in(window, "Legend", "Jaws");
+    let structures: Vec<String> = view
+        .legend_structures
+        .iter()
+        .map(|entry| entry.label.to_string())
+        .collect();
+    assert_eq!(structures.len(), 1, "{structures:?}");
+    find_in(window, "Legend", &format!("Legend {}", structures[0]));
+    find_in(window, "Legend", &format!("Legend {} show", structures[0]));
     // ...and the picture: on black, the leaves, the dashed jaws, the
     // crosshair with its ticks, and the structure in its colour.
     let (width, first) = picture(&view);
@@ -341,8 +356,11 @@ fn e2e_beams_eye_view_opens_from_a_beam_and_steps_with_its_control_points() {
     assert_eq!(selected_item(window), "Item 2 of (300A,0111)");
 
     // It opens from the RTPLAN view: the arc's BEV button, at its first
-    // control point.
-    click(&find_in(window, "Beam's-eye view", "Tag tree"));
+    // control point. The RTPLAN view is in the inspector, which folds to
+    // its rail at the minimum window (bug 1035): one pixel wider shows it.
+    // The Tag tree tab is in the window's one view tab row.
+    slint::ComponentHandle::window(window).set_size(LogicalSize::new(1025.0, 700.0));
+    click(&view_tab(window, "Tag tree"));
     assert_eq!(window.get_main_view(), MainView::Tags);
     // The list shows the control point selected: scrolled up to the beams.
     let list = find(window, "Plan view");
@@ -383,7 +401,7 @@ fn e2e_beams_eye_view_opens_from_a_beam_and_steps_with_its_control_points() {
 
     // And from a beam in the 3D view: step to the last control point in
     // the Graphics tab, then its Plan section's Beam's-eye view.
-    click(&find_in(window, "Beam's-eye view", "Graphics"));
+    click(&view_tab(window, "Graphics"));
     assert_eq!(window.get_main_view(), MainView::Graphics);
     for _ in 0..count_points {
         window.invoke_graphics_control_point_step(true);

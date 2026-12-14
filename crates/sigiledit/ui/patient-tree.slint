@@ -131,71 +131,162 @@ component IssuesPill inherits Rectangle {
 // One row (Workspace page, Patient panel): 28 px high, indented 16 px per
 // level, `accentbg` when selected. A series row has a caret in the indent
 // before its dot. Long labels end in an ellipsis. A click with Ctrl, or Cmd
-// on macOS, raises `ctrl-clicked` in place of `clicked`.
+// on macOS, raises `ctrl-clicked`, and with Shift `shift-clicked`, in place
+// of `clicked`.
 component TreeRow inherits Rectangle {
     in property <PatientTreeRow> data;
+    // The context menu's items (story 1044): whether Close can be chosen
+    // (story 1046 provides it), De-identify… (not on the web), Compare…
+    // (exactly two files selected, and story 1047 provides it), and whether
+    // Show in folder is offered (the desktop only).
+    in property <bool> can-close;
+    in property <bool> can-deidentify;
+    in property <bool> can-compare;
+    in property <bool> can-show-in-folder;
 
     callback clicked();
     callback ctrl-clicked();
+    callback shift-clicked();
     callback caret-clicked();
-    // Whether Ctrl or Cmd was held when the pointer went down.
+    // Whether Ctrl or Cmd, and Shift, were held when the pointer went down.
     property <bool> ctrl-held: false;
+    property <bool> shift-held: false;
     // The pointer moved onto or off the group's warning pill.
     callback warning-hovered(bool);
     // The pointer moved onto or off the series' compliance pill.
     callback issues-hovered(bool);
+    // The context menu is about to open on the row: Rust selects the row
+    // first when it is not in the selection.
+    callback context-opened();
     // The context menu's *Bulk Edit Patient…*, *Study…* or *Series…*.
     callback bulk-edit-clicked();
     // The context menu's *Regenerate UIDs…* (6.1).
     callback regenerate-clicked();
+    // The context menu's *Close*, *De-identify…*, *Check compliance…*,
+    // *Compare…* and *Show in folder* (story 1044).
+    callback close-clicked();
+    callback deidentify-clicked();
+    callback check-compliance-clicked();
+    callback compare-clicked();
+    callback show-in-folder-clicked();
 
     height: 28px;
     background: root.data.selected ? Tokens.accentbg : transparent;
     accessible-role: list-item;
     accessible-label: root.data.accessible;
     accessible-description: root.data.issues-tooltip;
-    accessible-item-selectable: root.data.kind == TreeRowKind.series || root.data.kind == TreeRowKind.instance;
+    accessible-item-selectable: root.data.kind != TreeRowKind.group;
     accessible-item-selected: root.data.selected;
     accessible-action-default => {
         root.clicked();
     }
 
-    // Right-click on a patient, study or series: bulk edit on its files
-    // (4.4), or regenerate its UIDs (6.1). The *(no Patient ID)* group is not a patient, and an instance
-    // is bulk-edited through the selection, so neither has the menu.
-    ContextMenuArea {
-        enabled: root.data.kind == TreeRowKind.patient || root.data.kind == TreeRowKind.study
-            || root.data.kind == TreeRowKind.series;
+    // Right-click on a patient, study, series or file (story 1044): the
+    // row is selected first when it is outside the selection, then the menu
+    // opens and acts on the selection. Bulk edit (4.4), Regenerate UIDs
+    // (6.1) and Close are for a patient, study or series; a file is
+    // bulk-edited through the selection. The *(no Patient ID)* group is
+    // not a patient and has no menu. The menu is opened by the touch area
+    // below, not by a right-click on the area itself, so the row can be
+    // selected before it shows, and from the keyboard by the focus scope
+    // round it.
+    menu-area := ContextMenuArea {
+        enabled: false;
 
         Menu {
-            MenuItem {
+            if root.data.kind != TreeRowKind.instance: MenuItem {
                 title: root.data.kind == TreeRowKind.patient ? "Bulk Edit Patient…"
                     : root.data.kind == TreeRowKind.study ? "Bulk Edit Study…" : "Bulk Edit Series…";
                 activated => {
                     root.bulk-edit-clicked();
                 }
             }
-            MenuItem {
+            if root.data.kind != TreeRowKind.instance: MenuItem {
                 title: "Regenerate UIDs…";
                 activated => {
                     root.regenerate-clicked();
                 }
             }
-        }
-
-        TouchArea {
-            // Slint reports Cmd as `meta` on macOS and Ctrl as `control`
-            // everywhere: either adds to the selection.
-            pointer-event(event) => {
-                if event.kind == PointerEventKind.down {
-                    root.ctrl-held = event.modifiers.control || event.modifiers.meta;
+            if root.data.kind != TreeRowKind.instance: MenuSeparator { }
+            if root.data.kind != TreeRowKind.instance: MenuItem {
+                title: "Close";
+                enabled: root.can-close;
+                activated => {
+                    root.close-clicked();
                 }
             }
-            clicked => {
-                if root.ctrl-held {
-                    root.ctrl-clicked();
-                } else {
-                    root.clicked();
+            MenuItem {
+                title: "De-identify…";
+                enabled: root.can-deidentify;
+                activated => {
+                    root.deidentify-clicked();
+                }
+            }
+            MenuItem {
+                title: "Check compliance…";
+                activated => {
+                    root.check-compliance-clicked();
+                }
+            }
+            MenuItem {
+                title: "Compare…";
+                enabled: root.can-compare;
+                activated => {
+                    root.compare-clicked();
+                }
+            }
+            if root.can-show-in-folder: MenuItem {
+                title: "Show in folder";
+                activated => {
+                    root.show-in-folder-clicked();
+                }
+            }
+        }
+
+        // The keyboard's way to the menu: the row clicked last has the
+        // focus, and the Menu key or Shift+F10 opens its menu below its
+        // label, the row selected first as for a right-click. The area
+        // above has Slint's own handling of those keys, but it is disabled,
+        // and a key reaches only the focused element and those it is in.
+        // The rows are not Tab stops: the tree has no keyboard navigation
+        // of its own.
+        keys := FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => {
+                if root.data.kind != TreeRowKind.group && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                    root.context-opened();
+                    menu-area.show({ x: root.data.depth * 16px + 16px, y: root.height });
+                    return accept;
+                }
+                reject
+            }
+
+            TouchArea {
+                // Slint reports Cmd as `meta` on macOS and Ctrl as `control`
+                // everywhere: either adds to the selection.
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        keys.focus();
+                    }
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                        if root.data.kind != TreeRowKind.group {
+                            root.context-opened();
+                            menu-area.show({ x: self.mouse-x, y: self.mouse-y });
+                        }
+                    } else if event.kind == PointerEventKind.down {
+                        root.ctrl-held = event.modifiers.control || event.modifiers.meta;
+                        root.shift-held = event.modifiers.shift;
+                    }
+                }
+                clicked => {
+                    if root.ctrl-held {
+                        root.ctrl-clicked();
+                    } else if root.shift-held {
+                        root.shift-clicked();
+                    } else {
+                        root.clicked();
+                    }
                 }
             }
         }
@@ -317,12 +408,32 @@ component TreeRow inherits Rectangle {
 // screen; the list is virtualized, so only the rows in view are built.
 export component PatientTree inherits Rectangle {
     in property <[PatientTreeRow]> rows;
+    // How many files the selection covers, which Compare… needs to be two
+    // of; whether Close and Compare… are connected (stories 1046 and 1047),
+    // De-identify… can be chosen, and Show in folder is offered.
+    in property <int> selected-files;
+    in property <bool> close-available: false;
+    in property <bool> compare-available: false;
+    in property <bool> can-deidentify;
+    in property <bool> can-show-in-folder;
 
-    // A row was clicked: select it, if it is a series or an instance.
+    // A row was clicked: select it alone.
     callback row-clicked(int);
-    // A row was clicked with Ctrl (Cmd on macOS): add the instance to the
+    // A row was clicked with Ctrl (Cmd on macOS): add the row to the
     // selection, or take it out.
     callback row-ctrl-clicked(int);
+    // A row was clicked with Shift: select the rows from the anchor to it.
+    callback row-shift-clicked(int);
+    // A row's context menu is about to open: select the row first when it
+    // is outside the selection.
+    callback context-opened(int);
+    // The context menu's *Close*, *De-identify…*, *Check compliance…*,
+    // *Compare…* and *Show in folder*, chosen on a row.
+    callback close-clicked(int);
+    callback deidentify-clicked(int);
+    callback check-compliance-clicked(int);
+    callback compare-clicked(int);
+    callback show-in-folder-clicked(int);
     // A series' caret was clicked: open or close it.
     callback caret-clicked(int);
     // *Bulk Edit Patient…*, *Study…* or *Series…* was chosen in a row's
@@ -347,11 +458,36 @@ export component PatientTree inherits Rectangle {
 
         for row in root.rows: tree-row := TreeRow {
             data: row;
+            can-close: root.close-available;
+            can-deidentify: root.can-deidentify;
+            can-compare: root.compare-available && root.selected-files == 2;
+            can-show-in-folder: root.can-show-in-folder;
             clicked => {
                 root.row-clicked(row.index);
             }
             ctrl-clicked => {
                 root.row-ctrl-clicked(row.index);
+            }
+            shift-clicked => {
+                root.row-shift-clicked(row.index);
+            }
+            context-opened => {
+                root.context-opened(row.index);
+            }
+            close-clicked => {
+                root.close-clicked(row.index);
+            }
+            deidentify-clicked => {
+                root.deidentify-clicked(row.index);
+            }
+            check-compliance-clicked => {
+                root.check-compliance-clicked(row.index);
+            }
+            compare-clicked => {
+                root.compare-clicked(row.index);
+            }
+            show-in-folder-clicked => {
+                root.show-in-folder-clicked(row.index);
             }
             caret-clicked => {
                 root.caret-clicked(row.index);

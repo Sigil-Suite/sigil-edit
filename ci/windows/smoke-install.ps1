@@ -111,6 +111,17 @@ function Test-Installed([string] $Dir, [string] $Scope, [string] $Version) {
     if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
         "no Start menu shortcut $shortcut"
     }
+    # The Instructions for Use beside the app (story 1052): this version's,
+    # and no older version's left by an upgrade.
+    if ($Version -and -not (Test-Path -LiteralPath (Join-Path $Dir "SigilEdit-IFU-$Version.html") -PathType Leaf)) {
+        "the Instructions for Use, SigilEdit-IFU-$Version.html, are not installed in $Dir"
+    }
+    $ifus = @(Get-ChildItem -LiteralPath $Dir -Filter 'SigilEdit-IFU-*.html' -File -ErrorAction SilentlyContinue)
+    if ($ifus.Count -ne 1) {
+        "expected one Instructions for Use file in $Dir; found $($ifus.Count): $(($ifus | ForEach-Object Name) -join ', ')"
+    } elseif ((Get-Content -LiteralPath $ifus[0].FullName -TotalCount 1) -ne '<!DOCTYPE html>') {
+        "$($ifus[0].Name) is not the HTML file of the Instructions for Use"
+    }
     $scopes = @(Get-EntryScopes)
     if ($scopes.Count -ne 1 -or $scopes[0] -ne $Scope) {
         "expected one Apps and features entry for $($meta.AppId), in $($uninstallRoots[$Scope]); found $($scopes.Count): $($scopes -join ', ')"

@@ -23,6 +23,10 @@ sigiledit-dicom = { path = "../sigiledit-dicom" }
 # (3.8) and the Compliance view show. Without its `standard-text` feature,
 # off by default in every build, the release and web builds included.
 sigiledit-standard = { path = "../sigiledit-standard", default-features = false }
+# The facts the app shows that its Instructions for Use state too: the menu
+# table, the "Not for clinical use" statement and the About links. Kept
+# without Slint so that `tools/ifu` can read them.
+sigiledit-facts = { path = "../sigiledit-facts" }
 # The renderer behind the Graphics tab's viewports (1.16, 1.18): it draws
 # offscreen with wgpu, and the window shows what it drew.
 sigiledit-render = { path = "../sigiledit-render" }
@@ -52,7 +56,9 @@ sigiledit-mcp = { path = "../sigiledit-mcp" }
 # Windows only: the named pipe agents reach the app over (12.1), with an
 # access list that lets in the user's own account alone. The standard
 # library cannot create a pipe or set its access list (`src/agent/pipe.rs`).
-# MIT OR Apache-2.0, already in Cargo.lock through Slint.
+# Also reads whether *Show animations in Windows* is off, for reduced motion
+# (`src/reduced_motion.rs`). MIT OR Apache-2.0, already in Cargo.lock
+# through Slint.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -62,6 +68,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # Windows only: Slint's Skia renderer as well (BSD-3-Clause; on Windows it
 # draws through Direct3D 12), the default there (story 892): the app asks
@@ -83,7 +90,7 @@ slint = { version = "1", features = ["renderer-skia"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["console", "Document", "Element", "Navigator", "Node", "Window"] }
+web-sys = { version = "0.3", features = ["console", "Document", "Element", "MediaQueryList", "Navigator", "Node", "Window"] }
 
 [features]
 # The text quoted from the DICOM Standard and the IHE-RO Technical
@@ -105,11 +112,17 @@ web-test-hook = []
 # context lets the theme tests play the operating system switching between
 # light and dark. Both are internal Slint crates outside semver: keep them
 # pinned to the exact `slint` version in Cargo.lock and upgrade all together.
+# The testing backend's software renderer draws a window headless, for the
+# tests that look at its pixels (`tests/integration_confirm_glow.rs`).
 [dev-dependencies]
-i-slint-backend-testing = "=1.19.1"
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 i-slint-core = "=1.19.1"
 # The synthetic sessions the open tests write to a temporary folder.
 test-corpus = { path = "../../tools/test-corpus" }
+# Writes the Instructions for Use's screenshots
+# (`tests/integration_ifu_screenshots.rs`) as PNGs. MIT OR Apache-2.0,
+# already in Cargo.lock through Slint.
+png = "0.18"
 # The pilot gate's measurements (SE-74): what each gate test records for
 # the nightly run's report.
 gate-report = { path = "../../tools/gate-report" }
@@ -119,6 +132,11 @@ slint-build = "1"
 # Generates the app icon from assets/icon/sigiledit-icon.svg before the UI
 # compiles.
 icon-gen = { path = "../../tools/icon-gen" }
+# Renders the Instructions for Use from docs/ifu into the one HTML file
+# Help › Instructions for Use opens (story 1052). Without its `generate`
+# feature: the build renders the committed sources, which `tools/ifu`'s own
+# tests check against the code.
+ifu = { path = "../../tools/ifu", default-features = false }
 # Compiles the generated `.ico` into `sigiledit.exe` as its resource icon,
 # with the version info, in Windows builds (MIT). Built on every host so the
 # build script is checked everywhere; it runs only for a Windows target. No

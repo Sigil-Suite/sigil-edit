@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // The Compare files view (Dialogs and states page, *Compare files*;
-// requirement 3.6). It replaces the Workspace's top row, view row and panels
+// requirement 3.6). It replaces the Workspace's view tab row and panels
 // until *← Tags*, as Find in all files does. From top to bottom: the header
 // on `panel`, with *← Tags* and the title, then the header line (the two
 // files, the number of differences and *Differences only*); then the table,
@@ -18,8 +18,9 @@ import { ShellButton } from "controls.slint";
 import { CheckBox } from "find-view.slint";
 
 // How a row compares. `added` is only in the second file, `removed` only in
-// the first.
-export enum CompareStatus { same, changed, added, removed }
+// the first. `not-compared` is on both sides but read from neither: Pixel
+// Data read header-first, alike in what was read.
+export enum CompareStatus { same, changed, not-compared, added, removed }
 
 // How one side's value is drawn: as the tag table draws a Value cell, or
 // *(absent)* when the element is not in that file. *(empty)*, *—* and
@@ -38,8 +39,8 @@ export struct CompareRow {
     left-kind: CompareValueKind,
     right: string,
     right-kind: CompareValueKind,
-    // The accessible label: the status (*Same*, *Changed*, *Added* or
-    // *Removed*), the tag and name, and both values.
+    // The accessible label: the status (*Same*, *Changed*, *Not compared*,
+    // *Added* or *Removed*), the tag and name, and both values.
     accessible: string,
 }
 
@@ -58,8 +59,9 @@ component ValueCell inherits Text {
 }
 
 // The 14 px glyph before the tag: `+` in `ok` for added, `−` in `err` for
-// removed, `≠` in `warn` for changed; none for a row that is the same. Drawn
-// as paths, so the glyphs do not depend on the font.
+// removed, `≠` in `warn` for changed, `?` in `muted` for not compared; none
+// for a row that is the same. Drawn as paths, so the glyphs do not depend
+// on the font.
 component StatusGlyph inherits Rectangle {
     in property <CompareStatus> status;
 
@@ -93,16 +95,25 @@ component StatusGlyph inherits Rectangle {
         stroke-width: 1.6px;
         commands: "M 1.5 4 L 10.5 4 M 1.5 8 L 10.5 8 M 8 1 L 4 11";
     }
+    if root.status == CompareStatus.not-compared: Path {
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.muted;
+        stroke-width: 1.6px;
+        commands: "M 3.5 4 C 3.5 1 8.5 1 8.5 4 C 8.5 6 6 6 6 8 M 6 10 L 6 11";
+    }
 }
 
 // One row: at least 30 px high, divided by `line3`. A row that differs has
-// the `warnbg` fill. Columns: the glyph, the tag in `muted2`, the name in
+// the `warnbg` fill; one not compared, like one the same, has none. Columns: the glyph, the tag in `muted2`, the name in
 // sans, then the first and the second file's values in mono.
 component CompareRowView inherits Rectangle {
     in property <CompareRow> data;
 
     height: 30px;
-    background: root.data.status == CompareStatus.same ? transparent : Tokens.warnbg;
+    background: root.data.status == CompareStatus.same || root.data.status == CompareStatus.not-compared ? transparent : Tokens.warnbg;
     accessible-role: list-item;
     accessible-label: root.data.accessible;
 

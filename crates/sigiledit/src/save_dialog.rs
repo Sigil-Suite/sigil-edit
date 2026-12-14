@@ -31,7 +31,12 @@
 //! - **Write copies:** the *Output folder*, the last one written to when
 //!   there is one; *Folder layout*; *If a file exists*; *File names*, the
 //!   pattern, unused by *Mirror source*; *Also copy the N unedited files*,
-//!   off; and which copies will be skipped or renamed.
+//!   off; and which copies will be skipped or renamed. File › Write
+//!   Copies… with files selected in the patient tree copies only those
+//!   (story 1044; [`SaveState::copy_only`]). The title row then counts
+//!   their edits, *1 of 3 edited files*, the note under the options says
+//!   so ([`SaveState::selection_note`]), and, while other files keep edits
+//!   pending, the undo note is [`UNDO_NOTE_SELECTION`].
 //! - **UIDs** (6.2), in both modes: *Keep existing UIDs (default)*, chosen
 //!   each time the dialog opens, or *New SOP Instance UIDs for edited
 //!   files, references in loaded files updated* ([`sigiledit_save::uids`]),
@@ -80,6 +85,11 @@ pub const UNDO_NOTE_IN_PLACE: &str =
 /// The undo note in *Write copies* mode (4.3; Save page).
 pub const UNDO_NOTE_COPIES: &str = "Saving clears the undo history and can’t be undone. In this mode the originals stay untouched.";
 
+/// The undo note in *Write copies* mode while it copies only the tree's
+/// selection and files outside it have edits (story 1044): nothing is
+/// discarded then.
+pub const UNDO_NOTE_SELECTION: &str = "Only the selection is copied, so every edit stays pending and the undo history is kept. The originals stay untouched.";
+
 /// The footer's note (9.6; Save page).
 pub const ALL_OR_NOTHING_NOTE: &str = "All files are written and verified first, then swapped in together. If anything fails, nothing on disk changes.";
 
@@ -106,6 +116,9 @@ pub struct SaveState {
     /// Whether a pending edit itself changes a file's own UID, which the
     /// DICOMDIR warning names as its cause rather than the UID choice.
     edits_change_uids: bool,
+    /// While copies take only the tree's selection: how many edited files
+    /// it covers, and how many there are in all (story 1044).
+    selection: Option<(usize, usize)>,
     error: String,
 }
 
@@ -118,6 +131,7 @@ impl Default for SaveState {
             dropped: Vec::new(),
             dicomdirs: false,
             edits_change_uids: false,
+            selection: None,
             error: String::new(),
         }
     }
@@ -165,7 +179,18 @@ impl SaveState {
     /// Works the plan out again, as `workspace` and the disk are now.
     pub fn replan(&mut self, workspace: &Workspace, fs: &dyn SaveFs) {
         self.plan = Some(plan(workspace, &self.options, fs));
-        self.summary = summary(workspace);
+        // Only copies are limited to the selection; in place saves all.
+        let only = self
+            .options
+            .only_files
+            .as_ref()
+            .filter(|_| self.options.mode == SaveMode::Copies);
+        self.summary = summary_of(workspace, only);
+        self.selection = only.map(|only| {
+            let pending = workspace.pending_files();
+            let covered = pending.iter().filter(|id| only.contains(id)).count();
+            (covered, pending.len())
+        });
         self.dicomdirs = !workspace.dicomdirs().is_empty();
         self.edits_change_uids = uids_changed(workspace);
     }
@@ -258,6 +283,17 @@ impl SaveState {
         self.error.clear();
     }
 
+    /// *Write copies* takes only `files`, the files the patient tree's
+    /// selection covers (story 1044), when there are any: their edited
+    /// ones, and the unedited ones *Also copy the N unedited files* counts.
+    /// Edits of files outside them stay pending. Call
+    /// [`SaveState::replan`] next.
+    pub fn copy_only(&mut self, files: impl IntoIterator<Item = FileId>) {
+        let files: std::collections::BTreeSet<FileId> = files.into_iter().collect();
+        self.options.only_files = (!files.is_empty()).then_some(files);
+        self.error.clear();
+    }
+
     /// *Rebuild DICOMDIR* is now `on` (6.5). Call [`SaveState::replan`]
     /// next.
     pub fn set_rebuild_dicomdir(&mut self, on: bool) {
@@ -328,15 +364,17 @@ impl SaveState {
     /// What will happen to copies whose name is taken, before anything is
     /// written: *2 files will be skipped: their names are taken in the
     /// output folder. 3 copies get new names.* Empty when nothing is
-    /// skipped or renamed, and in place.
+    /// skipped or renamed, and in place. While copies take only the tree's
+    /// selection, it says so first (story 1044): see
+    /// [`SaveState::selection_note`].
     pub fn copies_note(&self) -> String {
         let Some(plan) = &self.plan else {
             return String::new();
         };
+        let mut parts: Vec<String> = self.selection_note().into_iter().collect();
         if plan.options.mode != SaveMode::Copies || plan.options.output_folder.is_none() {
-            return String::new();
+            return parts.join(" ");
         }
-        let mut parts = Vec::new();
         let skipped = plan.skipped().count();
         if skipped > 0 {
             parts.push(format!(
@@ -357,6 +395,36 @@ impl SaveState {
             ));
         }
         parts.join(" ")
+    }
+
+    /// While copies take only the tree's selection (story 1044): *Copies
+    /// of the selection: 1 of 3 edited files. The other 2 keep their edits
+    /// pending.*, the second part only while there are others. `None`
+    /// otherwise.
+    pub fn selection_note(&self) -> Option<String> {
+        let (covered, all) = self.selection?;
+        let mut note = format!(
+            "Copies of the selection: {covered} of {}.",
+            count_text(all, "edited file", "edited files")
+        );
+        let others = all - covered;
+        if others > 0 {
+            note.push_str(&format!(
+                " The other {others} {} pending.",
+                if others == 1 {
+                    "keeps its edits"
+                } else {
+                    "keep their edits"
+                }
+            ));
+        }
+        Some(note)
+    }
+
+    /// Whether files outside the selection copies take have edits, so the
+    /// write leaves every edit pending (story 1044).
+    fn others_pending(&self) -> bool {
+        self.selection.is_some_and(|(covered, all)| covered < all)
     }
 
     /// *Overwrite anyway*: every changed file that can be overwritten is
@@ -582,10 +650,12 @@ impl SaveState {
         }
     }
 
-    /// The undo note of the mode chosen.
+    /// The undo note of the mode chosen: [`UNDO_NOTE_SELECTION`] while
+    /// copies of the selection leave other edits pending.
     pub fn undo_note(&self) -> &'static str {
         match self.options.mode {
             SaveMode::InPlace => UNDO_NOTE_IN_PLACE,
+            SaveMode::Copies if self.others_pending() => UNDO_NOTE_SELECTION,
             SaveMode::Copies => UNDO_NOTE_COPIES,
         }
     }
@@ -745,17 +815,42 @@ pub fn clash_at(index: i32) -> ClashPolicy {
 /// What is pending, for the title row: *3 edits · 267 tags · 90 files · 1
 /// patient*. The patients are counted as *Pending changes* counts them.
 pub fn summary(workspace: &Workspace) -> String {
-    let commands = workspace.pending();
+    summary_of(workspace, None)
+}
+
+/// [`summary`], or with `only`, the files copies of the tree's selection
+/// take (story 1044), of the edits to them: *1 edit · 1 tag · 1 of 3
+/// edited files · 1 patient*. An edit counts when it changed any of them.
+fn summary_of(workspace: &Workspace, only: Option<&std::collections::BTreeSet<FileId>>) -> String {
+    let commands: Vec<&sigiledit_model::Command> = workspace
+        .pending()
+        .iter()
+        .filter(|command| only.is_none_or(|only| command.files().iter().any(|f| only.contains(f))))
+        .collect();
+    let tags: usize = commands
+        .iter()
+        .map(|command| command.description.lines.len())
+        .sum();
     let patients = commands
         .iter()
         .flat_map(|command| command.patients.iter())
         .filter(|key| key.is_patient())
         .collect::<std::collections::BTreeSet<&PatientKey>>()
         .len();
+    let pending = workspace.pending_files();
+    let files = match only {
+        None => count_text(pending.len(), "file", "files"),
+        Some(only) => format!(
+            "{} of {}",
+            pending.iter().filter(|id| only.contains(id)).count(),
+            count_text(pending.len(), "edited file", "edited files")
+        ),
+    };
+    // As [`crate::pending::totals`] counts them.
     format!(
-        "{} · {} · {}",
-        crate::pending::totals(commands),
-        count_text(workspace.pending_files().len(), "file", "files"),
+        "{} · {} · {files} · {}",
+        count_text(commands.len(), "edit", "edits"),
+        count_text(tags, "tag", "tags"),
         count_text(patients, "patient", "patients")
     )
 }

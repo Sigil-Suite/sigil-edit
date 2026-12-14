@@ -11,13 +11,22 @@
 //! edit regroups the tree, what is selected stays selected: a series that
 //! no longer exists gives way to the series now holding the file it showed.
 //!
+//! Any rows can be selected, of any kind (story 1044; [`TreeSelection`]):
+//! a click selects one row, Shift + click a range, and Ctrl + click (Cmd +
+//! click on macOS) adds or removes one. De-identify, Compliance, Write
+//! copies and the row's context menu act on every file the selection
+//! covers ([`TreeState::selected_files`]); the tag table and Graphics show
+//! what [`TreeSelection::shown`] gives. The context menu opens on a
+//! right-click, or with the Menu key or Shift+F10 on the row clicked last,
+//! which has the keyboard focus.
+//!
 //! The model is set on the window once and refilled in place, so the list
 //! keeps its scroll position when files are added or a series opens.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use sigiledit_model::tree::labels::{
     DotKind, NO_PATIENT_ID_TOOLTIP, NO_PATIENT_ID_WARNING, SAME_UID, SAME_UID_TOOLTIP,
@@ -26,7 +35,7 @@ use sigiledit_model::tree::labels::{
 use sigiledit_model::tree::{self, rows};
 use sigiledit_model::{
     BulkScope, Duplicate, Expansion, FileId, PatientTree, RowKey, RowKind, Selection, TreeRow,
-    Workspace, WorkspaceCounts,
+    TreeSelection, Workspace, WorkspaceCounts,
 };
 
 use crate::ui::{AppWindow, PatientTreeRow, TreeDot, TreeRowKind, TreeTexts};
@@ -51,7 +60,10 @@ pub struct TreeState {
     issues: HashMap<FileId, usize>,
     counts: WorkspaceCounts,
     expansion: Expansion,
-    selection: Selection,
+    /// The rows selected.
+    selection: TreeSelection,
+    /// What the tag table and Graphics show for it.
+    shown: Selection,
     /// The node each row on screen shows, by row.
     keys: Vec<RowKey>,
     model: Rc<VecModel<PatientTreeRow>>,
@@ -66,7 +78,8 @@ impl Default for TreeState {
             issues: HashMap::new(),
             counts: WorkspaceCounts::default(),
             expansion: Expansion::new(),
-            selection: Selection::None,
+            selection: TreeSelection::new(),
+            shown: Selection::None,
             keys: Vec::new(),
             model: Rc::new(VecModel::default()),
         }
@@ -85,15 +98,63 @@ impl TreeState {
         ModelRc::from(self.model.clone())
     }
 
-    /// What is selected.
+    /// What the tag table, Graphics and the reference graph show for the
+    /// selection: see [`TreeSelection::shown`].
     pub fn selection(&self) -> &Selection {
+        &self.shown
+    }
+
+    /// The rows selected, of any kind.
+    pub fn rows_selected(&self) -> &TreeSelection {
         &self.selection
+    }
+
+    /// Every file the selection covers, once each, in the tree's order: a
+    /// patient's, study's or series' files, and each file selected. What
+    /// *Selected files* in De-identify and Compliance holds, and what Write
+    /// copies and the context menu act on.
+    pub fn selected_files(&self) -> Vec<FileId> {
+        self.selection.files(&self.tree)
+    }
+
+    /// The two files Compare… and View › Compare Files… compare (story
+    /// 1047), the first on the left: `None` unless the selection covers
+    /// exactly two files ([`Self::selected_files`]). Two files selected
+    /// alone keep the order they were selected in, so the file selected
+    /// first is on the left; two files covered otherwise, as by a series of
+    /// two slices, are in the tree's order.
+    pub fn compare_pair(&self) -> Option<[FileId; 2]> {
+        let [first, second] = self.selected_files()[..] else {
+            return None;
+        };
+        match &self.shown {
+            Selection::Instances(ids)
+                if ids.len() == 2 && ids.contains(&first) && ids.contains(&second) =>
+            {
+                Some([ids[0], ids[1]])
+            }
+            _ => Some([first, second]),
+        }
+    }
+
+    /// The files File › Close Patient and the context menu's *Close* close
+    /// (story 1046): every file under the topmost patients, studies and
+    /// series selected ([`TreeSelection::topmost`]). Empty while only files
+    /// are selected, or nothing.
+    pub fn files_to_close(&self) -> Vec<FileId> {
+        self.selection.files_of_topmost(&self.tree)
+    }
+
+    /// Whether Close has anything to close: a patient, study or series is
+    /// selected.
+    pub fn can_close(&self) -> bool {
+        !self.selection.topmost(&self.tree).is_empty()
     }
 
     /// The file the tag table shows for the selection: the first selected
     /// instance in load order, or a selected series' first instance.
     pub fn shown_file(&self) -> Option<FileId> {
-        match &self.selection {
+        match &self.shown {
             Selection::None => None,
             Selection::Instances(ids) => ids.iter().min().copied(),
             Selection::Series(key) => self
@@ -102,6 +163,20 @@ impl TreeState {
                 .and_then(|series| series.instances.first())
                 .map(|instance| instance.id),
         }
+    }
+
+    /// Where `file` is in its series, for the tag header's *Instance N of
+    /// M*: its 1-based place among the series' instances, and how many the
+    /// series has. A file alone in its series, as an RT Plan usually is, is
+    /// instance 1 of 1. `None` for a file the tree does not hold.
+    pub fn instance_position(&self, file: FileId) -> Option<(usize, usize)> {
+        self.tree.series().find_map(|series| {
+            series
+                .instances
+                .iter()
+                .position(|instance| instance.id == file)
+                .map(|index| (index + 1, series.instances.len()))
+        })
     }
 
     /// The workspace counts, for the status bar.
@@ -115,51 +190,49 @@ impl TreeState {
     /// that no longer exists gives way to the series now holding the file
     /// it showed.
     pub fn rebuild(&mut self, workspace: &Workspace) {
-        let shown = self.shown_file();
-        self.tree = tree::build(workspace);
+        let before = std::mem::replace(&mut self.tree, tree::build(workspace));
         self.duplicates = tree::duplicate_sop_uids(workspace);
         self.pending = workspace.pending_files();
         self.counts = rows::counts(&self.tree, workspace);
-        if let Selection::Series(key) = &self.selection
-            && self.tree.find_series(key).is_none()
-        {
-            self.selection = shown
-                .and_then(|id| {
-                    self.tree
-                        .series()
-                        .find(|series| series.instances.iter().any(|i| i.id == id))
-                })
-                .map_or(Selection::None, |series| {
-                    Selection::Series(series.key.clone())
-                });
-        }
+        self.selection.regroup(&before, &self.tree);
         self.refresh();
     }
 
-    /// A click on row `index`: selects it if it is a series or an instance,
-    /// replacing the selection. Other rows change nothing.
+    /// A click on row `index`: selects it alone, whatever its kind but the
+    /// *(no Patient ID)* group, which is never selected.
     pub fn click(&mut self, index: usize) {
-        let Some(selection) = self.keys.get(index).and_then(Selection::clicked) else {
-            return;
-        };
-        self.selection = selection;
-        self.refresh();
+        if self.selection.click(&self.keys, index) {
+            self.refresh();
+        }
     }
 
-    /// A Ctrl-click (Cmd-click on macOS) on row `index`: adds an instance to
-    /// the selected instances or takes it out, so two files can be selected
-    /// to compare. On a series, or while a series is selected, it selects as
-    /// a click does. Other rows change nothing.
+    /// Shift + click on row `index`: selects the rows from the anchor, the
+    /// row last clicked or Ctrl-clicked, to it.
+    pub fn shift_click(&mut self, index: usize) {
+        if self.selection.shift_click(&self.keys, index) {
+            self.refresh();
+        }
+    }
+
+    /// A Ctrl-click (Cmd-click on macOS) on row `index`: adds the row to the
+    /// selection or takes it out, whatever its kind, the rest kept; so two
+    /// files can be selected to compare.
     pub fn ctrl_click(&mut self, index: usize) {
-        let Some(selection) = self
-            .keys
-            .get(index)
-            .and_then(|key| self.selection.toggled(key))
-        else {
-            return;
-        };
-        self.selection = selection;
-        self.refresh();
+        if self.selection.ctrl_click(&self.keys, index) {
+            self.refresh();
+        }
+    }
+
+    /// The context menu opens on row `index`: a row outside the selection
+    /// is selected first, as a click selects it; a row in it keeps the
+    /// selection, which the menu then acts on. Gives whether the selection
+    /// changed.
+    pub fn context_open(&mut self, index: usize) -> bool {
+        let changed = self.selection.context_open(&self.keys, index);
+        if changed {
+            self.refresh();
+        }
+        changed
     }
 
     /// Selects `selection`, replacing what was selected, as from Find in
@@ -173,7 +246,7 @@ impl TreeState {
                 }
             }
         }
-        self.selection = selection;
+        self.selection = TreeSelection::of(&selection);
         self.refresh();
     }
 
@@ -194,15 +267,25 @@ impl TreeState {
         }
     }
 
-    /// What Edit › Bulk Edit Selection… acts on in the Tags view: the
-    /// selected instances, or the selected series. `None` when nothing is
-    /// selected.
+    /// What Edit › Bulk Edit Selection… and De-identify act on: one series
+    /// selected alone, or else every file the selection covers
+    /// ([`Self::selected_files`]). `None` when it covers none.
     pub fn selection_scope(&self) -> Option<BulkScope> {
-        match &self.selection {
-            Selection::None => None,
-            Selection::Series(key) => Some(BulkScope::Series(key.clone())),
-            Selection::Instances(ids) => Some(BulkScope::Files(ids.clone())),
+        if let [RowKey::Series(key)] = self.selection.keys() {
+            return Some(BulkScope::Series(key.clone()));
         }
+        let files = self.selected_files();
+        (!files.is_empty()).then_some(BulkScope::Files(files))
+    }
+
+    /// The file whose folder *Show in folder* on row `index` opens: the
+    /// row's file, or the first file under a patient, study or series.
+    pub fn first_file_at(&self, index: usize) -> Option<FileId> {
+        let key = self.keys.get(index)?;
+        TreeSelection::of_rows([key.clone()])
+            .files(&self.tree)
+            .first()
+            .copied()
     }
 
     /// The patient tree as grouped now.
@@ -233,6 +316,7 @@ impl TreeState {
 
     /// Lists the rows on screen again.
     fn refresh(&mut self) {
+        self.shown = self.selection.shown(&self.tree);
         let rows = rows::rows_with_issues(
             &self.tree,
             &self.expansion,
@@ -247,7 +331,18 @@ impl TreeState {
             .enumerate()
             .map(|(index, row)| ui_row(index, row))
             .collect();
-        self.model.set_vec(rows);
+        // With as many rows as before, as when the selection changes, the
+        // rows that changed are set in place: the rows drawn stay, so a
+        // row's context menu, opening as its row is selected, still shows.
+        if self.model.row_count() == rows.len() {
+            for (index, row) in rows.into_iter().enumerate() {
+                if self.model.row_data(index).as_ref() != Some(&row) {
+                    self.model.set_row_data(index, row);
+                }
+            }
+        } else {
+            self.model.set_vec(rows);
+        }
     }
 }
 
@@ -457,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_series_or_instance_row_selects_it() {
+    fn clicking_a_row_selects_it() {
         let dir = SessionDir::new("tree-select");
         let session = open_session(Rc::default());
         session.open_paths(vec![dir.path("patient")]);
@@ -496,15 +591,22 @@ mod tests {
             Some(false)
         );
 
-        // A patient or study row is not selected; the selection stays.
-        find(window, "SYN1 · 2026-01-01").mock_single_click(PointerEventButton::Left);
-        assert_eq!(selected(&session), ["rtplan-01.dcm"]);
-
         // Opening more files keeps the selection.
         let other = SessionDir::empty("tree-select-more");
         write_patient(&other, "second", 4, &SessionSpec::SMALL, &SECOND_PATIENT);
         session.open_paths(vec![other.path("second")]);
         assert_eq!(selected(&session), ["rtplan-01.dcm"]);
+
+        // A study row, and a patient row, are selected too (story 1044); the
+        // tag table shows their first series.
+        find(window, "SYN1 · 2026-01-01").mock_single_click(PointerEventButton::Left);
+        assert_eq!(selected(&session), ["SYN1 · 2026-01-01"]);
+        assert!(matches!(session.selection(), Selection::Series(_)));
+        assert_eq!(session.selected_files().len(), 10);
+        find(window, "SYNTHETIC^CORPUS, SYN-CORPUS-0001")
+            .mock_single_click(PointerEventButton::Left);
+        assert_eq!(selected(&session), ["SYNTHETIC^CORPUS"]);
+        assert!(session.shown_file().is_some());
     }
 
     #[test]
@@ -566,6 +668,521 @@ mod tests {
             session.selection(),
             Selection::Instances([plan].into_iter().collect())
         );
+    }
+
+    /// The HNC_001-shaped patient (Feature F16, decision 2), its CT made
+    /// small, in `patient/`, and a second patient in `second/`, opened in
+    /// a session that records the files it is asked to show in their folder.
+    fn hnc_and_second(
+        test: &str,
+    ) -> (
+        SessionDir,
+        crate::Session,
+        Rc<crate::test_support::FakeLinks>,
+    ) {
+        hnc_and_second_with(test, |_| Rc::default())
+    }
+
+    /// [`hnc_and_second`], with the picker `picker` gives for the folder.
+    fn hnc_and_second_with(
+        test: &str,
+        picker: impl FnOnce(&SessionDir) -> Rc<crate::test_support::FakePicker>,
+    ) -> (
+        SessionDir,
+        crate::Session,
+        Rc<crate::test_support::FakeLinks>,
+    ) {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = SessionDir::with_files(
+            test,
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        write_patient(&dir, "second", 21, &SessionSpec::SMALL, &SECOND_PATIENT);
+        let links = Rc::new(crate::test_support::FakeLinks::default());
+        let session = crate::test_support::open_session_with_links(picker(&dir), links.clone());
+        session.open_paths(vec![dir.path("patient"), dir.path("second")]);
+        (dir, session, links)
+    }
+
+    /// The rows listed now.
+    fn tree_rows(session: &crate::Session) -> Vec<PatientTreeRow> {
+        session.window().get_tree_rows().iter().collect()
+    }
+
+    /// The first row whose label is `label`, from row `from` on.
+    fn row_from(session: &crate::Session, from: usize, label: &str) -> PatientTreeRow {
+        tree_rows(session)
+            .into_iter()
+            .skip(from)
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("a row {label:?}"))
+    }
+
+    /// The indexes of the rows selected.
+    fn selected_rows(session: &crate::Session) -> Vec<i32> {
+        tree_rows(session)
+            .iter()
+            .filter(|row| row.selected)
+            .map(|row| row.index)
+            .collect()
+    }
+
+    /// Clicks the row drawn for `row` with `key` held.
+    fn click_holding(
+        window: &crate::ui::AppWindow,
+        key: slint::platform::Key,
+        row: &PatientTreeRow,
+    ) {
+        let key = slint::SharedString::from(key);
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        find(window, &row.accessible).mock_single_click(PointerEventButton::Left);
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key });
+    }
+
+    /// Right-clicks the row drawn for `row`, which opens its context menu.
+    fn right_click(window: &crate::ui::AppWindow, row: &PatientTreeRow) {
+        find(window, &row.accessible).mock_single_click(PointerEventButton::Right);
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// The titles of the context menu's items on screen.
+    fn menu_titles(window: &crate::ui::AppWindow) -> Vec<String> {
+        let mut titles = Vec::new();
+        for item in ElementHandle::find_by_element_type_name(window, "MenuItemBase") {
+            item.visit_descendants(|element| {
+                if element.type_name().as_deref() == Some("Text")
+                    && let Some(label) = element.accessible_label()
+                    && !label.is_empty()
+                {
+                    titles.push(label.to_string());
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+        }
+        titles
+    }
+
+    /// Clicks the context menu's item `title`.
+    fn choose(window: &crate::ui::AppWindow, title: &str) {
+        let mut found = None;
+        for item in ElementHandle::find_by_element_type_name(window, "MenuItemBase") {
+            item.visit_descendants(|element| {
+                if element.type_name().as_deref() == Some("Text")
+                    && element.accessible_label().as_deref() == Some(title)
+                {
+                    found = Some(element);
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        }
+        found
+            .unwrap_or_else(|| panic!("a menu item {title:?}"))
+            .mock_single_click(PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// Closes the context menu, if one is open.
+    fn close_menu(window: &crate::ui::AppWindow) {
+        let escape = slint::SharedString::from(slint::platform::Key::Escape);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: escape.clone(),
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: escape });
+        slint::platform::update_timers_and_animations();
+    }
+
+    /// Presses `keys` together, the first held down first, and lets them
+    /// go.
+    fn press_keys(window: &crate::ui::AppWindow, keys: &[slint::platform::Key]) {
+        let keys: Vec<slint::SharedString> = keys.iter().map(|&key| key.into()).collect();
+        for key in &keys {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        }
+        for key in keys.into_iter().rev() {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key });
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    // The keyboard opens a row's context menu too: the row clicked last has
+    // the focus, and the Menu key, or Shift+F10, opens its menu, the row
+    // selected first when it is outside the selection, as a right-click
+    // does. F10 alone does not.
+    #[test]
+    fn the_menu_key_or_shift_f10_opens_the_focused_rows_menu() {
+        use slint::platform::Key;
+        let (_dir, session, _) = hnc_and_second("tree-menu-key");
+        let window = session.window();
+        let ct = row_from(&session, 0, "IMRT HN · 6 instances");
+        let plan = row_from(&session, 0, "rtplan-1.dcm");
+        find(window, &plan.accessible).mock_single_click(PointerEventButton::Left);
+        // The selection moves elsewhere without a click on the tree.
+        window.invoke_tree_row_clicked(ct.index);
+        assert_eq!(selected_rows(&session), [ct.index]);
+        press_keys(window, &[Key::Menu]);
+        assert_eq!(
+            menu_titles(window),
+            [
+                "De-identify…",
+                "Check compliance…",
+                "Compare…",
+                "Show in folder"
+            ]
+        );
+        assert_eq!(selected_rows(&session), [plan.index], "selected first");
+        close_menu(window);
+        assert!(menu_titles(window).is_empty());
+
+        find(window, &ct.accessible).mock_single_click(PointerEventButton::Left);
+        press_keys(window, &[Key::F10]);
+        assert!(menu_titles(window).is_empty(), "F10 alone");
+        press_keys(window, &[Key::Shift, Key::F10]);
+        assert!(
+            menu_titles(window).contains(&"Bulk Edit Series…".to_owned()),
+            "{:?}",
+            menu_titles(window)
+        );
+        close_menu(window);
+    }
+
+    // Story 1044: Shift + click selects the range of rows from the row
+    // clicked to the row Shift-clicked, any kind of row, on the HNC_001-
+    // shaped patient; the files it covers are its own.
+    #[test]
+    fn a_shift_click_selects_a_range_of_rows() {
+        let (_dir, session, _) = hnc_and_second("tree-shift-click");
+        let window = session.window();
+        let ct = row_from(&session, 0, "IMRT HN · 6 instances");
+        let third = row_from(&session, 0, "ct-003.dcm");
+        find(window, &ct.accessible).mock_single_click(PointerEventButton::Left);
+        click_holding(window, slint::platform::Key::Shift, &third);
+        assert_eq!(
+            selected_rows(&session),
+            (ct.index..=third.index).collect::<Vec<_>>()
+        );
+        // The series covers its six slices; the slices in the range are
+        // among them.
+        assert_eq!(session.selected_files().len(), 6);
+        assert_eq!(window.get_tree_selected_files(), 6);
+        // From the same anchor, back up to the patient row.
+        let patient = &tree_rows(&session)[0];
+        click_holding(window, slint::platform::Key::Shift, patient);
+        assert_eq!(selected_rows(&session), (0..=ct.index).collect::<Vec<_>>());
+        assert_eq!(
+            find(window, &patient.accessible).accessible_item_selected(),
+            Some(true)
+        );
+        // The patient covers all its files.
+        let spec_files = 6 + 1 + 3 + 3;
+        assert_eq!(session.selected_files().len(), spec_files);
+    }
+
+    // Story 1044: Ctrl + click adds a row of any kind, or takes it out;
+    // Cmd + click, which Slint reports as Meta, does the same on macOS.
+    #[test]
+    fn ctrl_or_cmd_click_adds_or_removes_one_row() {
+        let (_dir, session, _) = hnc_and_second("tree-ctrl-cmd-click");
+        let window = session.window();
+        let rows = tree_rows(&session);
+        let (patient, study) = (&rows[0], &rows[1]);
+        let plan = row_from(&session, 0, "rtplan-1.dcm");
+        find(window, &plan.accessible).mock_single_click(PointerEventButton::Left);
+        click_holding(window, slint::platform::Key::Control, study);
+        assert_eq!(selected_rows(&session), [study.index, plan.index]);
+        click_holding(window, slint::platform::Key::Meta, patient);
+        assert_eq!(
+            selected_rows(&session),
+            [patient.index, study.index, plan.index]
+        );
+        // Again takes each out.
+        click_holding(window, slint::platform::Key::Meta, study);
+        click_holding(window, slint::platform::Key::Control, patient);
+        assert_eq!(selected_rows(&session), [plan.index]);
+        assert_eq!(session.selected_files().len(), 1);
+    }
+
+    // Story 1044: right-clicking a row outside the selection selects it
+    // first; right-clicking a row in it keeps the selection.
+    #[test]
+    fn a_right_click_selects_a_row_outside_the_selection_only() {
+        let (_dir, session, _) = hnc_and_second("tree-right-click");
+        let window = session.window();
+        let ct = row_from(&session, 0, "IMRT HN · 6 instances");
+        let second = row_from(&session, 0, "ct-002.dcm");
+        let plan = row_from(&session, 0, "rtplan-1.dcm");
+        find(window, &second.accessible).mock_single_click(PointerEventButton::Left);
+        click_holding(window, slint::platform::Key::Control, &plan);
+        right_click(window, &plan);
+        assert!(menu_titles(window).contains(&"De-identify…".to_owned()));
+        assert_eq!(selected_rows(&session), [second.index, plan.index]);
+        close_menu(window);
+        right_click(window, &ct);
+        assert_eq!(selected_rows(&session), [ct.index]);
+        assert!(matches!(session.selection(), Selection::Series(_)));
+        close_menu(window);
+    }
+
+    // Story 1044: the menu on a patient, study or series has Close; on a
+    // file it does not. Close is enabled there (story 1046). Compare… is
+    // enabled only with exactly two files selected (story 1047). Show in
+    // folder shows the file's folder, and is not offered where the build
+    // cannot (the web).
+    #[test]
+    fn the_context_menu_offers_its_items_by_row_kind() {
+        let (dir, session, links) = hnc_and_second("tree-context-menu");
+        let window = session.window();
+        let closed = Rc::new(std::cell::Cell::new(0));
+        let compared = Rc::new(std::cell::Cell::new(0));
+        let counter = closed.clone();
+        window.on_tree_close(move |_| counter.set(counter.get() + 1));
+        let counter = compared.clone();
+        window.on_tree_compare(move |_| counter.set(counter.get() + 1));
+        let rows = tree_rows(&session);
+        let ct = row_from(&session, 0, "IMRT HN · 6 instances");
+        let plan = row_from(&session, 0, "rtplan-1.dcm");
+        let dose = row_from(&session, 0, "rtdose-1.dcm");
+
+        for row in [&rows[0], &rows[1], &ct] {
+            right_click(window, row);
+            let titles = menu_titles(window);
+            for title in [
+                "Regenerate UIDs…",
+                "Close",
+                "De-identify…",
+                "Check compliance…",
+                "Compare…",
+                "Show in folder",
+            ] {
+                assert!(
+                    titles.contains(&title.to_owned()),
+                    "{title} on {}: {titles:?}",
+                    row.label
+                );
+            }
+            assert!(titles.iter().any(|t| t.starts_with("Bulk Edit")));
+            // Close is enabled: choosing it raises `tree-close`.
+            let before = closed.get();
+            choose(window, "Close");
+            assert_eq!(closed.get(), before + 1, "Close on {}", row.label);
+            close_menu(window);
+        }
+        right_click(window, &plan);
+        let titles = menu_titles(window);
+        assert_eq!(
+            titles,
+            [
+                "De-identify…",
+                "Check compliance…",
+                "Compare…",
+                "Show in folder"
+            ]
+        );
+        // Show in folder shows the plan file itself.
+        choose(window, "Show in folder");
+        assert_eq!(
+            links.shown.borrow().as_slice(),
+            [dir.path("patient/rt/rtplan-1.dcm")]
+        );
+
+        // One file: Compare… is disabled.
+        right_click(window, &plan);
+        choose(window, "Compare…");
+        assert_eq!(compared.get(), 0, "disabled with one file");
+        close_menu(window);
+        // Two files: it is enabled (story 1047).
+        click_holding(window, slint::platform::Key::Control, &dose);
+        assert_eq!(window.get_tree_selected_files(), 2);
+        right_click(window, &dose);
+        choose(window, "Compare…");
+        assert_eq!(compared.get(), 1);
+        // Three files: disabled again.
+        click_holding(window, slint::platform::Key::Control, &ct);
+        assert_eq!(window.get_tree_selected_files(), 8);
+        right_click(window, &dose);
+        choose(window, "Compare…");
+        assert_eq!(compared.get(), 1);
+        close_menu(window);
+
+        // On a series, Show in folder shows its first file.
+        find(window, &ct.accessible).mock_single_click(PointerEventButton::Left);
+        right_click(window, &ct);
+        choose(window, "Show in folder");
+        assert_eq!(
+            links.shown.borrow().last(),
+            Some(&dir.path("patient/ct/ct-001.dcm"))
+        );
+
+        // Where it cannot show a folder, the item is not offered.
+        window.set_can_show_in_folder(false);
+        right_click(window, &plan);
+        assert!(!menu_titles(window).contains(&"Show in folder".to_owned()));
+        close_menu(window);
+    }
+
+    /// The workspace's files as they are now, to show nothing changed them.
+    fn files_now(session: &crate::Session) -> Vec<sigiledit_dicom::DicomFile> {
+        session
+            .workspace()
+            .files()
+            .iter()
+            .map(|f| f.file.clone())
+            .collect()
+    }
+
+    // Story 1047: with two files selected, the menu's Compare… opens
+    // Compare files on them, the file selected first on the left, and
+    // changes no file.
+    #[test]
+    fn compare_in_the_menu_opens_compare_files_on_the_two_files() {
+        let (_dir, session, _) = hnc_and_second("tree-menu-compare");
+        let window = session.window();
+        let before = files_now(&session);
+        let first = row_from(&session, 0, "rtplan-3.dcm");
+        let second = row_from(&session, 0, "rtplan-1.dcm");
+        find(window, &first.accessible).mock_single_click(PointerEventButton::Left);
+        click_holding(window, slint::platform::Key::Control, &second);
+        right_click(window, &second);
+        choose(window, "Compare…");
+        assert!(session.main_view_is_compare());
+        assert_eq!(
+            window.get_compare_header(),
+            "rtplan-3.dcm (rt) vs rtplan-1.dcm (rt)"
+        );
+        assert_eq!(window.get_compare_message(), "");
+        assert!(session.compare_diff().is_some_and(|d| d.differences > 0));
+        assert!(exists(window, "Compare files"));
+        // Leaving the view and toggling *Differences only* change nothing.
+        window.invoke_compare_toggle_differences_only();
+        window.invoke_compare_back();
+        assert_eq!(files_now(&session), before);
+        assert!(session.workspace().pending().is_empty());
+    }
+
+    // Story 1047: a series of two slices is two files: Compare… compares
+    // them in the tree's order. With a third file selected it is disabled,
+    // and choosing it leaves the view as it was.
+    #[test]
+    fn compare_in_the_menu_takes_a_series_of_two_and_not_three_files() {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 2,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = SessionDir::with_files(
+            "tree-menu-compare-series",
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        let ct = row_from(&session, 0, "IMRT HN · 2 instances");
+        right_click(window, &ct);
+        assert_eq!(window.get_tree_selected_files(), 2);
+        choose(window, "Compare…");
+        assert!(session.main_view_is_compare());
+        assert_eq!(
+            window.get_compare_header(),
+            "ct-001.dcm (ct) vs ct-002.dcm (ct)"
+        );
+        window.invoke_compare_back();
+        // A plan as well: three files.
+        let plan = row_from(&session, 0, "rtplan-1.dcm");
+        click_holding(window, slint::platform::Key::Control, &plan);
+        assert_eq!(window.get_tree_selected_files(), 3);
+        right_click(window, &plan);
+        choose(window, "Compare…");
+        close_menu(window);
+        assert_eq!(window.get_main_view(), crate::ui::MainView::Tags);
+        // Even raised, it does nothing with three files.
+        window.invoke_tree_compare(plan.index);
+        assert_eq!(window.get_main_view(), crate::ui::MainView::Tags);
+    }
+
+    // Story 1044: De-identify… and Check compliance… in the menu act on
+    // the selection: every file it covers, across patients.
+    #[test]
+    fn the_menu_acts_on_every_file_the_selection_covers() {
+        let (dir, session, _) = hnc_and_second_with("tree-menu-actions", |dir| {
+            Rc::new(crate::test_support::FakePicker {
+                output_folder: Some(dir.path("out")),
+                ..crate::test_support::FakePicker::default()
+            })
+        });
+        let window = session.window();
+        let rows = tree_rows(&session);
+        // The HNC patient, and a file under the second patient.
+        let second_patient = rows
+            .iter()
+            .position(|row| row.label == "SYNTHETIC^SECOND")
+            .unwrap();
+        let plan = row_from(&session, second_patient, "rtplan-01.dcm");
+        window.invoke_tree_row_clicked(0);
+        window.invoke_tree_row_ctrl_clicked(plan.index);
+        let files = session.selected_files();
+        assert_eq!(files.len(), 6 + 1 + 3 + 3 + 1);
+        right_click(window, &rows[0]);
+        choose(window, "Check compliance…");
+        assert_eq!(window.get_main_view(), crate::ui::MainView::Compliance);
+        assert_eq!(
+            window.get_compliance_scope_text(),
+            format!("Scope: Selected files ({} objects)", 6 + 1 + 3 + 3 + 1 - 5)
+        );
+        window.set_main_view(crate::ui::MainView::Tags);
+        // Right-clicking the patient again, inside the selection, keeps it.
+        right_click(window, &rows[0]);
+        choose(window, "De-identify…");
+        assert!(window.get_deid_open());
+        let scopes: Vec<String> = window
+            .get_deid_scopes()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            scopes[1], "Selected files · 9 series · 14 files · 2 patients",
+            "{scopes:?}"
+        );
+        // It opens on the selection, so writing at once acts on exactly the
+        // selected files: all of the HNC patient's and the second
+        // patient's plan, in a folder per patient.
+        assert_eq!(window.get_deid_scope_index(), 1);
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run());
+        window.invoke_deid_confirmed();
+        assert!(!window.get_deid_result_failed());
+        let mut written = Vec::new();
+        let mut folders = Vec::new();
+        for patient in std::fs::read_dir(dir.path("out")).unwrap() {
+            let patient = patient.unwrap().path();
+            folders.push(patient.clone());
+            let mut stack = vec![patient];
+            while let Some(at) = stack.pop() {
+                for entry in std::fs::read_dir(&at).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        written.push(path);
+                    }
+                }
+            }
+        }
+        assert_eq!(written.len(), files.len(), "{written:?}");
+        assert_eq!(folders.len(), 2, "{folders:?}");
     }
 
     #[test]

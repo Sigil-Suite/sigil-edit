@@ -4,13 +4,28 @@
 
 import { Tokens } from "tokens.slint";
 
-// The top row's search field (Workspace page, Top row; 3.3): 240 px wide,
-// named *Search tags*, with the placeholder *Search tag, keyword or value
-// Ctrl+F* while it is empty. Every keystroke raises `edited` with the text,
-// and Rust filters the tag tree. Drawn from `Tokens` rather than with
-// std-widgets' LineEdit, which takes its colours from `Palette`.
+// The view tab row's search field (Workspace page, Top row; 3.3): 240 px
+// wide where there is room, named *Search tags*, a magnifier at its left and
+// the placeholder *Search tag, keyword or value  Ctrl+F* while it is empty.
+// In a narrow row it gives way before the view tabs, down to its magnifier
+// alone. Every keystroke raises `edited` with the text, and Rust filters the
+// tag tree. Drawn from `Tokens` rather than with std-widgets' LineEdit,
+// which takes its colours from `Palette`.
 export component SearchField inherits Rectangle {
     in-out property <string> text <=> input.text;
+    // Whether the field takes the focus and typing: only while the tag
+    // table is shown, the one thing it filters. Disabled, it stays in its
+    // place, dimmed.
+    in property <bool> enabled: true;
+
+    // Disabling a TextInput does not take its focus away, and a focused
+    // field turns off the view shortcuts (Ctrl+1 …) and the Edit items: so
+    // leaving the tag tree from the field gives the focus up here.
+    changed enabled => {
+        if !self.enabled {
+            input.clear-focus();
+        }
+    }
 
     callback edited(string);
 
@@ -20,20 +35,53 @@ export component SearchField inherits Rectangle {
 
     // Puts the focus in the field: Edit › Search Tags (Ctrl+F).
     public function focus-field() {
-        input.focus();
+        if root.enabled {
+            input.focus();
+        }
     }
 
-    width: 240px;
+    // The magnifier alone, at the narrowest.
+    property <length> icon-width: 24px;
+    property <bool> collapsed: root.width < 64px;
+
+    preferred-width: 240px;
+    max-width: 240px;
+    min-width: root.icon-width;
+    horizontal-stretch: 1;
     height: 24px;
     border-radius: 6px;
     border-width: 1px;
     border-color: input.has-focus ? Tokens.accent : Tokens.line2;
     background: Tokens.sunk;
+    opacity: root.enabled ? 1 : 0.5;
+    clip: true;
+
+    // A circle and its handle.
+    Path {
+        x: 6px;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: Tokens.muted;
+        stroke-width: 1.5px;
+        commands: "M 8.5 5 A 3.5 3.5 0 1 1 1.5 5 A 3.5 3.5 0 1 1 8.5 5 Z M 7.5 7.5 L 11 11";
+        accessible-role: none;
+    }
+
+    // Clicking the magnifier of a collapsed field still focuses it.
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            input.focus();
+        }
+    }
 
     // Under the input, so the caret draws over it.
-    if input.text == "": Text {
-        x: 8px;
-        width: parent.width - 16px;
+    if input.text == "" && !root.collapsed: Text {
+        x: 24px;
+        width: max(0px, parent.width - 32px);
         height: parent.height;
         text: "Search tag, keyword or value  Ctrl+F";
         color: Tokens.muted;
@@ -43,9 +91,10 @@ export component SearchField inherits Rectangle {
     }
 
     input := TextInput {
-        x: 8px;
-        width: parent.width - 16px;
+        x: 24px;
+        width: max(0px, parent.width - 32px);
         height: parent.height;
+        enabled: root.enabled;
         color: Tokens.fg;
         selection-background-color: Tokens.accentbg;
         selection-foreground-color: Tokens.fg;
@@ -55,6 +104,7 @@ export component SearchField inherits Rectangle {
         accessible-role: text-input;
         accessible-label: "Search tags";
         accessible-value: self.text;
+        accessible-enabled: root.enabled;
         edited => {
             root.edited(self.text);
         }

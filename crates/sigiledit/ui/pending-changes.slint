@@ -5,6 +5,7 @@
 import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { CardButton, WarnBanner } from "controls.slint";
+import { DialogSize, Glow } from "glow.slint";
 
 // One changed element of a command, on a line of its own.
 export struct PendingLine {
@@ -28,6 +29,11 @@ export struct PendingCard {
     // What changed.
     title: string,
     lines: [PendingLine],
+    // Whether the lines are behind a *Show …* disclosure: more than a few,
+    // as in a bulk edit of 179 files. None is drawn until it is opened.
+    folded: bool,
+    // What the disclosure counts, such as *179 files* or *12 changes*.
+    fold-label: string,
     // The patients it touches.
     patients: string,
 }
@@ -82,9 +88,14 @@ component PanelButton inherits Rectangle {
 // One command's card (Workspace page, Pending changes): `bg`, a `line`
 // border, 8 px radius. The source badge in capitals, an agent's tool in
 // muted mono beside it, and where the edit is; what changed, one muted line
-// per changed element, and the patients.
+// per changed element, and the patients. A command with many lines, such
+// as a bulk edit of many files, is one card whose lines are behind *Show
+// 179 files*, which opens and closes them (bug 1035).
 component PendingCardView inherits Rectangle {
     in property <PendingCard> data;
+    // Whether the folded lines are open.
+    property <bool> expanded: false;
+    property <bool> lines-shown: !root.data.folded || root.expanded;
 
     background: Tokens.bg;
     border-color: Tokens.line;
@@ -134,6 +145,7 @@ component PendingCardView inherits Rectangle {
                 font-size: Tokens.small-size;
                 vertical-alignment: center;
                 overflow: elide;
+                min-width: 0;
                 horizontal-stretch: 1;
             }
         }
@@ -142,13 +154,42 @@ component PendingCardView inherits Rectangle {
             text: root.data.title;
             color: Tokens.fg;
             wrap: word-wrap;
+            min-width: 0;
         }
 
-        for line in root.data.lines: Text {
-            text: line.text;
-            color: line.overridden ? Tokens.err : Tokens.muted;
+        if root.data.folded: Text {
+            text: (root.expanded ? "Hide " : "Show ") + root.data.fold-label;
+            color: Tokens.accent;
             font-size: Tokens.small-size;
-            wrap: word-wrap;
+            overflow: elide;
+            min-width: 0;
+            accessible-role: button;
+            accessible-label: self.text;
+            accessible-expandable: true;
+            accessible-expanded: root.expanded;
+            accessible-action-default => {
+                root.expanded = !root.expanded;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.expanded = !root.expanded;
+                }
+            }
+        }
+
+        // Not built while folded, however many lines the command has.
+        if root.lines-shown: VerticalLayout {
+            spacing: 4px;
+
+            for line in root.data.lines: Text {
+                text: line.text;
+                color: line.overridden ? Tokens.err : Tokens.muted;
+                font-size: Tokens.small-size;
+                wrap: word-wrap;
+                min-width: 0;
+            }
         }
 
         Text {
@@ -156,6 +197,7 @@ component PendingCardView inherits Rectangle {
             color: Tokens.muted;
             font-size: Tokens.small-size;
             overflow: elide;
+            min-width: 0;
         }
     }
 }
@@ -202,9 +244,12 @@ export component PendingChanges inherits Rectangle {
         scroll := ScrollView {
             vertical-stretch: 1;
 
+            // Packed to the top, each part at its own height, however tall
+            // the panel (bug 1035).
             VerticalLayout {
                 width: scroll.visible-width;
                 spacing: 8px;
+                alignment: start;
 
                 HorizontalLayout {
                     spacing: 8px;
@@ -214,6 +259,7 @@ export component PendingChanges inherits Rectangle {
                         color: Tokens.fg;
                         font-weight: 600;
                         overflow: elide;
+                        min-width: 0;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                     }
@@ -226,8 +272,10 @@ export component PendingChanges inherits Rectangle {
                     }
                 }
 
+                // The select keeps its own height, the label centred on it.
                 HorizontalLayout {
                     spacing: 8px;
+                    vertical-stretch: 0;
 
                     Text {
                         text: "Patient";
@@ -237,6 +285,7 @@ export component PendingChanges inherits Rectangle {
                     }
 
                     ComboBox {
+                        vertical-stretch: 0;
                         horizontal-stretch: 1;
                         model: root.patients;
                         current-index <=> root.patient-index;
@@ -290,7 +339,9 @@ export component PendingChanges inherits Rectangle {
 
 // A card that asks before an action that cannot be undone (Dialogs and
 // states page's shared card): the title, the text, *Cancel* and the action,
-// which is primary and last.
+// which is primary and last. A small dialog: its edge glows in the accent
+// colour, or on a danger card in the error colour, pulsing slowly (story
+// 1046; `glow.slint`).
 export component ConfirmCard inherits Rectangle {
     in property <string> title;
     in property <string> text;
@@ -301,6 +352,8 @@ export component ConfirmCard inherits Rectangle {
     // A confirmation of something risky: an `errline` border and the
     // action button in `err`.
     in property <bool> danger: false;
+    // Whether its edge glows.
+    in property <bool> glow: true;
 
     callback cancel();
     callback secondary();
@@ -310,10 +363,26 @@ export component ConfirmCard inherits Rectangle {
     border-color: root.danger ? Tokens.errline : Tokens.line2;
     border-width: 1px;
     border-radius: 10px;
-    drop-shadow-blur: 12px;
-    drop-shadow-color: Tokens.shadow;
+    // The glow's colour: the ring is drawn over the edge, so on a danger
+    // card it is the error colour, or the red edge would not show.
+    property <color> glow-color: root.danger ? Tokens.err : Tokens.accent;
+    // The glow spreads outside the edge as a shadow in its colour, as
+    // strong as the ring.
+    drop-shadow-blur: edge-glow.lit ? 18px : 12px;
+    drop-shadow-color: edge-glow.lit ? root.glow-color.with-alpha(0.55 * edge-glow.strength) : Tokens.shadow;
     accessible-role: groupbox;
     accessible-label: root.title;
+
+    edge-glow := Glow {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        size-class: DialogSize.small;
+        on: root.glow;
+        ring-color: root.glow-color;
+    }
 
     VerticalLayout {
         padding: 16px;

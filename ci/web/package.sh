@@ -9,7 +9,9 @@
 # `unsupported.js`, which decide which of the two shows, the JavaScript
 # glue `wasm-bindgen` writes (`sigiledit.js` and its `snippets`), the
 # WebAssembly (`sigiledit_bg.wasm`), and the favicon, web app icons and
-# manifest `icon-gen web` generates from the one icon source. There is no
+# manifest `icon-gen web` generates from the one icon source, and the
+# Instructions for Use as one self-contained HTML file, `ifu.html`, which
+# Help › Instructions for Use opens in a new tab (`tools/ifu`). There is no
 # server code. The folder is emptied first. Needs the
 # wasm32-unknown-unknown target and `wasm-bindgen` at the version of
 # `wasm-bindgen` in Cargo.lock. Run from the repository root.
@@ -44,6 +46,11 @@ wasm-bindgen --target web --no-typescript --out-name sigiledit --out-dir "$out" 
 cp crates/sigiledit/web/index.html crates/sigiledit/web/start.js \
   crates/sigiledit/web/support.js crates/sigiledit/web/unsupported.js "$out/"
 cargo run --quiet --release --locked -p icon-gen -- web assets/icon/sigiledit-icon.svg "$out" >/dev/null
+cargo run --quiet --release --locked -p ifu -- html "$out/ifu.html" >/dev/null
+if [[ ! -s $out/ifu.html ]]; then
+  echo "##[error]the web build has no Instructions for Use (ifu.html)" >&2
+  exit 1
+fi
 
 # Static files only: HTML, JavaScript, WebAssembly, icons and the manifest.
 unexpected=$(find "$out" -type f ! \( -name '*.html' -o -name '*.js' -o -name '*.wasm' \

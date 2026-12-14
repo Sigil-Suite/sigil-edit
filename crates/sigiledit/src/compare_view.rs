@@ -6,9 +6,13 @@
 //! comparison [`sigiledit_model::diff`] made of them, and the rows on
 //! screen, drawn into one model the window's list shows.
 //!
-//! - **Two files.** With exactly two instances selected in the patient
-//!   tree, View › Compare Files… compares them, the first in load order as
-//!   the first file.
+//! - **Two files.** With exactly two files covered by the patient tree's
+//!   selection, View › Compare Files… and the tree's right-click Compare…
+//!   (story 1047) compare them ([`crate::patient_tree::TreeState::compare_pair`]).
+//!   Two files selected alone are in the order they were selected, the
+//!   first selected on the left; two covered otherwise, as by a series of
+//!   two slices, are in the tree's order. Compare works on two files only,
+//!   never on two series or two patients.
 //! - **Before and after.** With exactly one instance selected that has
 //!   pending edits, it compares the file as it is on disk, which the
 //!   [`EditSource`] keeps, with the file as its pending edits leave it. The
@@ -17,6 +21,8 @@
 //! - Otherwise the view says what to select.
 //!
 //! *Differences only*, ticked at first, hides the rows that are the same.
+//! It keeps Pixel Data that is *Not compared*: read header-first on both
+//! sides, it may differ though its length and frames do not.
 //! Nothing here changes a file or writes anything. The model is set on the
 //! window once and refilled in place.
 
@@ -107,6 +113,19 @@ impl CompareState {
                 .map(Compared::Edits),
             _ => None,
         };
+        self.differences_only = true;
+        self.rerun(workspace, edits);
+    }
+
+    /// Compares the open files `first` and `second`, `first` on the left,
+    /// as the tree's Compare… does. *Differences only* is ticked again.
+    pub fn open_files(
+        &mut self,
+        workspace: &Workspace,
+        [first, second]: [FileId; 2],
+        edits: &dyn EditSource,
+    ) {
+        self.compared = Some(Compared::Files(first, second));
         self.differences_only = true;
         self.rerun(workspace, edits);
     }
@@ -227,6 +246,7 @@ fn ui_row(row: &DiffRow) -> CompareRow {
         status: match row.status {
             DiffStatus::Same => CompareStatus::Same,
             DiffStatus::Changed => CompareStatus::Changed,
+            DiffStatus::NotCompared => CompareStatus::NotCompared,
             DiffStatus::Added => CompareStatus::Added,
             DiffStatus::Removed => CompareStatus::Removed,
         },
@@ -452,10 +472,42 @@ mod tests {
         window.invoke_tree_row_ctrl_clicked(tree_row(&session, "rtdose-01.dcm", 0));
         window.invoke_open_compare();
         assert_eq!(window.get_compare_message(), SELECT_TWO);
-        // A series.
-        window.invoke_tree_row_clicked(tree_row(&session, "RTPLAN · PLAN01", 0));
+        // A series of three slices.
+        window.invoke_tree_row_clicked(tree_row(&session, "CT-Sim · 3 instances", 0));
         window.invoke_open_compare();
         assert_eq!(window.get_compare_message(), SELECT_TWO);
+    }
+
+    // Story 1047: a series of two files, the plan and its copy, which
+    // share a series, is two files: View › Compare Files… compares them,
+    // in the tree's order, as the tree's Compare… does.
+    #[test]
+    fn a_series_of_two_files_is_compared_in_the_trees_order() {
+        let (_dir, session) = opened("compare-series-of-two");
+        let window = session.window();
+        window.invoke_tree_row_clicked(tree_row(&session, "RTPLAN · PLAN01", 0));
+        assert_eq!(session.selected_files().len(), 2);
+        window.invoke_open_compare();
+        assert!(session.main_view_is_compare());
+        assert_eq!(window.get_compare_message(), "");
+        assert_eq!(window.get_compare_count(), "4 differences");
+        let [first, second] = session.selected_files()[..] else {
+            panic!("two files");
+        };
+        let workspace = session.workspace();
+        let name = |id: FileId| {
+            let open = workspace.get(id).unwrap();
+            (open.location.file_name().to_owned(), open.location.clone())
+        };
+        let ((a, at), (b, bt)) = (name(first), name(second));
+        assert_eq!(
+            window.get_compare_header(),
+            format!(
+                "{a} ({}) vs {b} ({})",
+                duplicate_location(&at, &bt),
+                duplicate_location(&bt, &at)
+            )
+        );
     }
 
     #[test]
@@ -563,6 +615,366 @@ mod tests {
         window.invoke_compare_toggle_differences_only();
         window.invoke_compare_back();
         assert_eq!(files(&session), before);
+    }
+
+    /// The HNC_001-shaped patient (Feature F16, decision 2), its CT made
+    /// small, in `patient/`, opened in a session whose output folder for
+    /// copies and De-identify is `out/`.
+    fn hnc_opened(test: &str) -> (SessionDir, Session) {
+        let spec = test_corpus::HncSpec {
+            ct_slices: 6,
+            image_size: 16,
+            ..test_corpus::HncSpec::QUICK
+        };
+        let dir = SessionDir::with_files(
+            test,
+            test_corpus::hnc_session(test_corpus::DEFAULT_SEED, &spec),
+        );
+        let picker = Rc::new(crate::test_support::FakePicker {
+            output_folder: Some(dir.path("out")),
+            ..crate::test_support::FakePicker::default()
+        });
+        let session = open_session(picker);
+        session.open_paths(vec![dir.path("patient")]);
+        (dir, session)
+    }
+
+    /// The open file named `name` in a folder named `folder`.
+    fn file_in(session: &Session, folder: &str, name: &str) -> FileId {
+        session
+            .workspace()
+            .files()
+            .iter()
+            .find(|f| f.location.file_name() == name && in_folder(&f.location, folder))
+            .unwrap_or_else(|| panic!("{folder}/{name}"))
+            .id
+    }
+
+    /// The one open file under the folder `root`, such as a copy written
+    /// there, whatever the name the copy was given.
+    fn only_file_under(session: &Session, root: &std::path::Path) -> FileId {
+        let under: Vec<FileId> = session
+            .workspace()
+            .files()
+            .iter()
+            .filter(|f| matches!(&f.location, Location::Disk(path) if path.starts_with(root)))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(under.len(), 1, "one file under {}", root.display());
+        under[0]
+    }
+
+    /// Selects the files `first` and then `second`, with a click and a
+    /// Ctrl-click on their rows, and chooses the tree's Compare… on the
+    /// second, as its right-click menu does.
+    fn compare_from_the_tree(session: &Session, first: FileId, second: FileId) {
+        let window = session.window();
+        let row_of = |file: FileId| -> i32 {
+            let name = session
+                .workspace()
+                .get(file)
+                .unwrap()
+                .location
+                .file_name()
+                .to_owned();
+            // Of the rows with the file's name, the one that shows it.
+            let rows: Vec<i32> = window
+                .get_tree_rows()
+                .iter()
+                .filter(|row| row.label == name.as_str())
+                .map(|row| row.index)
+                .collect();
+            rows.into_iter()
+                .find(|&index| {
+                    window.invoke_tree_row_clicked(index);
+                    session.shown_file() == Some(file)
+                })
+                .unwrap_or_else(|| panic!("a tree row for {name}"))
+        };
+        let (a, b) = (row_of(first), row_of(second));
+        window.invoke_tree_row_clicked(a);
+        window.invoke_tree_row_ctrl_clicked(b);
+        assert_eq!(session.selected_files().len(), 2);
+        window.invoke_tree_compare(b);
+        assert!(session.main_view_is_compare());
+    }
+
+    /// The row on screen named `name` (with its place) and tagged `tag`.
+    fn row_named<'a>(rows: &'a [CompareRow], tag: &str, name: &str) -> &'a CompareRow {
+        rows.iter()
+            .find(|row| row.tag == tag && row.name == name)
+            .unwrap_or_else(|| panic!("a row {tag} {name}: {rows:#?}"))
+    }
+
+    /// Checks the three kinds of difference are marked apart: each status
+    /// is its own, and the accessible label starts with it, so a screen
+    /// reader says it.
+    fn assert_marked(row: &CompareRow, status: CompareStatus) {
+        assert_eq!(row.status, status, "{row:?}");
+        let word = match status {
+            CompareStatus::Same => "Same",
+            CompareStatus::Changed => "Changed",
+            CompareStatus::NotCompared => "Not compared",
+            CompareStatus::Added => "Added",
+            CompareStatus::Removed => "Removed",
+        };
+        let expected = format!("{word}, {} {}, ", row.tag, row.name);
+        assert!(row.accessible.starts_with(&expected), "{row:?}");
+        match status {
+            CompareStatus::Added => assert_eq!(row.left_kind, CompareValueKind::Absent),
+            CompareStatus::Removed => assert_eq!(row.right_kind, CompareValueKind::Absent),
+            _ => {
+                assert_ne!(row.left_kind, CompareValueKind::Absent);
+                assert_ne!(row.right_kind, CompareValueKind::Absent);
+            }
+        }
+    }
+
+    // Story 1047: two RT Plans of the HNC_001-shaped patient, of seven
+    // beams and of five, from the tree's Compare…: a changed value at the
+    // top level and in a control point, and the beams only the first plan
+    // has, item and elements, are each marked as theirs.
+    #[test]
+    fn two_hnc_plans_mark_changed_values_and_beams_in_one_plan_only() {
+        let (_dir, session) = hnc_opened("compare-hnc-plans");
+        let window = session.window();
+        let seven = file_in(&session, "rt", "rtplan-1.dcm");
+        let five = file_in(&session, "rt", "rtplan-3.dcm");
+        compare_from_the_tree(&session, seven, five);
+        assert_eq!(
+            window.get_compare_header(),
+            "rtplan-1.dcm (rt) vs rtplan-3.dcm (rt)"
+        );
+        let shown = rows(window);
+        // A changed value at the top level.
+        let label = row_named(&shown, "(300A,0002)", "RT Plan Label");
+        assert_marked(label, CompareStatus::Changed);
+        assert_eq!(
+            (label.left.as_str(), label.right.as_str()),
+            ("HN_IMRT_1", "HN_IMRT_3")
+        );
+        // A changed value in a sequence, with its place: the second beam's
+        // Gantry Angle, 360 / 7 against 360 / 5.
+        let angle = row_named(&shown, "(300A,011E)", "Gantry Angle [beam 2, cp 1]");
+        assert_marked(angle, CompareStatus::Changed);
+        assert_eq!((angle.left.as_str(), angle.right.as_str()), ("51", "72"));
+        let beams = row_named(&shown, "(300A,0080)", "Number of Beams [fraction group 1]");
+        assert_marked(beams, CompareStatus::Changed);
+        // Beams 6 and 7 are only in the first plan: each an item row, with
+        // its elements beneath it, Removed.
+        for beam in [6, 7] {
+            let item = row_named(
+                &shown,
+                "(300A,00B0)",
+                &format!("Beam Sequence [beam {beam}]"),
+            );
+            assert_marked(item, CompareStatus::Removed);
+            assert_eq!(item.left, "17 elements");
+            let inner = row_named(
+                &shown,
+                "(300A,011E)",
+                &format!("Gantry Angle [beam {beam}, cp 1]"),
+            );
+            assert_marked(inner, CompareStatus::Removed);
+        }
+        assert!(
+            !shown.iter().any(|row| row.name == "Beam Sequence [beam 5]"),
+            "beam 5 is in both"
+        );
+        // A sequence on both sides is no difference itself: *Differences
+        // only* hides its row, not the differences in its items.
+        assert!(!shown.iter().any(|row| row.name == "Beam Sequence"));
+        // The other way round, the same beams are Added.
+        compare_from_the_tree(&session, five, seven);
+        let shown = rows(window);
+        let item = row_named(&shown, "(300A,00B0)", "Beam Sequence [beam 7]");
+        assert_marked(item, CompareStatus::Added);
+        assert_eq!(item.right, "17 elements");
+        let angle = row_named(&shown, "(300A,011E)", "Gantry Angle [beam 2, cp 1]");
+        assert_eq!((angle.left.as_str(), angle.right.as_str()), ("72", "51"));
+    }
+
+    // Story 1047: an HNC plan and its copy written after edits through the
+    // session: the changed angle in a control point, the element deleted,
+    // and the beam removed are each marked as theirs.
+    #[test]
+    fn an_original_and_its_edited_copy_mark_each_edit() {
+        let (dir, session) = hnc_opened("compare-hnc-edited");
+        let window = session.window();
+        let plan = file_in(&session, "rt", "rtplan-1.dcm");
+        let first_point = vec![
+            sigiledit_model::PathStep {
+                sequence: 0x300A_00B0,
+                item: 0,
+            },
+            sigiledit_model::PathStep {
+                sequence: 0x300A_0111,
+                item: 0,
+            },
+        ];
+        session
+            .apply(
+                CommandKind::SetValue,
+                vec![Edit::set_value(
+                    plan,
+                    ElementPath::nested(first_point, 0x300A_011E),
+                    "15",
+                )],
+                Source::User,
+            )
+            .unwrap();
+        session
+            .apply(
+                CommandKind::DeleteElement,
+                vec![Edit::delete_element(plan, ElementPath::top(0x300A_0007))],
+                Source::User,
+            )
+            .unwrap();
+        session
+            .apply(
+                CommandKind::ItemRemove,
+                vec![Edit::RemoveItem {
+                    file: plan,
+                    sequence: ElementPath::top(0x300A_00B0),
+                    index: 6,
+                }],
+                Source::User,
+            )
+            .unwrap();
+        // Write Copies… of the plan alone, to `out/`; the edits are then
+        // dropped, so the plan in the workspace is as on disk.
+        window.invoke_tree_row_clicked(tree_row(&session, "rtplan-1.dcm", 0));
+        assert_eq!(session.selected_files(), [plan]);
+        assert!(session.open_copies_dialog());
+        click_button(window, "Choose…");
+        click_button(window, "Write 1 copy");
+        assert!(!window.get_save_open(), "{}", window.get_save_error());
+        assert!(session.workspace().pending().is_empty());
+        session.open_paths(vec![dir.path("out")]);
+        let copy = only_file_under(&session, &dir.path("out"));
+        compare_from_the_tree(&session, plan, copy);
+        assert_eq!(window.get_compare_count(), "3 differences");
+        let shown = rows(window);
+        let angle = row_named(&shown, "(300A,011E)", "Gantry Angle [beam 1, cp 1]");
+        assert_marked(angle, CompareStatus::Changed);
+        assert_eq!((angle.left.as_str(), angle.right.as_str()), ("0", "15"));
+        let time = row_named(&shown, "(300A,0007)", "RT Plan Time");
+        assert_marked(time, CompareStatus::Removed);
+        let beam = row_named(&shown, "(300A,00B0)", "Beam Sequence [beam 7]");
+        assert_marked(beam, CompareStatus::Removed);
+        // Comparing changed neither file.
+        assert!(session.workspace().pending().is_empty());
+    }
+
+    // Story 1047: an HNC plan and its de-identified copy, written by
+    // De-identify (bug 1043's output): the identifiers and UIDs replaced,
+    // at the top level and inside the plan's sequences, are Changed, and
+    // the attributes De-identify removed are Removed.
+    #[test]
+    fn an_original_and_its_de_identified_copy_mark_what_de_identify_changed() {
+        let (dir, session) = hnc_opened("compare-hnc-deid");
+        let window = session.window();
+        let plan = file_in(&session, "rt", "rtplan-1.dcm");
+        window.invoke_tree_row_clicked(tree_row(&session, "rtplan-1.dcm", 0));
+        window.invoke_deidentify_requested();
+        assert!(window.get_deid_open());
+        window.invoke_deid_choose_output_folder();
+        assert!(window.get_deid_can_run());
+        window.invoke_deid_confirmed();
+        assert!(!window.get_deid_result_failed());
+        session.open_paths(vec![dir.path("out")]);
+        let copy = only_file_under(&session, &dir.path("out"));
+        compare_from_the_tree(&session, plan, copy);
+        let shown = rows(window);
+        for (tag, name) in [
+            ("(0010,0010)", "Patient's Name"),
+            ("(0010,0020)", "Patient ID"),
+            ("(0008,0018)", "SOP Instance UID"),
+        ] {
+            assert_marked(row_named(&shown, tag, name), CompareStatus::Changed);
+        }
+        // The structure set it references was given a new UID too, and
+        // each beam's machine name was emptied: changes inside sequences,
+        // each with its place.
+        let reference = row_named(
+            &shown,
+            "(0008,1155)",
+            "Referenced SOP Instance UID [referenced Structure Set 1]",
+        );
+        assert_marked(reference, CompareStatus::Changed);
+        for beam in 1..=7 {
+            let machine = row_named(
+                &shown,
+                "(300A,00B2)",
+                &format!("Treatment Machine Name [beam {beam}]"),
+            );
+            assert_marked(machine, CompareStatus::Changed);
+            assert_eq!(machine.right_kind, CompareValueKind::Empty);
+        }
+        // What De-identify removed is only in the original.
+        for (tag, name) in [
+            ("(0008,0080)", "Institution Name"),
+            ("(0008,103E)", "Series Description"),
+        ] {
+            assert_marked(row_named(&shown, tag, name), CompareStatus::Removed);
+        }
+    }
+
+    // Story 1047: two CT slices of the HNC patient: where each slice is is
+    // Changed; nothing is in one slice only. Their Pixel Data, read
+    // header-first, alike in its length, encapsulation and frames, is Not
+    // compared, never Same, as the pixels differ, and is still listed with
+    // Differences only; it is no difference.
+    #[test]
+    fn two_hnc_ct_slices_mark_their_place_changed_and_their_pixels_not_compared() {
+        let (_dir, session) = hnc_opened("compare-hnc-ct");
+        let window = session.window();
+        let first = file_in(&session, "ct", "ct-003.dcm");
+        let second = file_in(&session, "ct", "ct-004.dcm");
+        compare_from_the_tree(&session, first, second);
+        assert_eq!(
+            window.get_compare_header(),
+            "ct-003.dcm (ct) vs ct-004.dcm (ct)"
+        );
+        let shown = rows(window);
+        let number = row_named(&shown, "(0020,0013)", "Instance Number");
+        assert_marked(number, CompareStatus::Changed);
+        assert_eq!((number.left.as_str(), number.right.as_str()), ("3", "4"));
+        for (tag, name) in [
+            ("(0020,0032)", "Image Position (Patient)"),
+            ("(0020,1041)", "Slice Location"),
+            ("(0008,0018)", "SOP Instance UID"),
+        ] {
+            assert_marked(row_named(&shown, tag, name), CompareStatus::Changed);
+        }
+        let pixels = row_named(&shown, "(7FE0,0010)", "Pixel Data");
+        assert_marked(pixels, CompareStatus::NotCompared);
+        assert_eq!(
+            (pixels.left_kind, pixels.right_kind),
+            (CompareValueKind::Summary, CompareValueKind::Summary)
+        );
+        assert_eq!(pixels.left, pixels.right);
+        assert!(
+            shown
+                .iter()
+                .all(|row| row.status == CompareStatus::Changed || row == pixels),
+            "{shown:#?}"
+        );
+        let changed = shown.len() - 1;
+        assert_eq!(
+            window.get_compare_count(),
+            format!("{changed} differences"),
+            "Not compared is no difference"
+        );
+    }
+
+    /// Clicks the button labelled `label`.
+    fn click_button(window: &AppWindow, label: &str) {
+        ElementHandle::find_by_accessible_label(window, label)
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("a button labelled {label:?}"))
+            .mock_single_click(PointerEventButton::Left);
+        slint::platform::update_timers_and_animations();
     }
 
     #[test]

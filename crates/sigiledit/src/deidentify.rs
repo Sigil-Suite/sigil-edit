@@ -21,13 +21,24 @@
 //!
 //! - **Title bar:** the patient's name and *always written as copies*; the
 //!   scope list, *Whole patient*, and the selection in the patient tree
-//!   when there is one, each with its series and file counts.
+//!   when there is one, each with its series and file counts. The
+//!   selection holds every file it covers, whichever patients they belong
+//!   to (story 1044); one that spans patients says how many, and each
+//!   patient is then de-identified as one of its own with a pseudonym of
+//!   its own ([`pseudonyms`]), in one run, one output folder and one change
+//!   report. Patient Name and Patient ID cannot be typed then, and no
+//!   values are saved.
 //! - **Profile options:** the seven of [`OFFERED`], all off when the dialog
 //!   opens. Clean Pixel Data is never offered ([`PIXEL_NOTE`]); nor is
 //!   *Retain Safe Private*: the engine has no list of safe private
 //!   attributes, so private elements are always removed ([`PRIVATE_NOTE`]).
 //!   *Retain UIDs* and *Regenerate UIDs* exclude each other: while one is
 //!   ticked the other is unticked and disabled.
+//! - **Keep structure names** ([`KEEP_NAMES_TEXT`]): ticked when the dialog
+//!   opens, it keeps ROI Name (3006,0026), which the Basic Profile empties
+//!   ([`DeidOptions::keep_structure_names`]). It is not a PS3.15 option, and
+//!   the note under the options says so ([`STRUCTURE_NAMES_NOTE`]); *Clean
+//!   Descriptors* wins over it.
 //! - **Replacement values:** Patient Name, Patient ID and Patient's Birth
 //!   Date, the *Date offset*, Study Description while *Clean Descriptors*
 //!   is on, and each attribute added with *+ Add attribute…*
@@ -35,6 +46,12 @@
 //!   overrides the profile's; an empty field keeps it ([`row_note`]). A
 //!   value its VR or VM does not allow is marked with the reason and stops
 //!   the run ([`DeidentifyState::can_run`]).
+//! - **Pseudonym:** Patient Name and Patient ID open filled with a
+//!   pseudonym ([`default_pseudonym`]: `ANON-0001`, or the next one that
+//!   holds no loaded patient's Patient ID or name, as the run checks it),
+//!   so the copies are one patient with an ID. Saved values win over it.
+//!   Clearing the field leaves the value empty, as the profile does, and
+//!   the row says so; saved with the field empty, it stays empty.
 //! - **Date offset:** whole signed days ([`parse_offset`]). When none is
 //!   typed, a random one drawn when the dialog opens is used and shown.
 //!   Typing one turns *Retain Longitudinal Temporal Information with
@@ -49,7 +66,11 @@
 //!   and the files whose Burned In Annotation (0028,0301) is YES, named
 //!   when there are any, and the files that may contain burned-in text
 //!   ([`sigiledit_model::deid::burned_in`]), which are still written; the
-//!   four statements; and the dry run, worked out again after every change.
+//!   four statements; and the dry run, worked out again after every change,
+//!   with its warnings: among them, files in scope that share a SOP
+//!   Instance UID ([`shared_uid_note`]), whose copies would share a new one.
+//!   The change report lists each UID replaced with its new UID
+//!   ([`Prepared::uid_pairs`]).
 //!   After a run: the copies written, the output folder and the report,
 //!   or why nothing was written, and each file not written with why.
 
@@ -85,6 +106,19 @@ pub const PIXEL_NOTE: &str = "Clean Pixel Data is not offered: SigilEdit never c
 /// Under the options: the engine keeps no private element.
 pub const PRIVATE_NOTE: &str =
     "Private elements are always removed. Retain Safe Private is not offered yet.";
+/// The *Keep structure names* checkbox: SigilEdit's own, not the profile's.
+pub const KEEP_NAMES_TEXT: &str = "Keep structure names (not part of the Basic profile)";
+/// Under the options: what happens to structure names.
+pub const STRUCTURE_NAMES_NOTE: &str = "PS3.15 Table E.1-1 empties ROI Name in the Basic profile. SigilEdit keeps structure names unless you untick Keep structure names or tick Clean Descriptors. Other structure text (description, generation description, observation label) is still removed.";
+/// The pseudonym's prefix: Patient Name and Patient ID open as
+/// `ANON-0001` ([`default_pseudonym`]).
+pub const PSEUDONYM_PREFIX: &str = "ANON-";
+/// The note of an empty Patient Name or Patient ID row, which the profile
+/// empties.
+pub const LEFT_EMPTY: &str = "left empty";
+/// The same, where the profile gives a dummy value to a Type 1 attribute
+/// (Patient ID's `Z/D`).
+pub const LEFT_EMPTY_OR_DUMMY: &str = "left empty, or a dummy value where one is required";
 /// The *Regenerate UIDs* checkbox (7.7).
 pub const REGENERATE_TEXT: &str =
     "Regenerate UIDs, and update every reference to them in the copies";
@@ -99,7 +133,7 @@ pub const OFFSET_NAME: &str = "Date offset";
 pub const STATEMENTS: [&str; 4] = [
     "Originals are never modified.",
     "Output folders are named Patient/Study/Series from the new values.",
-    "The change log lists which tags changed, not their old values.",
+    "The change log lists which tags changed, and each UID replaced with its new UID. It holds no other old value.",
     "No backups are written into the output folder.",
 ];
 /// Under the burned-in lists (7.6).
@@ -120,6 +154,13 @@ pub const CLOSE_TEXT: &str = "Close";
 pub const CHOOSE_FOLDER: &str = "Choose an output folder.";
 /// The note when loaded files are outside the scope (7.7).
 pub const OUTSIDE_SCOPE_NOTE: &str = "Loaded files outside the chosen scope are not changed.";
+/// The note of the Patient Name and Patient ID rows while the scope spans
+/// patients (story 1044): each patient gets a pseudonym of its own, which
+/// cannot be typed.
+pub const PER_PATIENT_NOTE: &str = "ANON-nnnn per patient: each patient gets its own";
+/// The note of a row whose value was saved for the dialog's patient, while
+/// the scope spans patients: it is left out, so no other patient gets it.
+pub const SAVED_FOR_ONE_NOTE: &str = "saved for one patient: not used across patients";
 
 /// (0010,0010) Patient's Name.
 const PATIENT_NAME: u32 = 0x0010_0010;
@@ -218,6 +259,10 @@ pub fn value_problem(tag: u32, text: &str) -> Option<String> {
 /// - a value typed where the profile replaces the value: *replaces
 ///   profile default*; where it keeps or removes the element, the value is
 ///   not used, and the note says so;
+/// - an empty Patient Name or Patient ID field, the user's choice, as the
+///   dialog opens them with a pseudonym: *left empty* ([`LEFT_EMPTY`]), or
+///   [`LEFT_EMPTY_OR_DUMMY`] for Patient ID, whose `Z/D` gives a dummy
+///   where an IOD needs a value;
 /// - an empty field, when an offered option's column gives the action:
 ///   *Clean Descriptors on*;
 /// - otherwise what the profile does: *Type 2: kept empty*, *emptied*,
@@ -236,6 +281,9 @@ pub fn row_note(tag: u32, typed: &str, options: &DeidOptions) -> String {
             _ => "replaces profile default".to_owned(),
         };
     }
+    if let Some(note) = left_empty(tag, resolved.rule) {
+        return note.to_owned();
+    }
     if let Some(option) = resolved.column.filter(|option| OFFERED.contains(option)) {
         return format!("{} on", option_label(option));
     }
@@ -252,10 +300,72 @@ pub fn row_note(tag: u32, typed: &str, options: &DeidOptions) -> String {
     }
 }
 
+/// Whether `tag` is one the dialog opens with a pseudonym: Patient Name
+/// or Patient ID.
+fn is_pseudonym_row(tag: u32) -> bool {
+    tag == PATIENT_NAME || tag == PATIENT_ID
+}
+
+/// What an empty Patient Name or Patient ID row says, under `rule`, the
+/// profile's: [`LEFT_EMPTY`], or [`LEFT_EMPTY_OR_DUMMY`] where the
+/// attribute's strictest Type gives a dummy; `None` for another row.
+fn left_empty(tag: u32, rule: Rule) -> Option<&'static str> {
+    if !is_pseudonym_row(tag) {
+        return None;
+    }
+    match rule {
+        Rule::Empty => Some(LEFT_EMPTY),
+        Rule::Dummy => Some(LEFT_EMPTY_OR_DUMMY),
+        _ => None,
+    }
+}
+
+/// The pseudonym Patient Name and Patient ID open with: `ANON-0001`, or
+/// the first `ANON-nnnn` that holds no original value of a file loaded in
+/// `workspace` as the run checks the patient folder named for it
+/// ([`crate::deid_run::patient_values`]): no file's Patient ID, so two
+/// patients de-identified in one workspace do not merge on it, and none
+/// that the run would refuse, such as `ANON-0001` for an original Patient
+/// ID `0001`. Where every `ANON-nnnn` would be refused, for a name with the
+/// part `Anon`, the first such `ANONnnnn`. A patient de-identified in
+/// another session can still be given the same one: saved values keep a
+/// patient's own.
+pub fn default_pseudonym(workspace: &Workspace) -> String {
+    pseudonyms(workspace, 1).remove(0)
+}
+
+/// `count` pseudonyms, one for each patient of a run across patients (story
+/// 1044): the first [`default_pseudonym`], then each next one that holds no
+/// original value of a loaded file, so no two patients share one and the
+/// run refuses none.
+pub fn pseudonyms(workspace: &Workspace, count: usize) -> Vec<String> {
+    let originals =
+        crate::deid_run::patient_values(workspace.files().iter().map(|open| &open.file));
+    let free = |pseudonym: &String| {
+        !originals
+            .iter()
+            .any(|(value, _)| crate::deid_run::holds(pseudonym, value))
+    };
+    // Each original value can rule out at most one `ANONnnnn`, a single
+    // word, so the second run of candidates always gives enough.
+    let joined = PSEUDONYM_PREFIX.trim_end_matches('-');
+    (1..=9999)
+        .map(|n| format!("{PSEUDONYM_PREFIX}{n:04}"))
+        .chain((1..).map(|n| format!("{joined}{n:04}")))
+        .filter(free)
+        .take(count.max(1))
+        .collect()
+}
+
 /// The placeholder of an empty field for `tag`: what the profile puts
-/// there, *(profile default)*.
+/// there, *(profile default)*; for an emptied Patient Name or Patient ID,
+/// *left empty*, as the field held a pseudonym.
 fn placeholder(tag: u32, options: &DeidOptions) -> String {
-    let what = match profile_rule(tag, options).map(|r| r.rule) {
+    let rule = profile_rule(tag, options).map(|r| r.rule);
+    if let Some(note) = rule.and_then(|rule| left_empty(tag, rule)) {
+        return note.to_owned();
+    }
+    let what = match rule {
         Some(Rule::Empty) => "empty".to_owned(),
         Some(Rule::Dummy) => vr_vm(tag)
             .and_then(|(vr, _)| <[u8; 2]>::try_from(vr.as_bytes()).ok())
@@ -312,18 +422,30 @@ pub struct Scope {
     pub files: Vec<FileId>,
     /// How many series they are in.
     pub series: usize,
+    /// The files of each patient they belong to, in the tree's order: one
+    /// list, unless the selection spans patients (story 1044), when each
+    /// patient is de-identified as one of its own. The *(no Patient ID)*
+    /// group's files are one list.
+    pub patients: Vec<Vec<FileId>>,
 }
 
 impl Scope {
     /// The entry as the list shows it: *Whole patient · 28 series · 1,251
-    /// files*.
+    /// files*, and *· 2 patients* when it spans more than one.
     pub fn text(&self) -> String {
-        format!(
+        let mut text = format!(
             "{} · {} · {}",
             self.name,
             count_text(self.series, "series", "series"),
             count_text(self.files.len(), "file", "files")
-        )
+        );
+        if self.patients.len() > 1 {
+            text.push_str(&format!(
+                " · {}",
+                count_text(self.patients.len(), "patient", "patients")
+            ));
+        }
+        text
     }
 }
 
@@ -347,39 +469,56 @@ pub fn current_patient(tree: &PatientTree, selection: Option<&BulkScope>) -> Opt
     tree.patients.first().map(|patient| patient.key.clone())
 }
 
-/// The scope list for `patient`: the whole patient, then the files of
-/// `selection` that are the patient's, when there are any.
+/// The scope list for `patient`: the whole patient, then every file of
+/// `selection` in the tree, when there are any, whichever patients they
+/// belong to (story 1044).
 fn scopes(tree: &PatientTree, patient: &PatientKey, selection: Option<&BulkScope>) -> Vec<Scope> {
-    let Some(node) = tree.patients.iter().find(|p| &p.key == patient) else {
+    if !tree.patients.iter().any(|p| &p.key == patient) {
         return Vec::new();
+    }
+    // Each file in the tree with its patient's and its series' index.
+    let mut place: HashMap<FileId, (usize, usize)> = HashMap::new();
+    let mut whole: Vec<FileId> = Vec::new();
+    let mut series_index = 0;
+    for (patient_index, node) in tree.patients.iter().enumerate() {
+        for series in node.studies.iter().flat_map(|study| &study.series) {
+            for instance in &series.instances {
+                place.insert(instance.id, (patient_index, series_index));
+                if &node.key == patient {
+                    whole.push(instance.id);
+                }
+            }
+            series_index += 1;
+        }
+    }
+    let scope = |name: &str, ids: Vec<FileId>| {
+        let mut patients: Vec<(usize, Vec<FileId>)> = Vec::new();
+        for id in &ids {
+            let Some(&(at, _)) = place.get(id) else {
+                continue;
+            };
+            match patients.iter_mut().find(|(known, _)| *known == at) {
+                Some((_, files)) => files.push(*id),
+                None => patients.push((at, vec![*id])),
+            }
+        }
+        Scope {
+            name: name.to_owned(),
+            series: ids
+                .iter()
+                .filter_map(|id| place.get(id).map(|(_, series)| series))
+                .collect::<HashSet<_>>()
+                .len(),
+            files: ids,
+            patients: patients.into_iter().map(|(_, files)| files).collect(),
+        }
     };
-    // Each file of the patient with its series's index, in tree order.
-    let files: Vec<(FileId, usize)> = node
-        .studies
-        .iter()
-        .flat_map(|study| &study.series)
-        .enumerate()
-        .flat_map(|(index, series)| series.instances.iter().map(move |i| (i.id, index)))
-        .collect();
-    let series_of: HashMap<FileId, usize> = files.iter().copied().collect();
-    let scope = |name: &str, ids: Vec<FileId>| Scope {
-        name: name.to_owned(),
-        series: ids
-            .iter()
-            .filter_map(|id| series_of.get(id))
-            .collect::<HashSet<_>>()
-            .len(),
-        files: ids,
-    };
-    let mut list = vec![scope(
-        "Whole patient",
-        files.iter().map(|(id, _)| *id).collect(),
-    )];
+    let mut list = vec![scope("Whole patient", whole)];
     if let Some(selection) = selection {
         let chosen: Vec<FileId> = selection
             .files(tree)
             .into_iter()
-            .filter(|id| series_of.contains_key(id))
+            .filter(|id| place.contains_key(id))
             .collect();
         if !chosen.is_empty() {
             let name = match selection {
@@ -405,6 +544,11 @@ pub struct Request {
     pub offset: i32,
     /// The values typed, by tag.
     pub typed: Replacements,
+    /// When the files are of more than one patient (story 1044): each
+    /// patient's files and the pseudonym its Patient Name and Patient ID
+    /// are given in place of those in `typed`, so each patient is
+    /// de-identified as one of its own. Empty for one patient.
+    pub per_patient: Vec<(Vec<FileId>, String)>,
 }
 
 /// The dry run's counts, from the engine's changes.
@@ -439,8 +583,104 @@ pub struct Prepared {
     /// The elements those references are in: each copy's index in `files`
     /// and the element's path in the copy. The change report lists them.
     pub references: Vec<(usize, ElementPath)>,
+    /// Each UID replaced in the copies with its new UID, each old UID
+    /// once, in the order first met: see [`uid_pairs`].
+    pub uid_pairs: Vec<(String, String)>,
     /// What the dialog notes about the run.
     pub warnings: Vec<String>,
+}
+
+/// What the dialog notes of `count` files in scope that share SOP Instance
+/// UID `uid`.
+pub fn shared_uid_note(count: usize, uid: &str) -> String {
+    format!(
+        "{count} files in scope share SOP Instance UID {uid}: an edited copy opened next to its original? Their copies would get the same new UID. Remove one from the scope."
+    )
+}
+
+/// One note ([`shared_uid_note`]) for each SOP Instance UID two or more of
+/// `originals` share, in the order first met.
+fn shared_uid_notes(originals: &[DicomFile]) -> Vec<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for file in originals {
+        let uid = own_uid(file, TargetKind::SopInstance);
+        if uid.is_empty() {
+            continue;
+        }
+        match counts.iter_mut().find(|(known, _)| *known == uid) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((uid, 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(uid, count)| shared_uid_note(count, &uid))
+        .collect()
+}
+
+/// The UIDs of `value` (`\`-separated), without padding.
+fn uids_in(value: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(value)
+        .split('\\')
+        .map(|uid| uid.trim_matches(|c| c == '\0' || c == ' ').to_owned())
+        .collect()
+}
+
+/// Each UID replaced in `copies` with its new UID, each old UID once, in
+/// the order first met: every UI element of `originals` the engine gave a
+/// new UID or replaced (`changes`), each UID in it paired with the one in
+/// the same place in its copy; then each copy's own Study, Series, SOP
+/// Instance and Frame of Reference UID, which the reference rewrite follows
+/// ([`follow_references`]). `copies` are in the order of `originals`;
+/// `keep` says which files count, by index (the run lists only the files it
+/// writes).
+pub fn uid_pairs(
+    originals: &[DicomFile],
+    copies: &[&DicomFile],
+    changes: &[DeidChange],
+    keep: impl Fn(usize) -> bool,
+) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |old: String, new: String| {
+        if !old.is_empty() && !new.is_empty() && old != new && seen.insert(old.clone()) {
+            pairs.push((old, new));
+        }
+    };
+    for change in changes {
+        if !keep(change.file) || !matches!(change.action, DeidAction::NewUid | DeidAction::Replaced)
+        {
+            continue;
+        }
+        let element =
+            |file: &DicomFile| match sigiledit_model::tags::path::element_at(file, &change.path) {
+                Some(element) if element.vr.0 == *b"UI" => match &element.value {
+                    Value::Bytes(bytes) => Some(uids_in(bytes)),
+                    _ => None,
+                },
+                _ => None,
+            };
+        let (Some(original), Some(copy)) = (
+            originals.get(change.file).and_then(element),
+            copies.get(change.file).and_then(|copy| element(copy)),
+        ) else {
+            continue;
+        };
+        if original.len() == copy.len() {
+            for (old, new) in original.into_iter().zip(copy) {
+                add(old, new);
+            }
+        }
+    }
+    for kind in TargetKind::ALL {
+        for (index, (original, copy)) in originals.iter().zip(copies).enumerate() {
+            if keep(index) {
+                add(own_uid(original, kind), own_uid(copy, kind));
+            }
+        }
+    }
+    pairs
 }
 
 /// The counts of `changes` made to `originals`: see [`Counts`].
@@ -517,12 +757,13 @@ pub fn prepare_files(
     request: &Request,
     outside: bool,
 ) -> Result<Prepared, DeidError> {
-    let result = deidentify(originals, &request.options, request.offset, &request.typed)?;
+    let result = deidentify_by_patient(&ids, originals, request)?;
     let counts = counts(originals, &result.changes);
     let mut warnings = Vec::new();
     if outside {
         warnings.push(OUTSIDE_SCOPE_NOTE.to_owned());
     }
+    warnings.extend(shared_uid_notes(originals));
     let mut copies = result.files;
     let mut references_updated = 0;
     let mut references = Vec::new();
@@ -534,13 +775,78 @@ pub fn prepare_files(
         references = followed.elements;
         warnings.extend(followed.notes);
     }
+    let uid_pairs = uid_pairs(
+        originals,
+        &copies.iter().collect::<Vec<_>>(),
+        &result.changes,
+        |_| true,
+    );
     Ok(Prepared {
         files: ids.into_iter().zip(copies).collect(),
         changes: result.changes,
         counts,
         references_updated,
         references,
+        uid_pairs,
         warnings,
+    })
+}
+
+/// The engine's run of `originals`, the files `ids`, for `request`: in one
+/// go, or with [`Request::per_patient`], each patient's files as a run of
+/// their own, its Patient Name and Patient ID given its pseudonym, the
+/// copies and changes then put back in the order of `ids`. A file in no
+/// patient's list is run with the values typed.
+fn deidentify_by_patient(
+    ids: &[FileId],
+    originals: &[DicomFile],
+    request: &Request,
+) -> Result<sigiledit_model::DeidResult, DeidError> {
+    if request.per_patient.len() < 2 {
+        return deidentify(originals, &request.options, request.offset, &request.typed);
+    }
+    let mut copies: Vec<Option<DicomFile>> = vec![None; originals.len()];
+    let mut changes: Vec<DeidChange> = Vec::new();
+    let groups = request
+        .per_patient
+        .iter()
+        .map(|(files, pseudonym)| {
+            (
+                files.iter().copied().collect::<HashSet<_>>(),
+                Some(pseudonym),
+            )
+        })
+        .chain(std::iter::once((HashSet::new(), None)));
+    for (files, pseudonym) in groups {
+        let at: Vec<usize> = (0..originals.len())
+            .filter(|&index| {
+                copies[index].is_none() && (pseudonym.is_none() || files.contains(&ids[index]))
+            })
+            .collect();
+        if at.is_empty() {
+            continue;
+        }
+        let mut typed = request.typed.clone();
+        if let Some(pseudonym) = pseudonym {
+            for tag in [PATIENT_NAME, PATIENT_ID] {
+                typed.insert(tag, pseudonym.as_bytes().to_vec());
+            }
+        }
+        let group: Vec<DicomFile> = at.iter().map(|&index| originals[index].clone()).collect();
+        let result = deidentify(&group, &request.options, request.offset, &typed)?;
+        for (index, copy) in at.iter().zip(result.files) {
+            copies[*index] = Some(copy);
+        }
+        changes.extend(result.changes.into_iter().map(|mut change| {
+            change.file = at[change.file];
+            change
+        }));
+    }
+    // File by file in order, each file's changes as the engine met them.
+    changes.sort_by_key(|change| change.file);
+    Ok(sigiledit_model::DeidResult {
+        files: copies.into_iter().flatten().collect(),
+        changes,
     })
 }
 
@@ -697,10 +1003,18 @@ pub struct DeidentifyState {
     selection: Option<BulkScope>,
     scopes: Vec<Scope>,
     scope: usize,
+    /// A pseudonym for each patient of the scope that spans most of them
+    /// (story 1044), in the order of [`Scope::patients`].
+    pseudonyms: Vec<String>,
     options: DeidOptions,
     typed: BTreeMap<u32, String>,
     added: Vec<u32>,
     offset_text: String,
+    /// The values loaded from the store for `patient`, by tag, while their
+    /// rows are as loaded: left out while the scope spans patients.
+    loaded: BTreeMap<u32, String>,
+    /// Whether the offset is the one loaded from the store, as loaded.
+    loaded_offset: bool,
     random_offset: i32,
     save_values: bool,
     store: Option<DeidValuesStore>,
@@ -727,9 +1041,12 @@ impl DeidentifyState {
     }
 
     /// Opens the dialog on `patient`, with `selection`, the patient tree's
-    /// selection, as a second scope; every option off, a new random date
-    /// offset, and the rows filled with the values saved for the patient in
-    /// `store`, when there are any. The dry run is worked out.
+    /// selection, as a second scope, chosen when there is one (story 1044);
+    /// every option off but *Keep structure
+    /// names*, a new random date offset, Patient Name and Patient ID filled
+    /// with [`default_pseudonym`], and the rows filled with the values saved
+    /// for the patient in `store`, when there are any, which win. The dry
+    /// run is worked out.
     pub fn open(
         &mut self,
         patient: PatientKey,
@@ -740,13 +1057,21 @@ impl DeidentifyState {
     ) {
         *self = DeidentifyState {
             patient: Some(patient),
+            // The selection's scope, when there is one: `refresh` falls back
+            // to the whole patient when the selection holds no file.
+            scope: usize::from(selection.is_some()),
             selection,
             random_offset: random_offset(),
             store,
             ..DeidentifyState::default()
         };
+        self.options.keep_structure_names = true;
         if self.fill_saved(false) {
             self.save_values = true;
+        }
+        let pseudonym = default_pseudonym(workspace);
+        for tag in FIXED_ROWS.into_iter().filter(|&tag| is_pseudonym_row(tag)) {
+            self.typed.entry(tag).or_insert_with(|| pseudonym.clone());
         }
         self.refresh(workspace, tree);
     }
@@ -778,6 +1103,8 @@ impl DeidentifyState {
         if self.scope >= self.scopes.len() {
             self.scope = 0;
         }
+        let most = self.scopes.iter().map(|s| s.patients.len()).max();
+        self.pseudonyms = pseudonyms(workspace, most.unwrap_or(1));
         self.update(workspace);
     }
 
@@ -830,6 +1157,43 @@ impl DeidentifyState {
             .map_or(&[], |s| s.files.as_slice())
     }
 
+    /// Whether the scope chosen holds files of more than one patient (story
+    /// 1044): each is then de-identified as one of its own, with a
+    /// pseudonym of its own ([`Self::pseudonyms`]), and Patient Name and
+    /// Patient ID cannot be typed.
+    pub fn spans_patients(&self) -> bool {
+        self.scopes
+            .get(self.scope)
+            .is_some_and(|scope| scope.patients.len() > 1)
+    }
+
+    /// The pseudonym of each patient of the scope chosen, in the tree's
+    /// order, while it spans patients; empty otherwise.
+    pub fn pseudonyms(&self) -> Vec<String> {
+        match self.scopes.get(self.scope) {
+            Some(scope) if scope.patients.len() > 1 => {
+                self.pseudonyms[..scope.patients.len().min(self.pseudonyms.len())].to_vec()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether row `row` cannot be typed in: Patient Name and Patient ID
+    /// while the scope spans patients.
+    pub fn read_only(&self, row: RowKind) -> bool {
+        matches!(row, RowKind::Tag(tag) if is_pseudonym_row(tag)) && self.spans_patients()
+    }
+
+    /// What row `row`'s field shows: the text typed, or for a row that
+    /// cannot be typed in, each patient's pseudonym.
+    pub fn shown_value(&self, row: RowKind) -> String {
+        if self.read_only(row) {
+            self.pseudonyms().join(", ")
+        } else {
+            self.value(row).to_owned()
+        }
+    }
+
     /// The options chosen. *Retain Safe Private* is never set.
     pub fn options(&self) -> DeidOptions {
         self.options
@@ -856,6 +1220,17 @@ impl DeidentifyState {
         if option == DeidOption::RetainUids && on {
             self.options.regenerate_uids = false;
         }
+        self.notice.clear();
+    }
+
+    /// Whether *Keep structure names* is ticked.
+    pub fn keep_structure_names(&self) -> bool {
+        self.options.keep_structure_names
+    }
+
+    /// *Keep structure names* is now `on`.
+    pub fn set_keep_structure_names(&mut self, on: bool) {
+        self.options.keep_structure_names = on;
         self.notice.clear();
     }
 
@@ -906,12 +1281,27 @@ impl DeidentifyState {
             .collect()
     }
 
-    /// The text in row `row`'s field.
+    /// The text in row `row`'s field: none for a value saved for the
+    /// dialog's patient while the scope spans patients, as the other
+    /// patients' copies must not get it.
     pub fn value(&self, row: RowKind) -> &str {
+        if self.saved_for_one(row) {
+            return "";
+        }
         match row {
             RowKind::Tag(tag) => self.typed.get(&tag).map_or("", String::as_str),
             RowKind::Offset => &self.offset_text,
         }
+    }
+
+    /// Whether row `row` holds the value saved for the dialog's patient,
+    /// as loaded, while the scope spans patients.
+    fn saved_for_one(&self, row: RowKind) -> bool {
+        self.spans_patients()
+            && match row {
+                RowKind::Tag(tag) => self.loaded.contains_key(&tag),
+                RowKind::Offset => self.loaded_offset,
+            }
     }
 
     /// Row `index`'s field now holds `text`. An offset typed turns *Retain
@@ -920,8 +1310,12 @@ impl DeidentifyState {
         let Some(row) = self.rows().get(index).copied() else {
             return;
         };
+        if self.read_only(row) {
+            return;
+        }
         match row {
             RowKind::Tag(tag) => {
+                self.loaded.remove(&tag);
                 if text.is_empty() {
                     self.typed.remove(&tag);
                 } else {
@@ -930,6 +1324,7 @@ impl DeidentifyState {
             }
             RowKind::Offset => {
                 self.offset_text = text.to_owned();
+                self.loaded_offset = false;
                 if matches!(parse_offset(text), Ok(Some(_))) {
                     self.options.retain_longitudinal_modified_dates = true;
                 }
@@ -940,9 +1335,12 @@ impl DeidentifyState {
 
     /// Why row `row`'s value cannot be used; `None` when it can.
     pub fn problem(&self, row: RowKind) -> Option<String> {
+        if self.read_only(row) {
+            return None;
+        }
         match row {
             RowKind::Tag(tag) => value_problem(tag, self.value(row)),
-            RowKind::Offset => parse_offset(&self.offset_text)
+            RowKind::Offset => parse_offset(self.value(row))
                 .err()
                 .map(|error| error.to_string()),
         }
@@ -951,6 +1349,12 @@ impl DeidentifyState {
     /// Row `row`'s note: see [`row_note`]; for the date offset, *all dates
     /// shift together*, or the option it needs.
     pub fn note(&self, row: RowKind) -> String {
+        if self.read_only(row) {
+            return PER_PATIENT_NOTE.to_owned();
+        }
+        if self.saved_for_one(row) {
+            return SAVED_FOR_ONE_NOTE.to_owned();
+        }
         match row {
             RowKind::Tag(tag) => row_note(tag, self.value(row), &self.options),
             RowKind::Offset => match self.problem(row) {
@@ -967,17 +1371,19 @@ impl DeidentifyState {
     /// The offset used: the one typed, or else the random one drawn when
     /// the dialog opened.
     pub fn offset(&self) -> i32 {
-        match parse_offset(&self.offset_text) {
+        match parse_offset(self.value(RowKind::Offset)) {
             Ok(Some(days)) => days,
             _ => self.random_offset,
         }
     }
 
     /// The values typed in the rows shown, as the engine takes them: an
-    /// empty field gives none, so the profile's default stays.
+    /// empty field gives none, so the profile's default stays, as does a
+    /// value saved for the dialog's patient while the scope spans patients.
     pub fn replacements(&self) -> Replacements {
         self.shown_tags()
             .into_iter()
+            .filter(|&tag| !self.saved_for_one(RowKind::Tag(tag)))
             .filter_map(|tag| {
                 let text = self.typed.get(&tag)?;
                 (!text.is_empty()).then(|| (tag, text.as_bytes().to_vec()))
@@ -989,11 +1395,21 @@ impl DeidentifyState {
     pub fn request(&self) -> Request {
         let mut options = self.options;
         options.retain_safe_private = false;
+        let per_patient = match self.scopes.get(self.scope) {
+            Some(scope) if scope.patients.len() > 1 => scope
+                .patients
+                .iter()
+                .cloned()
+                .zip(self.pseudonyms())
+                .collect(),
+            _ => Vec::new(),
+        };
         Request {
             files: self.files().to_vec(),
             options,
             offset: self.offset(),
             typed: self.replacements(),
+            per_patient,
         }
     }
 
@@ -1054,6 +1470,7 @@ impl DeidentifyState {
         if let Some(at) = self.added.iter().position(|&t| t == tag) {
             self.added.remove(at);
             self.typed.remove(&tag);
+            self.loaded.remove(&tag);
             self.notice.clear();
         }
     }
@@ -1072,13 +1489,15 @@ impl DeidentifyState {
 
     /// Whether *Save these values for this patient* is ticked.
     pub fn save_values(&self) -> bool {
-        self.save_values
+        self.save_values && !self.spans_patients()
     }
 
     /// Whether values can be saved for this patient: there is a store and
     /// the patient has an ID.
     pub fn can_save_values(&self) -> bool {
-        self.store.is_some() && self.patient.as_ref().is_some_and(DeidValuesStore::can_save)
+        self.store.is_some()
+            && self.patient.as_ref().is_some_and(DeidValuesStore::can_save)
+            && !self.spans_patients()
     }
 
     /// *Save these values for this patient* is now `on`.
@@ -1100,6 +1519,8 @@ impl DeidentifyState {
     /// and the offset. While dates are shifted, that is the offset the run
     /// uses, the random one when none is typed, so the next export of the
     /// patient shifts its dates by the same amount; otherwise the text typed.
+    /// A Patient Name or Patient ID cleared is saved empty, so the dialog
+    /// opens with it empty again rather than with the pseudonym.
     pub fn saved_values(&self) -> SavedValues {
         let offset = if self.options.shifts_dates() {
             offset_text(self.offset())
@@ -1111,8 +1532,9 @@ impl DeidentifyState {
             ..SavedValues::default()
         };
         for tag in self.shown_tags() {
-            if let Some(text) = self.typed.get(&tag).filter(|text| !text.is_empty()) {
-                saved.insert(tag, text.clone());
+            let text = self.typed.get(&tag).map_or("", String::as_str);
+            if !text.is_empty() || is_pseudonym_row(tag) {
+                saved.insert(tag, text);
             }
         }
         saved
@@ -1138,10 +1560,12 @@ impl DeidentifyState {
                     if !self.shown_tags().contains(&tag) {
                         self.added.push(tag);
                     }
-                    self.typed.insert(tag, value);
+                    self.typed.insert(tag, value.clone());
+                    self.loaded.insert(tag, value);
                 }
                 if !saved.offset.is_empty() {
                     self.offset_text = saved.offset.clone();
+                    self.loaded_offset = true;
                     if matches!(parse_offset(&saved.offset), Ok(Some(_))) {
                         self.options.retain_longitudinal_modified_dates = true;
                     }
@@ -1181,7 +1605,7 @@ impl DeidentifyState {
     /// Saves the values for this patient when *Save these values for this
     /// patient* is ticked: what starting the run does, never a keystroke.
     pub fn commit_saved(&mut self) -> Result<(), String> {
-        if !self.save_values {
+        if !self.save_values() {
             return Ok(());
         }
         let (Some(store), Some(patient)) = (&self.store, &self.patient) else {
@@ -1461,6 +1885,13 @@ impl DeidentifyState {
     /// The title bar's line: the patient's name, then *always written as
     /// copies*.
     pub fn patient_line(&self) -> String {
+        if self.spans_patients() {
+            let count = self.pseudonyms().len();
+            return format!(
+                "{} · {COPIES_NOTE}",
+                count_text(count, "patient", "patients")
+            );
+        }
         if self.patient_label.is_empty() {
             COPIES_NOTE.to_owned()
         } else {
@@ -1492,7 +1923,10 @@ impl DeidentifyState {
             })
             .collect();
         window.set_deid_options(ModelRc::new(VecModel::from(options)));
+        window.set_deid_keep_names_text(KEEP_NAMES_TEXT.into());
+        window.set_deid_keep_names(self.options.keep_structure_names);
         window.set_deid_option_notes(strings(vec![
+            STRUCTURE_NAMES_NOTE.to_owned(),
             PIXEL_NOTE.to_owned(),
             PRIVATE_NOTE.to_owned(),
         ]));
@@ -1515,11 +1949,12 @@ impl DeidentifyState {
                 DeidValueRow {
                     tag: tag.into(),
                     name: name.into(),
-                    value: self.value(row).into(),
+                    value: self.shown_value(row).into(),
                     placeholder: placeholder.into(),
                     note: self.note(row).into(),
                     invalid: self.problem(row).is_some(),
                     removable: self.removable(row),
+                    read_only: self.read_only(row),
                 }
             })
             .collect();
@@ -1549,7 +1984,7 @@ impl DeidentifyState {
         window.set_deid_add_matches(ModelRc::new(VecModel::from(matches)));
         window.set_deid_save_text(SAVE_VALUES_TEXT.into());
         window.set_deid_can_save_values(self.can_save_values());
-        window.set_deid_save_values(self.save_values);
+        window.set_deid_save_values(self.save_values());
         window.set_deid_saved_note(self.saved_note().into());
         window.set_deid_regenerate_text(REGENERATE_TEXT.into());
         window.set_deid_regenerate(self.options.regenerate_uids);
@@ -1646,8 +2081,8 @@ mod tests {
     }
 
     // @req-7.6 @unit: the dialog offers exactly the seven options, all off
-    // when it opens; neither Clean Pixel Data nor Retain Safe Private is
-    // offered, and the dialog says why.
+    // when it opens, and Keep structure names, on; neither Clean Pixel Data
+    // nor Retain Safe Private is offered, and the dialog says why.
     #[test]
     fn the_options_are_the_seven_all_off_with_the_notes() {
         let dir = SessionDir::new("deid-options");
@@ -1667,7 +2102,14 @@ mod tests {
         );
         assert!(!labels.iter().any(|l| l.contains("Pixel")));
         assert!(!OFFERED.contains(&DeidOption::RetainSafePrivate));
-        assert_eq!(state.options(), DeidOptions::default(), "all off at open");
+        assert_eq!(
+            state.options(),
+            DeidOptions {
+                keep_structure_names: true,
+                ..DeidOptions::default()
+            },
+            "all off at open but Keep structure names"
+        );
         assert!(!state.regenerate());
         assert!(PIXEL_NOTE.starts_with("Clean Pixel Data is not offered"));
         assert!(PRIVATE_NOTE.starts_with("Private elements are always removed"));
@@ -1746,6 +2188,9 @@ mod tests {
     fn an_empty_row_keeps_the_default_and_a_typed_one_overrides() {
         let dir = SessionDir::new("deid-rows");
         let (workspace, _, mut state) = dialog(&dir);
+        for tag in [PATIENT_NAME, PATIENT_ID] {
+            state.set_value(row_index(&state, RowKind::Tag(tag)), "");
+        }
         assert!(state.replacements().is_empty());
         assert_eq!(
             state.note(RowKind::Tag(BIRTH_DATE)),
@@ -1780,6 +2225,177 @@ mod tests {
         // Emptied again, the default is back.
         state.set_value(row_index(&state, RowKind::Tag(PATIENT_ID)), "");
         assert!(!state.replacements().contains_key(&PATIENT_ID));
+    }
+
+    // @req-7.2 @unit: Patient Name and Patient ID open with the pseudonym,
+    // which the copies carry; saved values win over it; a cleared field
+    // says it is left empty and gives an empty value in the copies.
+    #[test]
+    fn name_and_id_open_with_a_pseudonym_the_user_can_clear() {
+        let dir = SessionDir::new("deid-pseudonym");
+        let (workspace, tree, mut state) = dialog(&dir);
+        assert_eq!(default_pseudonym(&workspace), "ANON-0001");
+        assert_eq!(state.value(RowKind::Tag(PATIENT_NAME)), "ANON-0001");
+        assert_eq!(state.value(RowKind::Tag(PATIENT_ID)), "ANON-0001");
+        assert_eq!(state.value(RowKind::Tag(BIRTH_DATE)), "");
+        assert_eq!(
+            state.note(RowKind::Tag(PATIENT_ID)),
+            "replaces profile default"
+        );
+        let Some(Ok(prepared)) = state.prepared() else {
+            panic!("a dry run");
+        };
+        let charset = SpecificCharacterSet::default();
+        for (_, copy) in &prepared.files {
+            for tag in [PATIENT_NAME, PATIENT_ID] {
+                assert_eq!(
+                    string(&copy.body, tag, &charset).as_deref(),
+                    Some("ANON-0001")
+                );
+            }
+        }
+
+        // Cleared: left empty, as the profile does.
+        for (tag, note) in [
+            (PATIENT_NAME, LEFT_EMPTY),
+            (PATIENT_ID, LEFT_EMPTY_OR_DUMMY),
+        ] {
+            state.set_value(row_index(&state, RowKind::Tag(tag)), "");
+            assert_eq!(state.note(RowKind::Tag(tag)), note);
+            assert_eq!(placeholder(tag, &state.options()), note);
+        }
+        assert!(state.replacements().is_empty());
+        state.update(&workspace);
+        let Some(Ok(prepared)) = state.prepared() else {
+            panic!("a dry run");
+        };
+        for (_, copy) in &prepared.files {
+            for tag in [PATIENT_NAME, PATIENT_ID] {
+                assert_eq!(string(&copy.body, tag, &charset).as_deref(), Some(""));
+            }
+        }
+
+        // Saved values win over the pseudonym.
+        let patient = current_patient(&tree, None).unwrap();
+        let store = DeidValuesStore::in_data_dir(&dir.path("data"));
+        let mut saved = SavedValues::default();
+        saved.insert(PATIENT_ID, "STUDY-7".to_owned());
+        store.save(&patient, &saved).unwrap();
+        let mut state = DeidentifyState::new();
+        state.open(patient, None, &workspace, &tree, Some(store));
+        assert_eq!(state.value(RowKind::Tag(PATIENT_ID)), "STUDY-7");
+        assert_eq!(state.value(RowKind::Tag(PATIENT_NAME)), "ANON-0001");
+    }
+
+    // @req-7.2 @unit: the pseudonym is the first ANON-nnnn no loaded
+    // patient has as its Patient ID.
+    #[test]
+    fn the_pseudonym_is_one_no_loaded_patient_has() {
+        let dir = SessionDir::new("deid-pseudonym-free");
+        let (mut workspace, _) = opened(&[dir.path("patient")]);
+        let id = workspace.files()[0].id;
+        workspace
+            .apply(
+                CommandKind::SetValue,
+                vec![sigiledit_model::Edit::set_value(
+                    id,
+                    sigiledit_model::ElementPath::top(PATIENT_ID),
+                    "anon-0001",
+                )],
+                Source::User,
+            )
+            .unwrap();
+        assert_eq!(default_pseudonym(&workspace), "ANON-0002");
+    }
+
+    // @req-7.1 @unit: Keep structure names is on when the dialog opens, can
+    // be unticked, and the note under the options says what happens to
+    // structure names and that the profile empties them.
+    #[test]
+    fn keep_structure_names_is_on_and_its_note_says_so() {
+        let dir = SessionDir::new("deid-keep-names");
+        let (_, _, mut state) = dialog(&dir);
+        assert!(state.keep_structure_names());
+        assert!(state.request().options.keep_structure_names);
+        assert!(KEEP_NAMES_TEXT.contains("not part of the Basic profile"));
+        assert!(STRUCTURE_NAMES_NOTE.contains("Table E.1-1 empties ROI Name"));
+        assert!(STRUCTURE_NAMES_NOTE.contains("Clean Descriptors"));
+        state.set_keep_structure_names(false);
+        assert!(!state.request().options.keep_structure_names);
+    }
+
+    // @req-7.6 @unit: two files in scope with one SOP Instance UID are
+    // warned of in the dry run; the run is not blocked.
+    #[test]
+    fn files_sharing_a_sop_instance_uid_are_warned_of() {
+        let dir = SessionDir::new("deid-shared-uid");
+        let (workspace, _) = opened(&[dir.path("patient")]);
+        let originals = files(&workspace);
+        let ids: Vec<FileId> = workspace.files().iter().map(|f| f.id).collect();
+        let request = Request {
+            files: ids.clone(),
+            options: DeidOptions::default(),
+            offset: 0,
+            typed: Replacements::new(),
+            per_patient: Vec::new(),
+        };
+        let clean = prepare_files(ids.clone(), &originals, &request, false).unwrap();
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+
+        let mut twice = originals.clone();
+        twice.push(originals[0].clone());
+        let mut ids = ids;
+        ids.push(ids[0]);
+        let prepared = prepare_files(ids, &twice, &request, false).unwrap();
+        let uid = own_uid(&originals[0], TargetKind::SopInstance);
+        assert_eq!(prepared.warnings, [shared_uid_note(2, &uid)]);
+        assert!(prepared.warnings[0].contains("2 files in scope share SOP Instance UID"));
+        assert!(prepared.warnings[0].contains(&uid));
+        let (copy, again) = (&prepared.files[0].1, &prepared.files.last().unwrap().1);
+        assert_eq!(
+            own_uid(copy, TargetKind::SopInstance),
+            own_uid(again, TargetKind::SopInstance),
+            "what the warning says"
+        );
+    }
+
+    // @req-7.3 @unit: the UID pairs hold each old UID once with the new UID
+    // its copies have, Study, Series, SOP Instance and Frame of Reference
+    // UIDs among them.
+    #[test]
+    fn the_uid_pairs_hold_each_old_uid_once_with_its_new_one() {
+        let dir = SessionDir::new("deid-uid-pairs");
+        let (workspace, _, mut state) = dialog(&dir);
+        state.set_regenerate(true);
+        state.update(&workspace);
+        let Some(Ok(prepared)) = state.prepared() else {
+            panic!("a dry run");
+        };
+        let pairs = &prepared.uid_pairs;
+        let olds: HashSet<&String> = pairs.iter().map(|(old, _)| old).collect();
+        assert_eq!(olds.len(), pairs.len(), "each old UID once");
+        assert_eq!(prepared.counts.uids, pairs.len(), "as the dry run counts");
+        let new_of: HashMap<&String, &String> = pairs.iter().map(|(old, new)| (old, new)).collect();
+        for kind in TargetKind::ALL {
+            let mut seen = 0;
+            for (id, copy) in &prepared.files {
+                let old = own_uid(&workspace.get(*id).unwrap().file, kind);
+                if old.is_empty() {
+                    continue;
+                }
+                seen += 1;
+                assert_eq!(
+                    new_of.get(&old).map(|new| new.as_str()),
+                    Some(own_uid(copy, kind).as_str()),
+                    "{kind:?}"
+                );
+            }
+            assert!(seen > 0, "{kind:?} is covered");
+        }
+        for (old, new) in pairs {
+            assert_ne!(old, new);
+            assert!(new.starts_with("2.25."), "{new}");
+        }
     }
 
     // @req-7.2 @unit: Study Description is listed while Clean Descriptors
@@ -1836,7 +2452,7 @@ mod tests {
         assert!(state.replacements().contains_key(&0x0008_0080));
         state.remove_row(row_index(&state, added));
         assert_eq!(state.rows(), base);
-        assert!(state.replacements().is_empty());
+        assert!(!state.replacements().contains_key(&0x0008_0080));
         // A fixed row is not removed.
         state.remove_row(0);
         assert_eq!(state.rows(), base);
@@ -1933,8 +2549,7 @@ mod tests {
                 count_text(series.instances.len(), "file", "files")
             )
         );
-        assert_eq!(state.scope_index(), 0, "the whole patient first");
-        state.choose_scope(1);
+        assert_eq!(state.scope_index(), 1, "the selection is chosen");
         assert_eq!(state.files().len(), series.instances.len());
         state.update(&workspace);
         let Some(Ok(prepared)) = state.prepared() else {
@@ -2166,6 +2781,47 @@ mod tests {
         assert_eq!(plain.commit_saved(), Ok(()));
     }
 
+    // @req-7.2 @unit: a Patient Name cleared and saved stays cleared: the
+    // dialog opens on the patient again with it empty, as saved, not with
+    // the pseudonym, and the run gives the copies an empty name.
+    #[test]
+    fn a_cleared_name_saved_stays_cleared_when_the_dialog_opens_again() {
+        let dir = SessionDir::new("deid-saved-cleared");
+        let (workspace, tree) = opened(&[dir.path("patient")]);
+        let patient = current_patient(&tree, None).unwrap();
+        let store = DeidValuesStore::in_data_dir(&dir.path("data"));
+        let mut state = DeidentifyState::new();
+        state.open(
+            patient.clone(),
+            None,
+            &workspace,
+            &tree,
+            Some(store.clone()),
+        );
+        state.set_value(row_index(&state, RowKind::Tag(PATIENT_NAME)), "");
+        state.set_save_values(true);
+        state.set_output_folder(dir.path("out"));
+        state.update(&workspace);
+        state.start_run(&workspace, None).unwrap();
+
+        state.close();
+        state.open(patient, None, &workspace, &tree, Some(store));
+        assert!(state.save_values(), "values are saved for the patient");
+        assert_eq!(state.value(RowKind::Tag(PATIENT_NAME)), "");
+        assert_eq!(state.note(RowKind::Tag(PATIENT_NAME)), LEFT_EMPTY);
+        assert_eq!(state.value(RowKind::Tag(PATIENT_ID)), "ANON-0001");
+        let Some(Ok(prepared)) = state.prepared() else {
+            panic!("a dry run");
+        };
+        let charset = SpecificCharacterSet::default();
+        for (_, copy) in &prepared.files {
+            assert_eq!(
+                string(&copy.body, PATIENT_NAME, &charset).as_deref(),
+                Some("")
+            );
+        }
+    }
+
     // @req-7.2 @unit: with dates shifted and no offset typed, the random
     // offset the run uses is saved, and the next open uses the same one.
     #[test]
@@ -2341,7 +2997,13 @@ mod tests {
             assert!(state.saved_note().contains("deid-values.json.bad"));
             assert_eq!(state.result_lines()[0], moved_note(&bad));
             let saved = store.load(&patient).unwrap().unwrap();
-            assert_eq!(saved.by_tag(), [(PATIENT_ID, "PT03".to_owned())]);
+            assert_eq!(
+                saved.by_tag(),
+                [
+                    (PATIENT_NAME, "ANON-0001".to_owned()),
+                    (PATIENT_ID, "PT03".to_owned())
+                ]
+            );
         }
     }
 

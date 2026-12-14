@@ -4,14 +4,15 @@
 # | Run                              | Tests                                       |
 # | -------------------------------- | ------------------------------------------- |
 # | Pull request                     | Unit, integration and smoke                 |
-# | Nightly schedule, manual release | Unit, integration and the full end-to-end   |
+# | Manual run                       | Unit, integration and the full end-to-end   |
 #
-# | Job               | Pull request | Nightly schedule, manual run |
-# | ----------------- | ------------ | ---------------------------- |
-# | Format            | Yes          | Yes                          |
-# | Desktop (Windows) | Yes          | Yes                          |
-# | Web (wasm32)      | Yes          | Yes                          |
-# | Desktop (macOS)   | No           | Yes                          |
+# | Job               | Pull request | Manual run |
+# | ----------------- | ------------ | ---------- |
+# | Format            | Yes          | Yes        |
+# | Desktop (Windows) | Yes          | Yes        |
+# | Web (wasm32)      | Yes          | Yes        |
+# | Desktop (macOS)   | No           | Yes        |
+# | IFU (HTML, PDF)   | No           | Yes        |
 #
 # Clippy runs on the Windows job (the workspace; on nightly and manual runs
 # the workspace with the `standard-text` feature instead) and the Web job
@@ -37,9 +38,10 @@
 # Azure Repos ignores the `pr:` keyword: pull-request builds come from the build
 # validation branch policy on `main`, which runs this pipeline.
 #
-# A merge into `main` starts no build. `main` is built once a night, and only
-# when it has changed since the last successful nightly run; run the pipeline
-# by hand for a build sooner.
+# A merge into `main` starts no build, and there is no schedule: `main` is
+# built only when someone runs the pipeline by hand. The conditions below that
+# name `Schedule` beside `Manual`, and the comments that say "nightly", are
+# kept for a schedule added back later; no run has that reason now.
 #
 # Artifacts are published only by nightly runs and manual runs, and never from
 # a `factory/*` branch or a pull request. A pull request skips the release
@@ -72,20 +74,18 @@
 # Every run of the Web job also packages the build with the smoke test's
 # hook and runs the smoke test in headless Chrome.
 #
+# The Instructions for Use are `sigiledit-ifu`: SigilEdit-IFU-<version>.html,
+# the one self-contained HTML file the app, the installer, the disk image
+# and the web build carry, and SigilEdit-IFU-<version>.pdf, compiled with a
+# pinned Typst (ci/templates/ifu-job.yml). Built on nightly and manual runs,
+# and published only by those of `main`, as the signed artifacts are.
+#
 # No `variables:` group is declared here, so no other run references a
 # signing resource.
 
 name: $(Date:yyyyMMdd)$(Rev:.r)
 
 trigger: none
-
-schedules:
-  - cron: "0 2 * * *"
-    displayName: Nightly full end-to-end suite
-    branches:
-      include:
-        - main
-    always: false
 
 variables:
   CARGO_TERM_COLOR: always
@@ -303,3 +303,5 @@ jobs:
         parameters:
           targets:
             - wasm32-unknown-unknown
+
+  - template: ci/templates/ifu-job.yml

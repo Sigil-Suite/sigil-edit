@@ -204,8 +204,10 @@ mod tests {
 
     #[test]
     fn at_the_minimum_window_value_gives_way_to_its_minimum_and_name_shows() {
-        // A 408 px tag panel (1024 × 700, both side panels open) less the
-        // 22 px start, the 8 px right padding and four 8 px gaps.
+        // A 408 px tag panel, about the narrowest with both side panels
+        // open (409 px at 1025 × 700; at 1024 the inspector folds to its
+        // rail), less the 22 px start, the 8 px right padding and four
+        // 8 px gaps.
         let available = 408.0 - 22.0 - 8.0 - 32.0;
         assert_eq!(available, 346.0);
         let fitted = fit(available, &ColumnWidths::default(), &MINS);

@@ -563,6 +563,27 @@ async fn choose_directory() -> Result<JsValue, JsValue> {
     pick_directory().await
 }
 
+/// Opens what the user follows in a new tab (story 1052): Help ›
+/// Instructions for Use, and the About box's links. Only what
+/// [`crate::web_support::opens_in_new_tab`] allows; the browser has no
+/// file manager to show a file in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewTab;
+
+impl crate::links::LinkOpener for NewTab {
+    fn open(&self, url: &str) {
+        if !crate::web_support::opens_in_new_tab(url) {
+            return;
+        }
+        if let Some(window) = web_sys::window() {
+            // Nothing to tell the user if the browser blocks the tab.
+            let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener");
+        }
+    }
+
+    fn show_in_folder(&self, _file: &std::path::Path) {}
+}
+
 /// The browser's pickers: see the module documentation. The pickers that
 /// stay desktop-only (Private Dictionaries, CSV, change log and report
 /// exports) pick nothing here; their commands are disabled.

@@ -100,7 +100,7 @@ pub use copies::{
 };
 pub use deid_report::{
     DEID_CSV_HEADER, DEID_REPORT_VERSION, DeidRefused, DeidReport, DeidReportFile, DeidReportRow,
-    NOT_WRITTEN, action_text, failure_reason, path_text,
+    DeidReportUid, NOT_WRITTEN, REPLACED_BY, UID_ROW, action_text, failure_reason, path_text,
 };
 pub use dicomdir::{DicomdirSource, MEDIA_STORAGE_DIRECTORY_STORAGE, build_dicomdir};
 pub use dry_run::{

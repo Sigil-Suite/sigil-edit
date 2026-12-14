@@ -51,6 +51,8 @@ const VERSION: u32 = 1;
 pub struct SavedValues {
     /// The value typed for each attribute, by tag as `(0010,0020)`. Only
     /// typed values are kept: an empty field keeps the profile's default.
+    /// Patient Name and Patient ID are kept empty when they were cleared,
+    /// so the dialog does not fill in its pseudonym again.
     pub values: BTreeMap<String, String>,
     /// The date offset as typed, such as `-42 days`; empty when none was.
     #[serde(default)]

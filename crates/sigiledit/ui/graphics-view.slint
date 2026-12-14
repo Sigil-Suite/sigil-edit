@@ -3,9 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // The Graphics tab (Graphics page; requirements 1.16, 1.18), opened by View ›
-// Graphics (Ctrl+2). It fills the space between the menu bar and the status
-// bar, as the Compliance view does. From top to bottom: the header bar, 48
-// px on `panel` with a `line` bottom border, holding the view tabs; then
+// Graphics (Ctrl+2). It fills the space between the window's view tab row
+// and the status bar, as the Compliance view does. From top to bottom: the
+// view's toolbar, 40 px on `panel` with a `line` bottom border, holding the
+// window/level presets and the oblique controls while a series shows; then
 // the body, in columns that never wrap: the Layers panel, 260 px on `panel`
 // with a `line` right border, which scrolls; and the viewports, a 2 × 2
 // grid with 2 px gaps in `line`, each viewport at least 260 px high: Axial,
@@ -43,7 +44,13 @@
 // colour (only a border when it has none), its name, cut with an ellipsis,
 // and its draw style at the right in muted text, *line* or *fill*, which a
 // click switches. On a series of another Frame of Reference the
-// checkboxes and styles are disabled.
+// checkboxes and styles are disabled. *Show all* and *Hide all* head the
+// list (bug 1034). A click on a row's name chooses it, on `accentbg`;
+// Shift + click chooses the rows from the last one clicked to it, and
+// Ctrl + click (Cmd + click on macOS) adds or removes one. The checkbox of
+// a chosen row shows or hides every chosen row. Rust keeps the choice
+// (`sigiledit_model::selection`), which the beam's-eye view's legend
+// shares.
 //
 // Under it, while the patient has an RT Dose (SE-72; 11.8, 11.23), the
 // Dose section: the *%* / *Gy* toggle at the right of its heading (*Gy*
@@ -97,7 +104,7 @@
 //
 // The fourth cell is the 3D view (SE-76; `viewport-3d.slint`): the volume
 // in patient coordinates with the current slice's plane, the structures'
-// stacked contours and surfaces, the dose's isodose surface and the plan's
+// contours on that plane and their surfaces, the dose's isodose surface and the plan's
 // beams, drawn by Rust. The Structures section gains *Surfaces* (off at
 // first), the Dose section the *3D surface level* select, and the Plan
 // section, while the patient has a plan with beams, *Beams & isocenter*
@@ -117,7 +124,6 @@
 
 import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
-import { ViewTab } from "reference-graph.slint";
 import { Viewport, ViewChip, BeamRow } from "viewport.slint";
 import { NoWebGpuPanel, NoWebGpuStyle } from "no-webgpu-panel.slint";
 import { MenuButton, MenuCard, MenuRow } from "compliance-view.slint";
@@ -176,6 +182,8 @@ export struct StructureLayerRow {
     visible: bool,
     // Its draw style: *line* or *fill*.
     style: string,
+    // Whether it is among the rows chosen: a checkbox of one acts on all.
+    selected: bool,
 }
 
 // A structure's row (Graphics page, Structures): the checkbox, the 12 px
@@ -188,8 +196,15 @@ component StructureLayer inherits Rectangle {
 
     callback toggled();
     callback style-clicked();
+    // A click on its name, with Shift or Ctrl (Cmd) held.
+    callback clicked(shift: bool, ctrl: bool);
+
+    property <bool> shift-held;
+    property <bool> ctrl-held;
 
     min-height: 24px;
+    background: root.data.selected ? Tokens.accentbg : transparent;
+    border-radius: 4px;
 
     HorizontalLayout {
         spacing: 8px;
@@ -241,8 +256,27 @@ component StructureLayer inherits Rectangle {
             font-size: Tokens.small-size;
             vertical-alignment: center;
             overflow: elide;
-            accessible-role: text;
+            accessible-role: list-item;
             accessible-label: root.data.name;
+            accessible-item-selectable: true;
+            accessible-item-selected: root.data.selected;
+            accessible-action-default => {
+                root.clicked(false, false);
+            }
+
+            TouchArea {
+                // Slint reports Cmd as `meta` on macOS and Ctrl as
+                // `control` everywhere: either adds to the choice.
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        root.shift-held = event.modifiers.shift;
+                        root.ctrl-held = event.modifiers.control || event.modifiers.meta;
+                    }
+                }
+                clicked => {
+                    root.clicked(root.shift-held, root.ctrl-held);
+                }
+            }
         }
 
         Rectangle {
@@ -1369,13 +1403,6 @@ export component GraphicsView inherits Rectangle {
     // The web build's browser has no WebGPU: the panel replaces the
     // viewports.
     in property <bool> webgpu-missing;
-    // Whether the reference graph's tab is open.
-    in property <bool> graph-open;
-
-    callback tags-tab();
-    callback graph-tab();
-    callback compliance-tab();
-    callback beams-eye-tab();
     callback choose-series(int);
     // Raw input to 2D view `view` (0 Axial, 1 Coronal, 2 Sagittal): see
     // `Viewport`.
@@ -1407,6 +1434,10 @@ export component GraphicsView inherits Rectangle {
     // Structure `index`'s checkbox, or its draw style, was clicked.
     callback structure-toggled(int);
     callback structure-style(int);
+    // Structure `index`'s name was clicked, Shift or Ctrl (Cmd) held.
+    callback structure-clicked(index: int, shift: bool, ctrl: bool);
+    // *Show all* (`true`) or *Hide all*.
+    callback structures-show-all(bool);
     // The Dose section: the units toggle (% when `percent`), the two
     // checkboxes, level `index`'s checkbox, and *Edit levels…*: opened,
     // applied with its text, or cancelled.
@@ -1473,61 +1504,19 @@ export component GraphicsView inherits Rectangle {
     accessible-label: "Graphics";
 
     VerticalLayout {
-        // The header bar.
+        // The view's toolbar, under the view tab row the window draws: the
+        // window/level presets and the oblique controls, while a series is
+        // shown.
         Rectangle {
-            height: 48px;
+            height: 40px;
             background: Tokens.panel;
 
             HorizontalLayout {
-                padding-left: 8px;
+                padding-left: 12px;
                 padding-right: 12px;
                 alignment: start;
 
-                HorizontalLayout {
-                    spacing: 4px;
-                    accessible-role: tab-list;
-                    accessible-label: "Views";
-
-                    ViewTab {
-                        text: "Tag tree";
-                        active: false;
-                        clicked => {
-                            root.tags-tab();
-                        }
-                    }
-
-                    if root.graph-open: ViewTab {
-                        text: "Reference graph";
-                        active: false;
-                        clicked => {
-                            root.graph-tab();
-                        }
-                    }
-
-                    ViewTab {
-                        text: "Graphics";
-                        active: true;
-                    }
-
-                    ViewTab {
-                        text: "Beam's-eye view";
-                        active: false;
-                        clicked => {
-                            root.beams-eye-tab();
-                        }
-                    }
-
-                    ViewTab {
-                        text: "Compliance";
-                        active: false;
-                        clicked => {
-                            root.compliance-tab();
-                        }
-                    }
-                }
-
                 if root.native-shown: HorizontalLayout {
-                    padding-left: 16px;
 
                     VerticalLayout {
                         alignment: center;
@@ -1694,8 +1683,36 @@ export component GraphicsView inherits Rectangle {
                             height: 8px;
                         }
 
-                        if root.structures.length > 0: LayersHeading {
-                            text: "STRUCTURES";
+                        // The heading, and *Show all* and *Hide all* at its
+                        // right.
+                        if root.structures.length > 0: HorizontalLayout {
+                            spacing: 6px;
+
+                            LayersHeading {
+                                horizontal-stretch: 1;
+                                text: "STRUCTURES";
+                                vertical-alignment: center;
+                            }
+
+                            PanelButton {
+                                opacity: root.overlays-enabled ? 1 : 0.45;
+                                text: "Show all";
+                                button-label: "Show all structures";
+                                enabled: root.overlays-enabled;
+                                clicked => {
+                                    root.structures-show-all(true);
+                                }
+                            }
+
+                            PanelButton {
+                                opacity: root.overlays-enabled ? 1 : 0.45;
+                                text: "Hide all";
+                                button-label: "Hide all structures";
+                                enabled: root.overlays-enabled;
+                                clicked => {
+                                    root.structures-show-all(false);
+                                }
+                            }
                         }
 
                         for structure[index] in root.structures: StructureLayer {
@@ -1707,6 +1724,9 @@ export component GraphicsView inherits Rectangle {
                             }
                             style-clicked => {
                                 root.structure-style(index);
+                            }
+                            clicked(shift, ctrl) => {
+                                root.structure-clicked(index, shift, ctrl);
                             }
                         }
 

@@ -29,6 +29,15 @@ pub fn file_access_supported(has: impl Fn(&str) -> bool) -> bool {
     REQUIRED_FEATURES.iter().all(|feature| has(feature))
 }
 
+/// Whether the web build opens `url` in a new tab when the user follows a
+/// link (story 1052): the IFU served beside the page
+/// ([`crate::ifu::WEB_IFU_FILE`]), and `https://` pages such as the Sigil
+/// Factory site. Nothing else, so no link can lead the page to a file of
+/// the user's or another scheme.
+pub fn opens_in_new_tab(url: &str) -> bool {
+    url == crate::ifu::WEB_IFU_FILE || url.starts_with("https://")
+}
+
 /// Whether the browser this runs in has `path`, a dotted path from the
 /// global `window` such as `navigator.storage.getDirectory`, as anything
 /// but `undefined` or `null`.
@@ -262,5 +271,37 @@ mod tests {
             true
         });
         assert_eq!(*asked.borrow(), REQUIRED_FEATURES);
+    }
+
+    // Story 1052: the web build opens its IFU and https:// pages in a new
+    // tab, and nothing else.
+    #[test]
+    fn only_the_ifu_and_web_pages_open_in_a_new_tab() {
+        assert!(opens_in_new_tab("ifu.html"));
+        assert!(opens_in_new_tab(crate::ifu::FACTORY_URL));
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "http://example.com/",
+            "index.html",
+            "",
+        ] {
+            assert!(!opens_in_new_tab(url), "{url}");
+        }
+    }
+
+    // Story 1052: the unsupported-browser page links to the IFU served
+    // beside it, in both its copies, and the packaging copies it there.
+    #[test]
+    fn the_page_links_to_the_ifu_and_the_package_carries_it() {
+        let link = format!("href=\"{}\"", crate::ifu::WEB_IFU_FILE);
+        assert_eq!(INDEX_HTML.matches(&link).count(), 2, "{link}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the repository root");
+        let package = std::fs::read_to_string(root.join("ci").join("web").join("package.sh"))
+            .expect("the web packaging script");
+        assert!(package.contains(crate::ifu::WEB_IFU_FILE));
     }
 }

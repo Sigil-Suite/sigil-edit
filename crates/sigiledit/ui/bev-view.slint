@@ -5,9 +5,9 @@
 // The beam's-eye view (Beams eye view page; requirement 11.12, SE-78),
 // opened by View › Beam's-Eye View (Ctrl+3), its view tab, or a beam in
 // the tag tree, the RTPLAN view or the 3D view. It fills the space between
-// the menu bar and the status bar, as the Graphics tab does. From top to
-// bottom: the view header, 48 px on `panel` with a `line` bottom border,
-// holding the view tabs, a divider and the beam selector, one segment per
+// the window's view tab row and the status bar, as the Graphics tab does.
+// From top to bottom: the view's toolbar, 40 px on `panel` with a `line`
+// bottom border, holding the beam selector, one segment per
 // beam of the plan labelled *number · name*, the chosen one on `accentbg`
 // in `accent`; then the body, in columns that never wrap: the viewport,
 // which fills the width left and is never under 360 px, and the 320 px
@@ -21,9 +21,17 @@
 // collimator and couch angles in IBM Plex Mono (a value with a pending
 // edit in #F2B36B) and, muted, the source-axis distance and the ticks'
 // spacing, and under them, when no patient position was found, that the
-// beam is drawn head first supine; at the bottom left the legend, one entry per structure drawn
-// and the dashed *Jaws*. With nothing to draw, the viewport says why in
-// one plain line; on a series of another Frame of Reference it is dimmed.
+// beam is drawn head first supine; at the bottom left the legend on a
+// dark see-through card: *Show all* and *Hide all*, then a row per
+// structure of the set, which scrolls past 40% of the viewport's height
+// (bug 1034), each with its checkbox, its colour and its name, dimmed when
+// hidden; then the dashed *Jaws*. Its rows are the Graphics tab's
+// Structures section's, on the same state: a click on a name chooses it,
+// Shift + click a range, Ctrl + click (Cmd + click) one more or one less,
+// and a chosen row's checkbox shows or hides every chosen row. Each
+// structure is drawn as one outline, its silhouette. With nothing to draw,
+// the viewport says why in one plain line; on a series of another Frame of
+// Reference it is dimmed.
 //
 // The side panel: *CONTROL POINT*, the control point shown, large and
 // mono, *of N*, a slider from 1 to the last, *Previous control point* and
@@ -49,7 +57,6 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
-import { ViewTab } from "reference-graph.slint";
 import { CheckBox } from "find-view.slint";
 
 // One segment of the beam selector.
@@ -59,11 +66,17 @@ export struct BevBeam {
 }
 
 // One entry of the legend: a structure in its colour, or the dashed
-// *Jaws*.
+// *Jaws*. A structure's row has its place in the Structures section,
+// whether it shows, and whether it is chosen; `has-color` is false for one
+// with no display colour, whose bar is only a border.
 export struct BevLegend {
     label: string,
     color: color,
+    has-color: bool,
     dashed: bool,
+    index: int,
+    visible: bool,
+    selected: bool,
 }
 
 // What the beam's-eye view shows, as Rust sets it.
@@ -89,7 +102,12 @@ export struct BevView {
     // because neither the plan nor its image series gives a patient
     // position; empty otherwise.
     position-note: string,
+    // The legend: what is drawn and not listed with the structures, the
+    // dashed *Jaws*; and a row per structure of the set, and whether they
+    // take clicks (the set shares the series' Frame of Reference).
     legend: [BevLegend],
+    legend-structures: [BevLegend],
+    structures-enabled: bool,
     // The control point: its number from 1, *of N*, the slider's place
     // from 0 and its last, and whether each way steps.
     point: string,
@@ -543,9 +561,132 @@ component LegendEntry inherits HorizontalLayout {
     }
 }
 
+// A small text button of the legend, light on the dark viewport.
+component LegendButton inherits Text {
+    in property <string> button-label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    color: touch.has-hover && root.enabled ? Tokens.viewport-text : Tokens.viewport-muted;
+    opacity: root.enabled ? 1 : 0.45;
+    font-size: Tokens.small-size;
+    accessible-role: button;
+    accessible-label: root.button-label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A structure's row of the legend: its checkbox, a short bar in its colour
+// and its name, dimmed when hidden, on the accent when chosen. The
+// checkbox shows or hides it; a click on the name chooses it, Shift or
+// Ctrl (Cmd) held as reported.
+component LegendStructure inherits Rectangle {
+    in property <BevLegend> data;
+    in property <bool> enabled;
+
+    callback toggled();
+    callback clicked(shift: bool, ctrl: bool);
+
+    property <bool> shift-held;
+    property <bool> ctrl-held;
+
+    height: 20px;
+    border-radius: 3px;
+    background: root.data.selected ? Tokens.viewport-button-on : transparent;
+
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 6px;
+
+        Rectangle {
+            width: 14px;
+            accessible-role: checkbox;
+            accessible-label: "Legend " + root.data.label + " show";
+            accessible-checkable: true;
+            accessible-checked: root.data.visible;
+            accessible-enabled: root.enabled;
+            accessible-action-default => {
+                if root.enabled {
+                    root.toggled();
+                }
+            }
+
+            CheckBox {
+                checked: root.data.visible;
+                opacity: root.enabled ? 1 : 0.45;
+            }
+
+            TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.toggled();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            opacity: root.data.visible ? 1 : 0.45;
+
+            Rectangle {
+                width: 12px;
+                height: 3px;
+                border-radius: 1px;
+                background: root.data.has-color ? root.data.color : transparent;
+                border-width: root.data.has-color ? 0px : 1px;
+                border-color: Tokens.viewport-muted;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.data.label;
+            color: Tokens.viewport-text;
+            opacity: root.data.visible ? 1 : 0.45;
+            font-size: Tokens.small-size;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: list-item;
+            accessible-label: "Legend " + root.data.label;
+            accessible-item-selectable: true;
+            accessible-item-selected: root.data.selected;
+            accessible-action-default => {
+                root.clicked(false, false);
+            }
+
+            TouchArea {
+                // Slint reports Cmd as `meta` on macOS and Ctrl as
+                // `control` everywhere: either adds to the choice.
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        root.shift-held = event.modifiers.shift;
+                        root.ctrl-held = event.modifiers.control || event.modifiers.meta;
+                    }
+                }
+                clicked => {
+                    root.clicked(root.shift-held, root.ctrl-held);
+                }
+            }
+        }
+    }
+}
+
 export component BevViewPanel inherits Rectangle {
     in property <BevView> data;
-    in property <bool> graph-open;
     // While the window is resized, until the view is drawn at its new
     // size: its pictures, of an older size, are shown fitted, not
     // stretched (story 937).
@@ -555,10 +696,6 @@ export component BevViewPanel inherits Rectangle {
     out property <length> view-width: viewport.width;
     out property <length> view-height: viewport.height;
 
-    callback tags-tab();
-    callback graph-tab();
-    callback graphics-tab();
-    callback compliance-tab();
     // The beam selector's segment `index`.
     callback choose-beam(int);
     // *Next control point* (`next`) or *Previous control point*.
@@ -575,6 +712,12 @@ export component BevViewPanel inherits Rectangle {
     callback drr-brightness(float);
     callback drr-range(string, string);
     callback drr-show(bool);
+    // The legend's structure rows: structure `index`'s checkbox, a click on
+    // its name with Shift or Ctrl (Cmd) held, and *Show all* (`true`) or
+    // *Hide all*.
+    callback structure-toggled(int);
+    callback structure-clicked(index: int, shift: bool, ctrl: bool);
+    callback structures-show-all(bool);
 
     changed view-width => {
         root.resized();
@@ -588,68 +731,16 @@ export component BevViewPanel inherits Rectangle {
     accessible-label: "Beam's-eye view";
 
     VerticalLayout {
-        // The view header.
+        // The view's toolbar, under the view tab row the window draws: the
+        // beam selector and the DRR redraw rate.
         Rectangle {
-            height: 48px;
+            height: 40px;
             background: Tokens.panel;
 
             HorizontalLayout {
-                padding-left: 8px;
+                padding-left: 12px;
                 padding-right: 12px;
                 spacing: 12px;
-
-                HorizontalLayout {
-                    spacing: 4px;
-                    accessible-role: tab-list;
-                    accessible-label: "Views";
-
-                    ViewTab {
-                        text: "Tag tree";
-                        active: false;
-                        clicked => {
-                            root.tags-tab();
-                        }
-                    }
-
-                    if root.graph-open: ViewTab {
-                        text: "Reference graph";
-                        active: false;
-                        clicked => {
-                            root.graph-tab();
-                        }
-                    }
-
-                    ViewTab {
-                        text: "Graphics";
-                        active: false;
-                        clicked => {
-                            root.graphics-tab();
-                        }
-                    }
-
-                    ViewTab {
-                        text: "Beam's-eye view";
-                        active: true;
-                    }
-
-                    ViewTab {
-                        text: "Compliance";
-                        active: false;
-                        clicked => {
-                            root.compliance-tab();
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-
-                    Rectangle {
-                        width: 1px;
-                        height: 24px;
-                        background: Tokens.line;
-                    }
-                }
 
                 // The beam selector: clipped rather than wrapped when the
                 // plan has more beams than fit.
@@ -791,18 +882,73 @@ export component BevViewPanel inherits Rectangle {
                     }
                 }
 
-                if root.data.message == "": HorizontalLayout {
+                if root.data.message == "": Rectangle {
                     x: 12px;
                     y: parent.height - self.height - 10px;
-                    width: parent.width - 24px;
-                    height: 18px;
-                    alignment: start;
-                    spacing: 14px;
+                    width: min(240px, parent.width - 24px);
+                    height: legend.preferred-height;
+                    background: Tokens.viewport-button;
+                    border-radius: 6px;
                     accessible-role: list;
                     accessible-label: "Legend";
 
-                    for entry in root.data.legend: LegendEntry {
-                        data: entry;
+                    legend := VerticalLayout {
+                        padding: 6px;
+                        spacing: 4px;
+
+                        if root.data.legend-structures.length > 0: HorizontalLayout {
+                            alignment: start;
+                            spacing: 12px;
+                            padding-left: 4px;
+
+                            LegendButton {
+                                text: "Show all";
+                                button-label: "Legend show all";
+                                enabled: root.data.structures-enabled;
+                                clicked => {
+                                    root.structures-show-all(true);
+                                }
+                            }
+
+                            LegendButton {
+                                text: "Hide all";
+                                button-label: "Legend hide all";
+                                enabled: root.data.structures-enabled;
+                                clicked => {
+                                    root.structures-show-all(false);
+                                }
+                            }
+                        }
+
+                        if root.data.legend-structures.length > 0: ScrollView {
+                            height: min(root.data.legend-structures.length * 20px, viewport.height * 0.4);
+
+                            VerticalLayout {
+                                alignment: start;
+
+                                for entry in root.data.legend-structures: LegendStructure {
+                                    data: entry;
+                                    enabled: root.data.structures-enabled;
+                                    toggled => {
+                                        root.structure-toggled(entry.index);
+                                    }
+                                    clicked(shift, ctrl) => {
+                                        root.structure-clicked(entry.index, shift, ctrl);
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 14px;
+                            padding-left: 4px;
+                            height: 18px;
+
+                            for entry in root.data.legend: LegendEntry {
+                                data: entry;
+                            }
+                        }
                     }
                 }
 

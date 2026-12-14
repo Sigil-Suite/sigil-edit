@@ -87,6 +87,7 @@ fn optional_uid_regeneration_follows_references() {
         },
         offset: -42,
         typed: Default::default(),
+        per_patient: Vec::new(),
     };
     let prepared = prepare(&workspace, &request).expect("the options are valid");
     assert_eq!(prepared.files.len(), originals.len());
@@ -357,7 +358,7 @@ fn output_layout_does_not_leak_identifiers() {
             .map(|part| part.to_string_lossy().into_owned())
             .collect();
         assert_eq!(parts.len(), 4, "{parts:?}");
-        assert_eq!(parts[0], sigiledit_save::DEID_PATIENT_FOLDER, "{parts:?}");
+        assert_eq!(parts[0], "ANON-0001", "the pseudonym: {parts:?}");
         assert!(parts[1].starts_with("Study "), "{parts:?}");
         assert!(parts[2].starts_with("Series "), "{parts:?}");
         assert!(parts[3].ends_with(".dcm"), "{parts:?}");
@@ -462,14 +463,51 @@ fn a_change_report_lists_everything_altered() {
         Some(format!("{},,", sigiledit_model::NO_GUARANTEE).as_str())
     );
 
-    // And the report does not contain the old values; nor do the copies,
-    // the names, or anything in the app's data folder
+    // And the report lists each original instance UID once, with the new
+    // UID of its copy
+    let new_uids: HashSet<String> = files_under(&dir.out())
+        .iter()
+        .map(|(_, bytes)| {
+            let copy = parse_bytes(bytes, LoadMode::Full).unwrap();
+            own(&copy, TargetKind::SopInstance)
+        })
+        .collect();
+    for original in &originals {
+        let old = own(original, TargetKind::SopInstance);
+        let listed: Vec<_> = report.uids.iter().filter(|uid| uid.old == old).collect();
+        assert_eq!(listed.len(), 1, "{old}");
+        assert!(new_uids.contains(&listed[0].new), "{old}");
+    }
+
+    // And, but for its list of UIDs, the report does not contain the old
+    // values; nor do the copies, the names, or anything in the app's data
+    // folder
     let kept = outcome.kept.expect("a copy in the data folder");
     assert_eq!(kept.parent(), Some(dir.data().as_path()));
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), json);
+    let without_uids = DeidReport {
+        uids: Vec::new(),
+        ..report
+    };
     let mut scanned: Vec<(PathBuf, Vec<u8>)> = files_under(&dir.out());
-    scanned.extend(files_under(&dir.data()));
-    scanned.push((outcome.report_json.clone(), json.into_bytes()));
-    scanned.push((outcome.report_csv.clone(), csv.into_bytes()));
+    scanned.extend(
+        files_under(&dir.data())
+            .into_iter()
+            .filter(|(path, _)| *path != kept),
+    );
+    scanned.push((kept.clone(), without_uids.to_json().into_bytes()));
+    scanned.push((
+        outcome.report_json.clone(),
+        without_uids.to_json().into_bytes(),
+    ));
+    let uid_rows = csv.lines().filter(|line| line.starts_with("UID,")).count();
+    assert_eq!(uid_rows, report_uids(&json), "one CSV row per UID");
+    let csv_without_uids: String = csv
+        .lines()
+        .filter(|line| !line.starts_with("UID,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    scanned.push((outcome.report_csv.clone(), csv_without_uids.into_bytes()));
     let values = original_values(&workspace, false);
     assert!(values.iter().any(|v| v == PATIENT_ID));
     for (path, bytes) in &scanned {
@@ -483,6 +521,11 @@ fn a_change_report_lists_everything_altered() {
             );
         }
     }
+}
+
+/// How many UIDs the report's JSON lists.
+fn report_uids(json: &str) -> usize {
+    serde_json::from_str::<DeidReport>(json).unwrap().uids.len()
 }
 
 /// A disk that fails the last rename of a run: the change report's, after
@@ -581,5 +624,155 @@ fn a_run_that_fails_leaves_no_output_and_no_report() {
         );
         assert!(names(&dir.data()).is_empty(), "no report kept");
         assert_eq!(files_under(&dir.source()), before);
+    }
+}
+
+/// The HNC_001-shaped patient of `spec` in `patient/` of a folder of its
+/// own, the output going to `out/` beside it. Removed when dropped.
+struct HncDir(PathBuf);
+
+impl HncDir {
+    fn new(test: &str, spec: &test_corpus::HncSpec) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sigiledit-integration-deid-hnc-{test}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        test_corpus::write_files(
+            test_corpus::hnc_session_files(DEFAULT_SEED, spec),
+            &dir.join("patient"),
+        )
+        .unwrap();
+        HncDir(std::fs::canonicalize(dir).unwrap())
+    }
+}
+
+impl Drop for HncDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The ROI Names of `file`'s Structure Set ROI Sequence (3006,0020), in
+/// order; empty for a file with none.
+fn roi_names(file: &DicomFile) -> Vec<String> {
+    let Some(Value::Sequence(rois)) = file.body.get(0x3006_0020).map(|e| &e.value) else {
+        return Vec::new();
+    };
+    rois.items
+        .iter()
+        .map(
+            |item| match item.data_set.get(0x3006_0026).map(|e| &e.value) {
+                Some(Value::Bytes(bytes)) => String::from_utf8_lossy(bytes)
+                    .trim_matches(|c| c == '\0' || c == ' ')
+                    .to_owned(),
+                _ => String::new(),
+            },
+        )
+        .collect()
+}
+
+/// @req-7.2 @req-7.3 @integration: bug 1043 on the HNC_001-shaped patient.
+/// The whole patient, de-identified with the Basic Profile and Retain
+/// Longitudinal Temporal Information with Modified Dates as the dialog
+/// opens otherwise, gives copies that open as one patient with the
+/// pseudonym's Patient ID, keep every structure name, and a report that
+/// lists every UID replaced, old and new.
+#[test]
+fn the_hnc_patient_de_identifies_as_one_named_patient_with_its_uids_listed() {
+    let spec = test_corpus::HncSpec::QUICK;
+    let dir = HncDir::new("whole", &spec);
+    let mut workspace = Workspace::new();
+    workspace.open(&[dir.0.join("patient")], &StdFs);
+    assert_eq!(workspace.files().len(), spec.file_count());
+    let tree = build_tree(&workspace);
+    let mut state = DeidentifyState::new();
+    state.open(
+        current_patient(&tree, None).unwrap(),
+        None,
+        &workspace,
+        &tree,
+        None,
+    );
+    let modified = sigiledit::deidentify::OFFERED
+        .iter()
+        .position(|&o| o == sigiledit_standard::DeidOption::RetainLongitudinalModifiedDates)
+        .unwrap();
+    state.set_option(modified, true);
+    state.set_output_folder(dir.0.join("out"));
+    state.update(&workspace);
+    let Some(Ok(prepared)) = state.prepared() else {
+        panic!("a dry run");
+    };
+    assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+    let input = state.start_run(&workspace, None).expect("the run starts");
+    let originals: Vec<DicomFile> = input.files.iter().map(|f| f.file.clone()).collect();
+    let outcome = run(input, &StdSaveFs, &AtomicBool::new(false)).expect("written");
+    assert_eq!(outcome.written, spec.file_count());
+    assert!(outcome.refused.is_empty());
+
+    // The copies open as one patient, ANON-0001, not *(no Patient ID)*.
+    let mut copies = Workspace::new();
+    copies.open(&[dir.0.join("out")], &StdFs);
+    assert_eq!(copies.files().len(), spec.file_count());
+    let copies_tree = build_tree(&copies);
+    assert_eq!(copies_tree.patients.len(), 1);
+    assert_eq!(
+        copies_tree.patients[0].key,
+        sigiledit_model::PatientKey::Patient {
+            id: "ANON-0001".to_owned(),
+            issuer: String::new()
+        }
+    );
+    assert_eq!(copies_tree.patients[0].label, "ANON-0001");
+
+    // Every structure keeps its name.
+    let structure_set = copies
+        .files()
+        .iter()
+        .find(|open| !roi_names(&open.file).is_empty())
+        .expect("the structure set's copy");
+    assert_eq!(
+        roi_names(&structure_set.file),
+        test_corpus::hnc_roi_names(spec.structures)
+    );
+
+    // The report lists each Study, Series, SOP Instance and Frame of
+    // Reference UID of the originals once, with the new UID its copies
+    // have, and no other.
+    let report: DeidReport =
+        serde_json::from_str(&std::fs::read_to_string(&outcome.report_json).unwrap()).unwrap();
+    let mut expected: Vec<String> = Vec::new();
+    let mut instances = 0;
+    for kind in TargetKind::ALL {
+        for original in &originals {
+            let old = own(original, kind);
+            if !old.is_empty() && !expected.contains(&old) {
+                expected.push(old);
+                if kind == TargetKind::SopInstance {
+                    instances += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(instances, spec.ct_slices + 1 + spec.plans + spec.doses);
+    let listed: HashSet<&str> = report.uids.iter().map(|uid| uid.old.as_str()).collect();
+    assert_eq!(listed.len(), report.uids.len(), "each old UID once");
+    let expected_set: HashSet<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(listed, expected_set, "every own UID, and no other");
+    // 44 + 1 + 3 + 3 instances, one study, eight series (the CT's, the
+    // structure set's, and each plan's and dose's own), and the CT's Frame
+    // of Reference: 61, as the run gives it.
+    let series = 1 + 1 + spec.plans + spec.doses;
+    assert_eq!(report.uids.len(), instances + 1 + series + 1);
+    assert_eq!(report.uids.len(), 61);
+    let new_uids: HashSet<String> = copies
+        .files()
+        .iter()
+        .flat_map(|open| TargetKind::ALL.map(|kind| own(&open.file, kind)))
+        .collect();
+    for uid in &report.uids {
+        assert!(new_uids.contains(&uid.new), "{} → {}", uid.old, uid.new);
+        assert_ne!(uid.old, uid.new);
     }
 }

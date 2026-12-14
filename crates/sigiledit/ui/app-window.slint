@@ -4,14 +4,15 @@
 
 // The workspace window (Workspace and Minimum window pages). The menu bar
 // (1.11) is Slint's `MenuBar`: native in the system menu bar on macOS and in
-// the window on Windows. Below it, from top to bottom: the top row and the
-// view row, which later stories fill; the patient panel, tag panel
+// the window on Windows. Below it, from top to bottom: the view tab row
+// that every view shares (`view-tab-row.slint`: the view tabs, *Search
+// tags* and the moon/sun switch); the patient panel, tag panel
 // and inspector in one row that never wraps (1.13); and the status bar.
 // Everything is drawn from `Tokens` in the theme in effect (1.12).
 
 import { AboutSlint, Palette } from "std-widgets.slint";
 import { Tokens, ThemeChoice } from "tokens.slint";
-import { ShellButton, SigilMark, ThemeSwitch } from "controls.slint";
+import { ShellButton, SigilMark, TextLink, ThemeSwitch } from "controls.slint";
 import { AppIcon } from "app-icon.slint";
 import { SystemScheme } from "system-scheme.slint";
 import { LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn } from "layout-rules.slint";
@@ -25,11 +26,12 @@ import { RecoverEditsCard } from "recover-edits.slint";
 import { PatientTree, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts } from "patient-tree.slint";
 import { TagTable, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix } from "tag-table.slint";
 import { DictionaryErrorCard } from "private-dictionaries.slint";
-import { SearchField } from "search-field.slint";
+import { ViewTabRow, ViewTabId } from "view-tab-row.slint";
 import { FindView, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy } from "find-view.slint";
 import { CompareView, CompareRow, CompareStatus, CompareValueKind } from "compare-view.slint";
 import { ComplianceView, ComplianceExportPanel, ComplianceRow, ComplianceResult, ComplianceObject } from "compliance-view.slint";
 import { PendingChanges, PendingCard, PendingLine, ConfirmCard } from "pending-changes.slint";
+import { Motion } from "glow.slint";
 import { StructureSetView, StructureRow, InspectorView } from "structure-view.slint";
 import { PlanView, PlanRow, PlanRowKind, PlanField, AngleAction } from "plan-view.slint";
 import { DoseView, DoseField } from "dose-view.slint";
@@ -50,7 +52,7 @@ import { DeidentifyPanel, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRo
 import { FindReplacePanel } from "find-replace.slint";
 import { PatientCommandsPanel, PatientChoiceRow, PatientPreviewRow, PatientDialogMode } from "patient-commands.slint";
 import { SaveDialog, DryRunRow } from "save-dialog.slint";
-import { ReferenceGraphView, ViewTab, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
+import { ReferenceGraphView, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
 import { CheckReferencesCard, CheckReferenceRow } from "check-references.slint";
 import { BevViewPanel, BevView, BevBeam, BevLegend } from "bev-view.slint";
 import { BeamRow, GraphicsView, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags, Scene3dView, Label3d, Layers3dSection, ControlPointStepper } from "graphics-view.slint";
@@ -64,7 +66,7 @@ import "fonts/IBMPlexMono-Regular.ttf";
 import "fonts/IBMPlexMono-SemiBold.ttf";
 import "fonts/IBMPlexMono-Italic.ttf";
 
-export { AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, BeamRow, ViewChip, DoseLevelRow, DoseSection, JobRow, Scene3dView, Label3d, Layers3dSection, ControlPointStepper, BevView, BevBeam, BevLegend }
+export { Motion, AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, BeamRow, ViewChip, DoseLevelRow, DoseSection, JobRow, Scene3dView, Label3d, Layers3dSection, ControlPointStepper, BevView, BevBeam, BevLegend }
 
 // What fills the space between the menu bar and the status bar: the
 // Workspace's view tabs and panels, Find in all files, Compare files, the
@@ -76,6 +78,13 @@ export component AppWindow inherits Window {
     // The "Not for clinical use" statement, for Help › Not for Clinical Use
     // Statement.
     in property <string> statement-text;
+    // Help › Instructions for Use, and the About box's link to it (story
+    // 1052): Rust opens this build's IFU, in the system browser or, in the
+    // web build, a new tab.
+    callback ifu-requested();
+    // The About box's *Built by Sigil Factory*: Rust opens the Sigil
+    // Factory site the same way.
+    callback factory-site-requested();
 
     // The side panels' preferred widths and collapsed states, as the user
     // left them. Rust restores them at start and saves them on
@@ -180,13 +189,32 @@ export component AppWindow inherits Window {
     callback job-report-clicked(int);
 
     // The patient tree (2.2): the rows on screen, which Rust lists. A click
-    // on a row selects it, and a Ctrl-click (Cmd-click on macOS) adds an
-    // instance to the selection or takes it out; a click on a series' caret
-    // opens or closes it.
+    // on a row selects it, a Shift-click the rows from the anchor to it, and
+    // a Ctrl-click (Cmd-click on macOS) adds a row to the selection or takes
+    // it out; a click on a series' caret opens or closes it.
     in property <[PatientTreeRow]> tree-rows;
     callback tree-row-clicked(int);
     callback tree-row-ctrl-clicked(int);
+    callback tree-row-shift-clicked(int);
     callback tree-caret-clicked(int);
+    // A row's context menu (story 1044). Rust selects the row on
+    // `tree-context-opened` when it is outside the selection, and sets
+    // `tree-selected-files`, the files the selection covers. *De-identify…*
+    // and *Check compliance…* raise `deidentify-requested` and
+    // `check-compliance`, on the selection. *Close* raises `tree-close`
+    // while `tree-close-available`: a patient, study or series is selected
+    // (story 1046). *Compare…* raises `tree-compare` while
+    // `tree-compare-available` and the selection covers exactly two files
+    // (story 1047). *Show in folder* raises `tree-show-in-folder`, and is
+    // offered while `can-show-in-folder` (not in the web build).
+    in property <int> tree-selected-files;
+    in property <bool> tree-close-available: false;
+    in property <bool> tree-compare-available: false;
+    in property <bool> can-show-in-folder: false;
+    callback tree-context-opened(int);
+    callback tree-close(int);
+    callback tree-compare(int);
+    callback tree-show-in-folder(int);
 
     // The tag table (3.1): the rows on screen of the file shown, which Rust
     // lists. A click on a caret opens or closes one sequence or item; View ›
@@ -199,6 +227,10 @@ export component AppWindow inherits Window {
     // Show keywords in place of dictionary names: the tag header's *Names /
     // Keywords* switch.
     in-out property <bool> show-keywords: false;
+    // The tag header's *Instance N of M*: the shown file's 1-based place in
+    // its series and the series' instance count; 0 and 0 with no file.
+    in property <int> tag-instance-index;
+    in property <int> tag-instance-count;
     callback tag-caret-clicked(int);
     // A click on a row selects it and, with `auto-open-info`, opens its info
     // card (3.8) under it; a click on the selected row closes or reopens
@@ -233,7 +265,7 @@ export component AppWindow inherits Window {
         tag-table.scroll-to-row(index);
     }
 
-    // The top row's *Search tags* field (3.3): every keystroke raises
+    // The view tab row's *Search tags* field (3.3): every keystroke raises
     // `tag-filter-edited` with the text, and Rust lists only the rows that
     // match and the sequences above them. When a file is shown and nothing
     // matches, Rust sets `tag-no-matches`, and the tag panel says so with
@@ -247,7 +279,7 @@ export component AppWindow inherits Window {
         if root.main-view == MainView.find {
             find-view.focus-search();
         } else {
-            search.focus-field();
+            tab-row.focus-field();
         }
     }
 
@@ -481,6 +513,11 @@ export component AppWindow inherits Window {
     in property <bool> graphics-overlays-enabled;
     callback graphics-structure-toggled(int);
     callback graphics-structure-style(int);
+    // A structure's row clicked, Shift or Ctrl (Cmd) held, and *Show all*
+    // (`true`) or *Hide all*: in the Structures section or the beam's-eye
+    // view's legend, which share them (bug 1034).
+    callback graphics-structure-clicked(index: int, shift: bool, ctrl: bool);
+    callback graphics-structures-show-all(bool);
     // The Layers panel's Dose section and the views' scale bar (SE-72):
     // see `graphics-view.slint`.
     in property <DoseSection> graphics-dose;
@@ -596,7 +633,7 @@ export component AppWindow inherits Window {
     callback redo();
     // The *Add element* panel's fields count too: while it is open, its
     // field keeps Enter, Ins, Del, Ctrl+Z and Ctrl+Y.
-    property <bool> text-focused: search.focused || find-view.search-focused || root.value-editing || root.add-open || root.add-missing-open || root.bulk-open || root.edit-uid-open || root.regenerate-open || root.scale-mu-open || root.shift-isocenter-open || root.rename-structure-open || root.recolor-structure-open || root.arc-edit-open || root.plan-angle-editing || root.deid-open || root.replace-open || root.patient-dialog-open || root.save-open || root.compliance-export-open;
+    property <bool> text-focused: tab-row.search-focused || find-view.search-focused || root.value-editing || root.add-open || root.add-missing-open || root.bulk-open || root.edit-uid-open || root.regenerate-open || root.scale-mu-open || root.shift-isocenter-open || root.rename-structure-open || root.recolor-structure-open || root.arc-edit-open || root.plan-angle-editing || root.deid-open || root.replace-open || root.patient-dialog-open || root.save-open || root.compliance-export-open;
 
     // Editing values in place (4.1, 8.4; Editing page). Edit › Edit Value
     // (Enter) and Delete Element (Del) act on the selected row, and are
@@ -840,7 +877,7 @@ export component AppWindow inherits Window {
     // De-identify… raises `deidentify-requested`, enabled while
     // `can-deidentify` (a patient is loaded, no value is being edited, on
     // the desktop). Rust fills the dialog's properties (`src/deidentify.rs`)
-    // and sets `deid-open`. ✕, *Cancel*, Esc or a click outside raise
+    // and sets `deid-open`. ×, *Cancel*, Esc or a click outside raise
     // `deid-cancelled`; Rust closes it, and nothing is written, or while a
     // run writes stops the run. Every setting's callback makes Rust work
     // the dry run out again; the primary button raises `deid-confirmed`,
@@ -862,6 +899,8 @@ export component AppWindow inherits Window {
     in property <bool> deid-can-save-values;
     in property <bool> deid-save-values;
     in property <string> deid-saved-note;
+    in property <string> deid-keep-names-text;
+    in property <bool> deid-keep-names;
     in property <string> deid-regenerate-text;
     in property <bool> deid-regenerate;
     in property <bool> deid-regenerate-enabled;
@@ -882,7 +921,7 @@ export component AppWindow inherits Window {
     in property <string> deid-blocked;
     in property <string> deid-notice;
     // While a run writes (`deid-busy`), the primary button says *Writing…*
-    // and is disabled, and *Cancel*, ✕ or Esc stop the run. What the run
+    // and is disabled, and *Cancel*, × or Esc stop the run. What the run
     // did is `deid-result`, `deid-result-failed` when it wrote nothing; the
     // run on its own thread raises `deid-run-finished` when it ends.
     in property <bool> deid-busy: false;
@@ -901,6 +940,7 @@ export component AppWindow inherits Window {
     callback deid-save-toggled(bool);
     callback deid-load-saved();
     callback deid-forget-saved();
+    callback deid-keep-names-toggled(bool);
     callback deid-regenerate-toggled(bool);
     callback deid-choose-output-folder();
     callback deid-confirmed();
@@ -1150,7 +1190,7 @@ export component AppWindow inherits Window {
     // Reference Graph raises `open-reference-graph`: Rust builds the graph,
     // sets `graph-open` and `graph-active`, and the graph takes the tag
     // panel's place, as a *Reference graph* tab beside the *Tag tree* tab in
-    // the view row. The tabs switch between the two; the tab's × closes the
+    // the view tab row. The tabs switch between the two; the tab's × closes the
     // graph. Rust lays the graph out and sets what it shows
     // (`src/reference_graph.rs`); a click on a box raises
     // `graph-node-clicked`, which selects its object in the patient tree.
@@ -1170,6 +1210,26 @@ export component AppWindow inherits Window {
     // graph in its place. The Edit items that act on its selected row need
     // it.
     property <bool> tag-table-shown: root.main-view == MainView.tags && !root.graph-active;
+
+    // Shows the view of a tab of the view tab row: its click, and the View
+    // menu's items. Ctrl+1 to Ctrl+4 are the tabs in the row's order, and
+    // Ctrl+5 the fifth while the reference graph is open; the View items'
+    // shortcuts follow the row (`src/menus.rs`).
+    function show-tab(tab: ViewTabId) {
+        if tab == ViewTabId.tags {
+            root.graph-active = false;
+            root.main-view = MainView.tags;
+        } else if tab == ViewTabId.graph {
+            root.graph-active = true;
+            root.main-view = MainView.tags;
+        } else if tab == ViewTabId.graphics {
+            root.open-graphics();
+        } else if tab == ViewTabId.beams-eye {
+            root.open-beams-eye();
+        } else if tab == ViewTabId.compliance {
+            root.open-compliance();
+        }
+    }
 
     // Tools › Check References… (6.3) raises `check-references-requested`;
     // Rust fills the dialog (`src/check_references.rs`) and shows it.
@@ -1205,11 +1265,26 @@ export component AppWindow inherits Window {
     in property <string> close-text;
     callback close-discarding();
     callback close-saving();
+    // File › Close Patient (Ctrl+W) and the tree's *Close* (story 1046)
+    // raise `close-patient-requested` while `can-close`: a patient, study
+    // or series is selected. With pending changes in what is closing, Rust
+    // shows the same prompt with `close-prompt-files` set: it reads
+    // `close-files-text`, its *Discard* closes those files and drops their
+    // changes, and it offers *Save…* only while `close-files-can-save`.
+    // Its *Cancel* and Escape raise `close-prompt-cancelled`.
+    in property <bool> can-close: false;
+    callback close-patient-requested();
+    in property <bool> close-prompt-files: false;
+    in property <string> close-files-text;
+    in property <bool> close-files-can-save: true;
+    callback close-prompt-cancelled();
+    // File › Exit (Alt+F4), desktop only: as closing the window.
+    callback exit-requested();
 
     // Saving (9.1, 4.3). File › Save (Ctrl+S) and *Review & save…* raise
     // `save-requested` while `can-save`: edits are pending, on the desktop.
     // Rust fills the *Save changes* dialog's properties
-    // (`src/save_dialog.rs`) and sets `save-open`; *Cancel*, ✕ and Esc
+    // (`src/save_dialog.rs`) and sets `save-open`; *Cancel*, × and Esc
     // clear it and raise `save-cancelled`, and nothing is written. Only
     // the primary button, `save-confirmed`, writes.
     in property <bool> can-save: false;
@@ -1252,7 +1327,7 @@ export component AppWindow inherits Window {
     in property <string> save-blocked;
     in property <string> save-error;
     // While a finished save is still being written to the user's folders
-    // (the web build): the dialog stays open, and *Cancel*, ✕, Esc and its
+    // (the web build): the dialog stays open, and *Cancel*, ×, Esc and its
     // options do nothing until the write ends.
     in property <bool> save-busy;
     // *Write copies* mode (9.3): the mode chosen, then the options, each as
@@ -1401,7 +1476,8 @@ export component AppWindow inherits Window {
     in-out property <bool> brto-ii-ticked;
     in-out property <bool> mmro-iii-ticked;
     in-out property <bool> tppc-ticked;
-    // A profile item was chosen: the profile's id and whether it is now on.
+    // A profile item was chosen, in Tools › Compliance Profiles or in the
+    // Compliance view's Check menu: the profile's id and whether it is now on.
     callback choose-profile(string, bool);
 
     // The ✓ of View › Patient Panel and View › Inspector Panel. A checkable
@@ -1413,13 +1489,45 @@ export component AppWindow inherits Window {
         self.patient-shown = !self.patient-collapsed;
     }
     changed inspector-collapsed => {
-        self.inspector-shown = !self.inspector-collapsed;
+        self.inspector-shown = !self.inspector-collapsed && !self.inspector-railed;
+    }
+
+    // Whether the window is at its minimum width (Minimum window page),
+    // where the inspector folds to its rail whatever `inspector-collapsed`
+    // says.
+    property <bool> inspector-folded: LayoutRules.inspector-folded(root.width);
+    // The user opened the folded inspector from its rail, or by a link to
+    // pending changes. For this session only, and only while the window
+    // stays at its minimum width: never saved, so the preference is kept.
+    property <bool> inspector-unfolded: false;
+    // The inspector is drawn as its rail because it is folded: `fitted`
+    // gives it the rail's width then.
+    property <bool> inspector-railed: root.inspector-folded && !root.inspector-unfolded;
+    changed inspector-folded => {
+        if !self.inspector-folded {
+            self.inspector-unfolded = false;
+        }
+    }
+    changed inspector-railed => {
+        self.inspector-shown = !self.inspector-collapsed && !self.inspector-railed;
+    }
+
+    // Opens the inspector: unfolds it at the minimum window, and clears the
+    // collapsed preference if it was collapsed.
+    function open-inspector() {
+        if root.inspector-folded {
+            root.inspector-unfolded = true;
+        }
+        if root.inspector-collapsed {
+            root.inspector-collapsed = false;
+            root.layout-changed();
+        }
     }
 
     // The widths the panels are drawn at, from the layout rules.
     property <PanelWidths> fitted: LayoutRules.fit(
         root.width, root.patient-width, root.patient-collapsed,
-        root.inspector-width, root.inspector-collapsed);
+        root.inspector-width, root.inspector-collapsed, root.inspector-unfolded);
 
     title: "SigilEdit";
     icon: AppIcon.image;
@@ -1512,7 +1620,17 @@ export component AppWindow inherits Window {
             MenuItem {
                 title: "Close Patient";
                 shortcut: @keys(Control + W);
-                enabled: false;
+                enabled: root.can-close && !root.text-focused;
+                activated => {
+                    root.close-patient-requested();
+                }
+            }
+            if !root.web: MenuItem {
+                title: "Exit";
+                shortcut: @keys(Alt + F4);
+                activated => {
+                    root.exit-requested();
+                }
             }
         }
 
@@ -1655,31 +1773,39 @@ export component AppWindow inherits Window {
 
         Menu {
             title: "View";
+            // Ctrl+1 to Ctrl+5 are the view tabs in the order the row shows
+            // them: with the reference graph open its tab is the second,
+            // and the tabs after it move up one.
             MenuItem {
                 title: "Tag Tree";
                 shortcut: @keys(Control + "1");
-                enabled: false;
+                enabled: !root.text-focused;
+                activated => {
+                    root.show-tab(ViewTabId.tags);
+                }
             }
             MenuItem {
                 title: "Graphics";
-                shortcut: @keys(Control + "2");
+                shortcut: root.graph-open ? @keys(Control + "3") : @keys(Control + "2");
+                enabled: !root.text-focused;
                 activated => {
-                    root.open-graphics();
+                    root.show-tab(ViewTabId.graphics);
                 }
             }
             MenuItem {
                 title: "Beam's-Eye View";
-                shortcut: @keys(Control + "3");
-                enabled: root.beams-eye-available;
+                shortcut: root.graph-open ? @keys(Control + "4") : @keys(Control + "3");
+                enabled: root.beams-eye-available && !root.text-focused;
                 activated => {
-                    root.open-beams-eye();
+                    root.show-tab(ViewTabId.beams-eye);
                 }
             }
             MenuItem {
                 title: "Compliance";
-                shortcut: @keys(Control + "4");
+                shortcut: root.graph-open ? @keys(Control + "5") : @keys(Control + "4");
+                enabled: !root.text-focused;
                 activated => {
-                    root.open-compliance();
+                    root.show-tab(ViewTabId.compliance);
                 }
             }
             MenuSeparator { }
@@ -1699,8 +1825,12 @@ export component AppWindow inherits Window {
                 checkable: true;
                 checked <=> root.inspector-shown;
                 activated => {
-                    root.inspector-collapsed = !self.checked;
-                    root.layout-changed();
+                    if self.checked {
+                        root.open-inspector();
+                    } else {
+                        root.inspector-collapsed = true;
+                        root.layout-changed();
+                    }
                 }
             }
             MenuItem {
@@ -1727,9 +1857,12 @@ export component AppWindow inherits Window {
                     root.open-compare();
                 }
             }
+            // Opens the graph's tab, which then is the second: its shortcut
+            // is the next free number while it is closed, Ctrl+2 once open.
             MenuItem {
                 title: "Reference Graph";
-                enabled: root.has-files;
+                shortcut: root.graph-open ? @keys(Control + "2") : @keys(Control + "5");
+                enabled: root.has-files && !root.text-focused;
                 activated => {
                     root.open-reference-graph();
                 }
@@ -1918,6 +2051,12 @@ export component AppWindow inherits Window {
                 enabled: false;
             }
             MenuItem {
+                title: "Instructions for Use";
+                activated => {
+                    root.ifu-requested();
+                }
+            }
+            MenuItem {
                 title: "Not for Clinical Use Statement";
                 activated => {
                     statement-popup.show();
@@ -1941,9 +2080,51 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
 
-        // The Workspace's rows and panels, or Find in all files or Compare
-        // files in their place: all fill the same space, and only the one
-        // shown is visible.
+        // The one view tab row every view shares (bug 1035): the tabs, the
+        // *Search tags* field and the moon/sun switch. Find in all files
+        // and Compare files take its place too, as they have their own
+        // header with *← Tags*.
+        tab-row := ViewTabRow {
+            visible: root.main-view != MainView.find && root.main-view != MainView.compare;
+            height: self.visible ? 40px : 0px;
+            active: root.main-view == MainView.tags ? (root.graph-active ? ViewTabId.graph : ViewTabId.tags)
+                : root.main-view == MainView.graphics ? ViewTabId.graphics
+                : root.main-view == MainView.beams-eye ? ViewTabId.beams-eye
+                : root.main-view == MainView.compliance ? ViewTabId.compliance
+                : ViewTabId.none;
+            graph-open: root.graph-open;
+            dark: root.dark-in-effect;
+            search-enabled: root.tag-table-shown;
+            edited(text) => {
+                root.tag-filter-edited(text);
+            }
+            toggled => {
+                root.toggle-dark-theme();
+            }
+            tags => {
+                root.show-tab(ViewTabId.tags);
+            }
+            graph => {
+                root.show-tab(ViewTabId.graph);
+            }
+            graphics => {
+                root.show-tab(ViewTabId.graphics);
+            }
+            beams-eye => {
+                root.show-tab(ViewTabId.beams-eye);
+            }
+            compliance => {
+                root.show-tab(ViewTabId.compliance);
+            }
+            close-graph => {
+                root.graph-open = false;
+                root.graph-active = false;
+            }
+        }
+
+        // The Workspace's panels, or the view of the tab chosen, or Find in
+        // all files or Compare files in their place: all fill the same
+        // space, and only the one shown is visible.
         Rectangle {
             vertical-stretch: 1;
 
@@ -1951,101 +2132,6 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 visible: root.main-view == MainView.tags;
-
-                    // The top row: the *Search tags* field, then the moon/sun switch, at
-                    // the right. *All files* and the MCP status come with later stories.
-                    // The menus are in the menu bar above it.
-                    Rectangle {
-                        height: 32px;
-                        background: Tokens.panel;
-
-                        HorizontalLayout {
-                            alignment: end;
-                            padding-right: 12px;
-                            padding-top: 4px;
-                            padding-bottom: 4px;
-                            spacing: 8px;
-
-                            search := SearchField {
-                                edited(text) => {
-                                    root.tag-filter-edited(text);
-                                }
-                            }
-
-                            ThemeSwitch {
-                                dark: root.dark-in-effect;
-                                toggled => {
-                                    root.toggle-dark-theme();
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Tokens.line;
-                        }
-                    }
-
-                    // The view row: the view tabs, *Tag tree* and, while it is
-                    // open, *Reference graph* with its ×. The check selector
-                    // and issues come with later stories.
-                    Rectangle {
-                        height: 48px;
-                        background: Tokens.panel;
-
-                        HorizontalLayout {
-                            alignment: start;
-                            padding-left: 8px;
-                            spacing: 4px;
-                            accessible-role: tab-list;
-                            accessible-label: "Views";
-
-                            ViewTab {
-                                text: "Tag tree";
-                                active: !root.graph-active;
-                                clicked => {
-                                    root.graph-active = false;
-                                }
-                            }
-
-                            if root.graph-open: ViewTab {
-                                text: "Reference graph";
-                                active: root.graph-active;
-                                closable: true;
-                                close-label: "Close reference graph";
-                                clicked => {
-                                    root.graph-active = true;
-                                }
-                                close => {
-                                    root.graph-open = false;
-                                    root.graph-active = false;
-                                }
-                            }
-
-                            ViewTab {
-                                text: "Beam's-eye view";
-                                active: false;
-                                clicked => {
-                                    root.open-beams-eye();
-                                }
-                            }
-
-                            ViewTab {
-                                text: "Compliance";
-                                active: false;
-                                clicked => {
-                                    root.open-compliance();
-                                }
-                            }
-                        }
-
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Tokens.line;
-                        }
-                    }
 
                     HorizontalLayout {
                         vertical-stretch: 1;
@@ -2072,6 +2158,32 @@ export component AppWindow inherits Window {
                                 }
                                 row-ctrl-clicked(index) => {
                                     root.tree-row-ctrl-clicked(index);
+                                }
+                                row-shift-clicked(index) => {
+                                    root.tree-row-shift-clicked(index);
+                                }
+                                selected-files: root.tree-selected-files;
+                                close-available: root.tree-close-available;
+                                compare-available: root.tree-compare-available;
+                                can-deidentify: root.can-deidentify;
+                                can-show-in-folder: root.can-show-in-folder;
+                                context-opened(index) => {
+                                    root.tree-context-opened(index);
+                                }
+                                close-clicked(index) => {
+                                    root.tree-close(index);
+                                }
+                                deidentify-clicked(index) => {
+                                    root.deidentify-requested();
+                                }
+                                check-compliance-clicked(index) => {
+                                    root.check-compliance();
+                                }
+                                compare-clicked(index) => {
+                                    root.tree-compare(index);
+                                }
+                                show-in-folder-clicked(index) => {
+                                    root.tree-show-in-folder(index);
                                 }
                                 caret-clicked(index) => {
                                     root.tree-caret-clicked(index);
@@ -2115,6 +2227,8 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     TagHeader {
                                         overflowing: LayoutRules.header-overflows(root.fitted.tag);
+                                        instance-index: root.tag-instance-index;
+                                        instance-count: root.tag-instance-count;
                                         auto-open-info <=> root.auto-open-info;
                                         show-keywords <=> root.show-keywords;
                                     }
@@ -2231,7 +2345,7 @@ export component AppWindow inherits Window {
                         }
 
                         Splitter {
-                            enabled: !root.inspector-collapsed;
+                            enabled: !root.inspector-collapsed && !root.inspector-railed;
                             grow-direction: -1;
                             accessible-label: "Resize inspector";
                             moved(dx) => {
@@ -2246,7 +2360,7 @@ export component AppWindow inherits Window {
                         SidePanel {
                             width: root.fitted.inspector;
                             side: PanelSide.inspector;
-                            collapsed: root.inspector-collapsed;
+                            collapsed: root.inspector-collapsed || root.inspector-railed;
                             collapse-label: "Collapse inspector";
                             expand-label: "Expand inspector";
                             badge: root.pending-count;
@@ -2254,8 +2368,12 @@ export component AppWindow inherits Window {
                             accessible-role: groupbox;
                             accessible-label: "Inspector";
                             toggled => {
-                                root.inspector-collapsed = !root.inspector-collapsed;
-                                root.layout-changed();
+                                if root.inspector-collapsed || root.inspector-railed {
+                                    root.open-inspector();
+                                } else {
+                                    root.inspector-collapsed = true;
+                                    root.layout-changed();
+                                }
                             }
 
                             // The RT view for the instance in the tag
@@ -2442,6 +2560,9 @@ export component AppWindow inherits Window {
                 brto-ii: root.brto-ii-ticked;
                 mmro-iii: root.mmro-iii-ticked;
                 tppc: root.tppc-ticked;
+                profile-chosen(id, on) => {
+                    root.choose-profile(id, on);
+                }
                 scope-text: root.compliance-scope-text;
                 scopes: root.compliance-scopes;
                 scope-index: root.compliance-scope-index;
@@ -2460,18 +2581,6 @@ export component AppWindow inherits Window {
                 can-export: root.compliance-can-export;
                 export-reason: root.compliance-export-reason;
                 can-open-links: root.can-open-links;
-                graph-open: root.graph-open;
-                tags-tab => {
-                    root.graph-active = false;
-                    root.main-view = MainView.tags;
-                }
-                graph-tab => {
-                    root.graph-active = true;
-                    root.main-view = MainView.tags;
-                }
-                beams-eye-tab => {
-                    root.open-beams-eye();
-                }
                 choose-scope(index) => {
                     root.compliance-choose-scope(index);
                 }
@@ -2553,6 +2662,12 @@ export component AppWindow inherits Window {
                 }
                 structure-style(index) => {
                     root.graphics-structure-style(index);
+                }
+                structure-clicked(index, shift, ctrl) => {
+                    root.graphics-structure-clicked(index, shift, ctrl);
+                }
+                structures-show-all(visible) => {
+                    root.graphics-structures-show-all(visible);
                 }
                 dose: root.graphics-dose;
                 dose-levels: root.graphics-dose-levels;
@@ -2738,21 +2853,6 @@ export component AppWindow inherits Window {
                     root.graphics-native-resized();
                 }
                 webgpu-missing: root.webgpu-missing;
-                graph-open: root.graph-open;
-                tags-tab => {
-                    root.graph-active = false;
-                    root.main-view = MainView.tags;
-                }
-                graph-tab => {
-                    root.graph-active = true;
-                    root.main-view = MainView.tags;
-                }
-                compliance-tab => {
-                    root.open-compliance();
-                }
-                beams-eye-tab => {
-                    root.open-beams-eye();
-                }
                 choose-series(index) => {
                     root.graphics-choose-series(index);
                 }
@@ -2763,22 +2863,7 @@ export component AppWindow inherits Window {
                 height: parent.height;
                 visible: root.main-view == MainView.beams-eye;
                 data: root.bev;
-                graph-open: root.graph-open;
                 resizing: root.graphics-resizing;
-                tags-tab => {
-                    root.graph-active = false;
-                    root.main-view = MainView.tags;
-                }
-                graph-tab => {
-                    root.graph-active = true;
-                    root.main-view = MainView.tags;
-                }
-                graphics-tab => {
-                    root.open-graphics();
-                }
-                compliance-tab => {
-                    root.open-compliance();
-                }
                 choose-beam(index) => {
                     root.bev-choose-beam(index);
                 }
@@ -2796,10 +2881,7 @@ export component AppWindow inherits Window {
                     // tag table.
                     root.graph-active = false;
                     root.main-view = MainView.tags;
-                    if root.inspector-collapsed {
-                        root.inspector-collapsed = false;
-                        root.layout-changed();
-                    }
+                    root.open-inspector();
                 }
                 resized => {
                     root.bev-resized();
@@ -2818,6 +2900,16 @@ export component AppWindow inherits Window {
                 }
                 drr-show(on) => {
                     root.bev-drr-show(on);
+                }
+                // The legend's rows are the Structures section's.
+                structure-toggled(index) => {
+                    root.graphics-structure-toggled(index);
+                }
+                structure-clicked(index, shift, ctrl) => {
+                    root.graphics-structure-clicked(index, shift, ctrl);
+                }
+                structures-show-all(visible) => {
+                    root.graphics-structures-show-all(visible);
                 }
             }
         }
@@ -3397,6 +3489,8 @@ export component AppWindow inherits Window {
             can-save-values: root.deid-can-save-values;
             save-values: root.deid-save-values;
             saved-note: root.deid-saved-note;
+            keep-names-text: root.deid-keep-names-text;
+            keep-names: root.deid-keep-names;
             regenerate-text: root.deid-regenerate-text;
             regenerate: root.deid-regenerate;
             regenerate-enabled: root.deid-regenerate-enabled;
@@ -3452,6 +3546,9 @@ export component AppWindow inherits Window {
             }
             forget-saved => {
                 root.deid-forget-saved();
+            }
+            keep-names-toggled(on) => {
+                root.deid-keep-names-toggled(on);
             }
             regenerate-toggled(on) => {
                 root.deid-regenerate-toggled(on);
@@ -3660,8 +3757,29 @@ export component AppWindow inherits Window {
 
                 AboutSlint { }
 
+                // Under Slint's attribution, on the Close button's row so
+                // the box grows no taller: who built the app, and its
+                // instructions (story 1052).
                 HorizontalLayout {
-                    alignment: end;
+                    spacing: 16px;
+
+                    TextLink {
+                        text: "Built by Sigil Factory";
+                        clicked => {
+                            root.factory-site-requested();
+                        }
+                    }
+
+                    TextLink {
+                        text: "Instructions for Use";
+                        clicked => {
+                            root.ifu-requested();
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
 
                     ShellButton {
                         text: "Close";
@@ -3811,7 +3929,7 @@ export component AppWindow inherits Window {
 
     // The *Save changes* dialog (Save page), at most 1040 px wide, centred
     // over the dimmed window. Its body scrolls, so it fits the 1024 × 700
-    // window. A click outside it does nothing: only *Cancel*, ✕, Esc and
+    // window. A click outside it does nothing: only *Cancel*, ×, Esc and
     // the primary button end it.
     if root.save-open: Rectangle {
         x: 0;
@@ -4111,10 +4229,13 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Closing the window with pending changes asks Save…, Discard or
-    // Cancel. Cancel it with *Cancel*, Escape or a click outside: the window
-    // stays.
+    // Closing the window or File › Exit with pending changes asks Save…,
+    // Discard or Cancel; so does File › Close Patient or the tree's *Close*,
+    // about what it closes (`close-prompt-files`), offering Save… only
+    // while `close-files-can-save`. Cancel it with *Cancel*, Escape or a
+    // click outside: the window and the files stay.
     close-prompt := PopupWindow {
+        property <bool> can-save: !root.close-prompt-files || root.close-files-can-save;
         width: 400px;
         x: (root.width - self.width) / 2;
         y: 96px;
@@ -4127,18 +4248,21 @@ export component AppWindow inherits Window {
             key-pressed(event) => {
                 if event.text == Key.Escape {
                     close-prompt.close();
+                    root.close-prompt-cancelled();
                     return accept;
                 }
                 reject
             }
 
             ConfirmCard {
-                title: "Close SigilEdit with pending changes?";
-                text: root.close-text;
-                secondary-action: "Discard";
-                action: "Save…";
+                title: root.close-prompt-files ? "Close with pending changes?" : "Close SigilEdit with pending changes?";
+                text: root.close-prompt-files ? root.close-files-text : root.close-text;
+                secondary-action: close-prompt.can-save ? "Discard" : "";
+                action: close-prompt.can-save ? "Save…" : "Discard";
+                danger: !close-prompt.can-save;
                 cancel => {
                     close-prompt.close();
+                    root.close-prompt-cancelled();
                 }
                 secondary => {
                     close-prompt.close();
@@ -4146,7 +4270,11 @@ export component AppWindow inherits Window {
                 }
                 confirm => {
                     close-prompt.close();
-                    root.close-saving();
+                    if close-prompt.can-save {
+                        root.close-saving();
+                    } else {
+                        root.close-discarding();
+                    }
                 }
             }
         }

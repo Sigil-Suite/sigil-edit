@@ -20,8 +20,11 @@
 //!   view's own window/level, drawn on the GPU (`sigiledit-render`) from a
 //!   volume texture uploaded once a series ([`Scene3dState`]); with no
 //!   adapter it is left out and the rest still draws;
-//! - each structure drawn in 2D as stacked contours in its colour, and with
-//!   *Surfaces* on, its surface;
+//! - each structure drawn in 2D as its contour on the slice plane shown, in
+//!   its colour, and with *Surfaces* on, its surface; the patient's outline
+//!   (Body, an EXTERNAL structure) faint, so it never hides what is inside
+//!   it (bug 1034: every slice's contour stacked drew stripes that hid the
+//!   volume and cost some 50 ms a draw with HNC_001's 49 structures);
 //! - the dose's isodose surface at the *3D surface level*;
 //! - with *Beams & isocenter* on, each beam's isocentre and central axis at
 //!   the plan's angles, the selected beam at its selected control point,
@@ -42,6 +45,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use sigiledit_model::graphics::beams::BeamSelection;
+use sigiledit_model::graphics::contours::on_slice_tolerance;
 use sigiledit_model::graphics::dose::levels::{level_label, to_gy};
 use sigiledit_model::graphics::format_number;
 use sigiledit_model::graphics::geometry::Gap;
@@ -56,11 +60,11 @@ use sigiledit_model::graphics::scene3d::placement::{VolumeBox, slice_plane, slic
 use sigiledit_model::graphics::scene3d::slab::{
     Ray, SLAB_STEP_MM, SlabMode, ray_samples, slab_value,
 };
-use sigiledit_model::graphics::scene3d::stacking::{occupancy, stacked_contours};
+use sigiledit_model::graphics::scene3d::stacking::{occupancy, slice_contours};
 use sigiledit_model::graphics::scene3d::volume_grid::{TEXTURE_LIMIT, VolumeGrid, volume_grid};
 use sigiledit_model::graphics::scene3d::{
-    DOSE_SURFACE_ALPHA, Layers3d, ProjectedScene, SURFACE_ALPHA, SceneInputs, ScreenCapsule,
-    ScreenLine, Surface, project, scene, surface_level,
+    DOSE_SURFACE_ALPHA, EXTERNAL_SURFACE_ALPHA, Layers3d, ProjectedScene, SURFACE_ALPHA,
+    SceneInputs, ScreenCapsule, ScreenLine, Surface, project, scene, surface_level,
 };
 use sigiledit_model::graphics::shortcuts::InputKind;
 use sigiledit_model::graphics::view::{Point, Size, wheel_zoom_factor};
@@ -663,13 +667,13 @@ pub(super) fn prepare_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow)
             }
         }
     }
-    let structure_meshes: Vec<(Rc<Mesh>, [u8; 3])> =
+    let structure_meshes: Vec<(Rc<Mesh>, [u8; 3], bool)> =
         match (&three_d.structure_surfaces, three_d.layers.surfaces) {
             (Some((_, made)), true) => drawn
                 .iter()
                 .filter_map(|structure| {
                     let (_, mesh) = made.iter().find(|(roi, _)| roi == structure.roi_number)?;
-                    Some((mesh.clone(), structure.color))
+                    Some((mesh.clone(), structure.color, structure.external))
                 })
                 .collect(),
             _ => Vec::new(),
@@ -741,13 +745,27 @@ pub(super) fn prepare_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow)
     if three_d.drawn.borrow().as_ref() == Some(&scene_key) {
         return Prepared::Unchanged;
     }
-    let contours = stacked_contours(&drawn);
+    // Each structure's contour on the slice plane shown, as the Axial view
+    // draws it.
+    let contours = match native.viewer.stack() {
+        Some(stack) => {
+            let distances: Vec<f64> = (0..stack.len()).map(|i| stack.distance(i)).collect();
+            let slice = native.viewer.slice;
+            let tolerance = on_slice_tolerance(&distances, slice);
+            slice_contours(&drawn, &stack.native(slice), tolerance)
+        }
+        None => Vec::new(),
+    };
     let mut surface_list: Vec<Surface> = structure_meshes
         .iter()
-        .map(|(mesh, colour)| Surface {
+        .map(|(mesh, colour, external)| Surface {
             mesh,
             colour: *colour,
-            alpha: SURFACE_ALPHA,
+            alpha: if *external {
+                EXTERNAL_SURFACE_ALPHA
+            } else {
+                SURFACE_ALPHA
+            },
         })
         .collect();
     if let Some((Some(mesh), colour)) = &dose_mesh {

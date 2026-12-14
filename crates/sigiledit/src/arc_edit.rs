@@ -265,6 +265,7 @@ mod tests {
     fn opened(test: &str) -> (SessionDir, Session) {
         let dir = SessionDir::with_files(test, mu_session(DEFAULT_SEED));
         let session = open_session(std::rc::Rc::default());
+        crate::test_support::unfold_inspector(&session);
         session.open_paths(vec![dir.path("patient")]);
         (dir, session)
     }

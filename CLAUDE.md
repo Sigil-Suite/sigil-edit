@@ -23,6 +23,35 @@ reached its pull request without compiling for wasm32, and only the pull request
 found it. The factory's machine has the wasm32 target, so the check runs there; elsewhere,
 add it once with `rustup target add wasm32-unknown-unknown`.
 
+## A change users can see updates the Instructions for Use
+
+The Instructions for Use (IFU) ship with every build: in the app (Help › Instructions for
+Use), beside the installed app, in the web build and with the release. Their sources are
+the Markdown in `docs/ifu/`, one file per section in the order `docs/ifu/order.txt` gives.
+A change a user can see (a menu item, a dialog, a default, a limit, where a file is kept)
+updates `docs/ifu/` in the same pull request: the section that describes it, its
+screenshot if the screen changed, and `crates/sigiledit-facts/known-limitations.md` if it
+adds or lifts a limitation.
+
+Some parts are generated from the code, between `<!-- ifu:NAME -->` and
+`<!-- /ifu:NAME -->` markers, and never edited by hand: the version, the menus and
+shortcuts, the "Not for clinical use" statement, the DICOM objects and the known
+limitations. `tools/ifu`'s unit tests fail the build when one is stale, when a menu item
+or shortcut is missing, when the version differs from the workspace's, when a marker is
+unknown, or when a screenshot is linked but missing or committed but not linked.
+
+```sh
+cargo run -p ifu -- update     # rewrite the generated parts from the code
+cargo run -p ifu -- check      # what the tests check, without writing
+# redraw every screenshot in docs/ifu/images, headless, light theme, 1440 × 900
+SIGILEDIT_IFU_SHOTS=1 cargo test -p sigiledit --test integration_ifu_screenshots
+```
+
+A screenshot test that draws a new screen adds its picture to `docs/ifu/images/` and links
+it from a section; one that no longer draws a screen removes both. The redraw needs wgpu's
+software adapter (on Linux, Mesa's lavapipe); without one the test says so and draws
+nothing. Look at each picture you redraw before you commit it.
+
 ## Tests pass on Windows, macOS and Linux
 
 A change is often written and tested on Linux, but a pull request into `main` runs every

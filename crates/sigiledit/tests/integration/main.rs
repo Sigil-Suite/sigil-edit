@@ -11,7 +11,9 @@
 //! (`i_slint_backend_testing::init_integration_test_with_system_time`), and
 //! whose proxy would carry other tests' background work to its thread.
 //! `integration_renderer_selection.rs` does too: it sets Slint's platform,
-//! which a process can set only once.
+//! which a process can set only once. So do `integration_confirm_glow.rs`,
+//! which sets the testing backend with its software renderer to look at a
+//! snapshot's pixels, and `integration_windows_menu_bar.rs`.
 
 // Agent access (12.1-12.9), which the web build does not have.
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,6 +37,10 @@ mod graphics_speed;
 // Headless mode (12.9), part of agent access.
 #[cfg(not(target_arch = "wasm32"))]
 mod headless;
+// Bug 1032 on the HNC_001-shaped patient, and its DRR on the desktop's
+// software adapter, which the web build does not start.
+#[cfg(not(target_arch = "wasm32"))]
+mod hnc_graphics;
 mod plan_scope;
 mod recovery;
 mod reformat_views;

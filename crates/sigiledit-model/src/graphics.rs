@@ -65,7 +65,8 @@
 //! - [`scene3d`]: the 3D view (11.4, 11.5, 11.7, 11.9, 11.10, SE-76): the
 //!   volume placed in patient coordinates with the current slice's plane,
 //!   the volume on a regular grid for the GPU and its slab (MIP, MinIP,
-//!   Average), structures as stacked contours and surfaces, the dose's
+//!   Average), structures as their contours on the slice plane and their
+//!   surfaces, the dose's
 //!   isodose surface, the plan's beams, the camera and the orientation
 //!   figure.
 //! - [`aperture`]: a beam's MLC leaves and the opening they leave within
