@@ -44,7 +44,7 @@ use crate::rt::{self, RtKind, plain, sequence_items};
 use crate::tags::{NodePath, Part};
 use crate::text::charset_of;
 use crate::tree::labels::count_text;
-use crate::tree::{SeriesKey, series_key};
+use crate::tree::{PatientKey, SeriesKey, series_key};
 use crate::workspace::{FileId, OpenFile, Workspace};
 
 /// (0008,0016) SOP Class UID.
@@ -964,8 +964,14 @@ pub struct GraphNode {
     /// Registration Sequence (0070,0308), in order. Empty otherwise.
     pub registered: Vec<String>,
     /// Its Frame of Reference: see [`ReferenceIndex::frame_of_reference`].
-    /// An image series has its first file's. `None` for a missing target.
+    /// An image series has its first file's. A missing target has the
+    /// Frame of Reference of the object that references it, so it is
+    /// drawn in that object's group.
     pub frame_of_reference: Option<String>,
+    /// Its patient, as the patient tree keys it ([`PatientKey::of`]): its
+    /// first file's. A missing target has the patient of the object that
+    /// references it.
+    pub patient: PatientKey,
     /// Whether it holds a broken reference.
     pub broken: bool,
 }
@@ -982,28 +988,40 @@ pub struct Edge {
     pub broken: bool,
 }
 
-/// The nodes that share one Frame of Reference, or that have none.
+/// The objects of one patient that share one Frame of Reference, or that
+/// have none, and the missing targets they reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameGroup {
+    /// The patient.
+    pub patient: PatientKey,
     /// The Frame of Reference UID; `None` for the nodes without one.
     pub uid: Option<String>,
-    /// The indices of its nodes, in node order.
+    /// The indices of its objects' nodes, in node order.
     pub nodes: Vec<usize>,
+    /// The indices of the missing targets its objects reference, in node
+    /// order. Each is drawn in this group, beside what references it.
+    pub missing: Vec<usize>,
 }
 
 /// The reference graph (5.4): one node per object and per missing target,
-/// an arrow per reference, deduplicated, and the objects grouped by Frame
-/// of Reference.
+/// an arrow per reference, deduplicated, and the objects grouped by patient
+/// and Frame of Reference.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReferenceGraph {
     /// The objects, in the order of their first file in load order, then
-    /// the missing targets in the order first met.
+    /// the missing targets in the order first met. A missing target is one
+    /// node per patient and Frame of Reference that references it, so it
+    /// is never shared between two patients or two groups.
     pub nodes: Vec<GraphNode>,
     /// The arrows, once per pair of nodes, never from a node to itself.
+    /// An arrow between two patients' objects is here too, for the agent
+    /// tool; the graph draws only [`ReferenceGraph::edges_within_patients`].
     pub edges: Vec<Edge>,
-    /// The objects by Frame of Reference, in the order of each group's
-    /// first node, the group without one last. Missing targets are in
-    /// none.
+    /// The objects by patient and Frame of Reference, the patients in the
+    /// order of their first node; within a patient, in the order of each
+    /// group's first node, the group without one last. Two patients never
+    /// share a group, even when their files share a Frame of Reference
+    /// UID.
     pub groups: Vec<FrameGroup>,
     /// The objects with a broken reference, as [`ReferenceIndex::broken`]
     /// gives them.
@@ -1044,7 +1062,10 @@ impl ReferenceGraph {
             .iter()
             .map(|open| (open, index.references_of(workspace, open.id)))
             .collect();
-        let mut missing_of: HashMap<(TargetKind, String), usize> = HashMap::new();
+        // One missing node per patient and Frame of Reference of the
+        // referencing object, so its arrows stay in that object's group.
+        type MissingKey = (PatientKey, Option<String>, TargetKind, String);
+        let mut missing_of: HashMap<MissingKey, usize> = HashMap::new();
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         for (open, references) in &references {
             let from = node_of_file[&open.id];
@@ -1055,7 +1076,13 @@ impl ReferenceGraph {
                         .filter_map(|file| node_of_file.get(file).copied())
                         .collect(),
                     Resolved::Missing => {
-                        let key = (reference.kind, reference.uid.clone());
+                        let key = (
+                            graph.nodes[from].patient.clone(),
+                            graph.nodes[from].frame_of_reference.clone(),
+                            reference.kind,
+                            reference.uid.clone(),
+                        );
+                        let (patient, frame) = (key.0.clone(), key.1.clone());
                         let node = *missing_of.entry(key).or_insert_with(|| {
                             graph.nodes.push(GraphNode {
                                 object: None,
@@ -1067,7 +1094,8 @@ impl ReferenceGraph {
                                 files: Vec::new(),
                                 detail: String::new(),
                                 registered: Vec::new(),
-                                frame_of_reference: None,
+                                frame_of_reference: frame,
+                                patient,
                                 broken: false,
                             });
                             graph.nodes.len() - 1
@@ -1093,24 +1121,38 @@ impl ReferenceGraph {
             }
         }
 
-        // The groups.
-        let mut group_of: HashMap<Option<String>, usize> = HashMap::new();
+        // The groups. The objects come before the missing targets, so each
+        // missing target's group, its referencing object's, is there.
+        let mut group_of: HashMap<(PatientKey, Option<String>), usize> = HashMap::new();
+        let mut patients: Vec<PatientKey> = Vec::new();
         for (node, data) in graph.nodes.iter().enumerate() {
+            let key = (data.patient.clone(), data.frame_of_reference.clone());
             if data.object.is_none() {
+                if let Some(&group) = group_of.get(&key) {
+                    graph.groups[group].missing.push(node);
+                }
                 continue;
             }
-            let key = data.frame_of_reference.clone();
+            if !patients.contains(&data.patient) {
+                patients.push(data.patient.clone());
+            }
             let group = *group_of.entry(key.clone()).or_insert_with(|| {
                 graph.groups.push(FrameGroup {
-                    uid: key,
+                    patient: key.0,
+                    uid: key.1,
                     nodes: Vec::new(),
+                    missing: Vec::new(),
                 });
                 graph.groups.len() - 1
             });
             graph.groups[group].nodes.push(node);
         }
-        // The group without a Frame of Reference last.
-        graph.groups.sort_by_key(|group| group.uid.is_none());
+        // By patient, and within each, the group without a Frame of
+        // Reference last.
+        graph.groups.sort_by_key(|group| {
+            let patient = patients.iter().position(|p| *p == group.patient);
+            (patient, group.uid.is_none())
+        });
 
         graph.broken = broken_of(&references);
         graph
@@ -1120,6 +1162,42 @@ impl ReferenceGraph {
     /// referencing object.
     pub fn broken_count(&self) -> usize {
         self.broken.iter().map(|object| object.missing.len()).sum()
+    }
+
+    /// The number of broken references of `patient`'s objects, counted as
+    /// [`Self::broken_count`] counts them. The counts of every patient add
+    /// up to it.
+    pub fn broken_count_of(&self, patient: &PatientKey) -> usize {
+        self.broken
+            .iter()
+            .filter(|object| {
+                self.node_of(&object.object)
+                    .is_some_and(|node| self.nodes[node].patient == *patient)
+            })
+            .map(|object| object.missing.len())
+            .sum()
+    }
+
+    /// The arrows the graph draws: those between two nodes of one patient.
+    /// A reference from one patient's file to another's is left out, so no
+    /// arrow leaves its patient's section; Tools › Check References… and
+    /// the agent tool still see it in [`Self::edges`].
+    pub fn edges_within_patients(&self) -> impl Iterator<Item = &Edge> {
+        self.edges
+            .iter()
+            .filter(|edge| self.nodes[edge.from].patient == self.nodes[edge.to].patient)
+    }
+
+    /// The patients of the graph's nodes, in the order of their first
+    /// group.
+    pub fn patients(&self) -> Vec<&PatientKey> {
+        let mut patients: Vec<&PatientKey> = Vec::new();
+        for group in &self.groups {
+            if !patients.contains(&&group.patient) {
+                patients.push(&group.patient);
+            }
+        }
+        patients
     }
 
     /// The node of `object`.
@@ -1177,6 +1255,7 @@ fn object_node(index: &ReferenceIndex, open: &OpenFile, object: ObjectId) -> Gra
         detail,
         registered,
         frame_of_reference: index.frame_of_reference(file),
+        patient: PatientKey::of(file, &charset),
         broken: false,
     }
 }
@@ -1703,11 +1782,152 @@ pub(crate) mod tests {
                 .iter()
                 .all(|n| !n.broken && n.object.is_none())
         );
-        // Missing targets are in no group.
+        // Missing targets are no group's objects: each is drawn in the
+        // group of what references it, the plans' with no Frame of
+        // Reference, the dose's on 9.1, and has its patient and frame.
         assert!(graph.groups.iter().all(|g| g.nodes.iter().all(|&n| n < 3)));
+        let groups: Vec<_> = graph
+            .groups
+            .iter()
+            .map(|g| (g.uid.as_deref(), g.nodes.clone(), g.missing.clone()))
+            .collect();
+        assert_eq!(
+            groups,
+            [(Some("9.1"), vec![2], vec![4]), (None, vec![0, 1], vec![3])]
+        );
+        assert_eq!(graph.nodes[4].frame_of_reference.as_deref(), Some("9.1"));
+        assert_eq!(graph.nodes[3].frame_of_reference, None);
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .all(|n| n.patient == graph.nodes[0].patient)
+        );
         // One per missing target of each object: the second plan's twice
         // listed target counts once.
         assert_eq!(graph.broken_count(), 3);
+    }
+
+    /// `file` with Patient ID `id`.
+    fn of_patient(mut file: DicomFile, id: &str) -> DicomFile {
+        for element in &mut file.body.elements {
+            if element.tag == 0x0010_0020 {
+                *element = text(0x0010_0020, b"LO", id.as_bytes());
+            }
+        }
+        file
+    }
+
+    fn patient_key(id: &str) -> PatientKey {
+        PatientKey::from_parts(id.to_owned(), String::new())
+    }
+
+    // Bug 1058: two patients whose files share a Frame of Reference UID,
+    // as copied or de-identified data often do, keep a group each, and a
+    // UID both reference but neither has is a missing target in each.
+    #[test]
+    fn two_patients_never_share_a_group_or_a_missing_target() {
+        let ws = workspace(vec![
+            of_patient(ct("1.1", "1.0", "9.1"), "A"),
+            of_patient(rtdose("4.2", "9.1", "3.9"), "A"),
+            of_patient(ct("1.2", "1.5", "9.1"), "B"),
+            of_patient(rtdose("4.3", "9.1", "3.9"), "B"),
+        ]);
+        let graph = ReferenceGraph::build(&ws);
+        let groups: Vec<_> = graph
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.patient.clone(),
+                    g.uid.as_deref(),
+                    g.nodes.clone(),
+                    g.missing.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (patient_key("A"), Some("9.1"), vec![0, 1], vec![4]),
+                (patient_key("B"), Some("9.1"), vec![2, 3], vec![5]),
+            ]
+        );
+        // The missing plan is drawn once in each patient.
+        for (node, patient) in [(4, "A"), (5, "B")] {
+            let missing = &graph.nodes[node];
+            assert!(missing.object.is_none());
+            assert_eq!(missing.patient, patient_key(patient));
+            assert!(matches!(&missing.kind, NodeKind::Missing(t) if t.uid == "3.9"));
+        }
+        assert_eq!(graph.patients(), [&patient_key("A"), &patient_key("B")]);
+        assert_eq!(graph.broken_count_of(&patient_key("A")), 1);
+        assert_eq!(graph.broken_count_of(&patient_key("B")), 1);
+        assert_eq!(graph.broken_count_of(&PatientKey::NoPatientId), 0);
+        assert_eq!(graph.broken_count(), 2);
+    }
+
+    // Bug 1058: a UID missing from two Frame of Reference groups of one
+    // patient is a missing target in each group, so no arrow leaves its
+    // group.
+    #[test]
+    fn a_missing_target_of_two_groups_is_drawn_in_each() {
+        let ws = workspace(vec![
+            rtdose("4.2", "9.1", "3.9"),
+            rtdose("4.3", "9.2", "3.9"),
+            rtdose("4.4", "9.2", "3.9"),
+        ]);
+        let graph = ReferenceGraph::build(&ws);
+        assert_eq!(graph.nodes.len(), 5);
+        let groups: Vec<_> = graph
+            .groups
+            .iter()
+            .map(|g| (g.uid.as_deref(), g.nodes.clone(), g.missing.clone()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (Some("9.1"), vec![0], vec![3]),
+                (Some("9.2"), vec![1, 2], vec![4])
+            ]
+        );
+        let ends: Vec<_> = graph.edges.iter().map(|e| (e.from, e.to)).collect();
+        assert_eq!(ends, [(0, 3), (1, 4), (2, 4)]);
+    }
+
+    // Bug 1058: a reference from one patient's file to another's is found,
+    // so it is not broken, but the graph does not draw its arrow.
+    #[test]
+    fn an_arrow_between_two_patients_is_not_drawn() {
+        let ws = workspace(vec![
+            of_patient(rtplan("3.2", "P", &[]), "A"),
+            of_patient(rtdose("4.2", "9.1", "3.2"), "B"),
+            of_patient(rtdose("4.3", "9.1", "3.2"), "A"),
+        ]);
+        let graph = ReferenceGraph::build(&ws);
+        let all: Vec<_> = graph.edges.iter().map(|e| (e.from, e.to)).collect();
+        assert_eq!(all, [(1, 0), (2, 0)]);
+        let drawn: Vec<_> = graph
+            .edges_within_patients()
+            .map(|e| (e.from, e.to))
+            .collect();
+        assert_eq!(drawn, [(2, 0)]);
+        assert_eq!(graph.broken_count(), 0);
+        // Patient A's groups come first, B's after, as each first appears;
+        // within A, the plan's group without a Frame of Reference last.
+        let groups: Vec<_> = graph
+            .groups
+            .iter()
+            .map(|g| (g.patient.clone(), g.uid.as_deref(), g.nodes.clone()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (patient_key("A"), Some("9.1"), vec![2]),
+                (patient_key("A"), None, vec![0]),
+                (patient_key("B"), Some("9.1"), vec![1]),
+            ]
+        );
     }
 
     #[test]

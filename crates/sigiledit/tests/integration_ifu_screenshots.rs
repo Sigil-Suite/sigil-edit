@@ -473,11 +473,12 @@ fn the_ifu_screenshots_draw() {
     let labels = [
         menu_bar.badge_at(-24.0, menu_bar.height / 2.0),
         region(window, "Patient panel").badge_at(-24.0, -24.0),
+        // The five tabs, the badge just right of the last.
         Region {
-            width: 400.0,
+            width: tabs.width + 40.0,
             ..tabs
         }
-        .badge_at(380.0, tabs.height / 2.0),
+        .badge_at(tabs.width + 20.0, tabs.height / 2.0),
         region(window, "Tag panel").badge_at(300.0, 22.0),
         region(window, "Inspector").badge_at(24.0, -80.0),
         {
@@ -585,6 +586,29 @@ fn the_ifu_screenshots_draw() {
     window.invoke_bev_drr_show(true);
     assert!(window.get_bev().drr_shown, "the DRR is drawn");
     shots.take(shown, "bev-drr", &[]);
+
+    // View › Reference Graph with a second patient open (bug 1058): a
+    // section per patient, the second without its structure set, so its
+    // plan's missing target is drawn beside the plan.
+    let second = TempDir::new("second");
+    let files: Vec<_> = test_corpus::patient_session(
+        21,
+        &test_corpus::SessionSpec::SMALL,
+        &test_corpus::SECOND_PATIENT,
+    )
+    .into_iter()
+    .filter(|file| !file.name.contains("rtstruct"))
+    .collect();
+    test_corpus::write_files(files, &second.0).unwrap();
+    session.open_paths(vec![second.0.clone()]);
+    // The side panels collapsed, so the graph has the window's width.
+    window.set_patient_collapsed(true);
+    window.set_inspector_collapsed(true);
+    window.invoke_show_reference_graph();
+    slint::platform::update_timers_and_animations();
+    assert!(window.get_graph_active());
+    assert_eq!(window.get_graph_sections().row_count(), 2, "two patients");
+    shots.take(shown, "reference-graph", &[]);
 
     // Every picture drawn is committed, and none is committed that is not
     // drawn: `tools/ifu` checks that each is linked from the IFU.

@@ -5,6 +5,23 @@
 import { ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 
+// One patient's section, in graph coordinates (`src/reference_graph.rs`):
+// drawn only with two patients or more open.
+export struct GraphSectionBox {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    // The patient's name, as the patient tree shows it.
+    label: string,
+    // The Patient ID, as the patient tree shows it at the right of its row.
+    id: string,
+    // *1 broken reference*, *N broken references*, or empty.
+    count: string,
+    // The name, the ID and the count, read out.
+    accessible: string,
+}
+
 // One Frame of Reference group's box, in graph coordinates
 // (`src/reference_graph.rs`).
 export struct GraphGroupBox {
@@ -44,17 +61,13 @@ export struct GraphArrow {
     broken: bool,
 }
 
-// A tab of the view tab row (`view-tab-row.slint`): its title, and a × that closes it when
-// `closable`. The active tab is drawn with an `accent` line under it.
+// A tab of the view tab row (`view-tab-row.slint`): its title. The active
+// tab is drawn with an `accent` line under it. No tab can be closed.
 export component ViewTab inherits Rectangle {
     in property <string> text;
     in property <bool> active;
-    in property <bool> closable;
-    // The × button's accessible label.
-    in property <string> close-label;
 
     callback clicked();
-    callback close();
 
     min-width: row.preferred-width;
     accessible-role: tab;
@@ -73,8 +86,7 @@ export component ViewTab inherits Rectangle {
 
     row := HorizontalLayout {
         padding-left: 12px;
-        padding-right: root.closable ? 6px : 12px;
-        spacing: 6px;
+        padding-right: 12px;
 
         Text {
             text: root.text;
@@ -82,36 +94,6 @@ export component ViewTab inherits Rectangle {
             font-weight: root.active ? 600 : 400;
             vertical-alignment: center;
             accessible-role: none;
-        }
-
-        if root.closable: VerticalLayout {
-            alignment: center;
-
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 4px;
-                background: close-touch.has-hover ? Tokens.bg : transparent;
-                accessible-role: button;
-                accessible-label: root.close-label;
-                accessible-action-default => {
-                    root.close();
-                }
-
-                Text {
-                    text: "×";
-                    color: Tokens.muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-
-                close-touch := TouchArea {
-                    clicked => {
-                        root.close();
-                    }
-                }
-            }
         }
     }
 
@@ -200,16 +182,18 @@ component GraphNodeView inherits Rectangle {
     }
 }
 
-// The reference graph (5.4; RT views page, *Reference graph*), a tab in the
-// main area beside the tag tree. The panel frame: `panel` background, 1 px
-// `line` border, 10 px radius. The header, with the number of broken
-// references at the right in `err`; the graph, which scrolls both ways;
-// and the muted footer line. Rust lays the graph out and sets everything
-// it shows (`src/reference_graph.rs`).
+// The reference graph (5.4; RT views page, *Reference graph*), the fifth
+// view tab, in the tag panel's place. The panel frame: `panel` background,
+// 1 px `line` border, 10 px radius. The header, with the number of broken
+// references at the right in `err`; the graph, which scrolls both ways,
+// with a labelled section per patient when two or more are open; and the
+// muted footer, a line per patient. Rust lays the graph out and sets
+// everything it shows (`src/reference_graph.rs`).
 export component ReferenceGraphView inherits Rectangle {
     // *1 broken reference*, *N broken references*, or empty.
     in property <string> count-text;
     in property <string> footer;
+    in property <[GraphSectionBox]> sections;
     in property <[GraphGroupBox]> groups;
     in property <[GraphNodeBox]> nodes;
     in property <[GraphArrow]> arrows;
@@ -280,6 +264,61 @@ export component ReferenceGraphView inherits Rectangle {
             min-height: 120px;
             content-width: max(root.graph-width, scroll.visible-width);
             content-height: max(root.graph-height, scroll.visible-height);
+
+            // A patient's section: a `line2` border, 12 px radius, and a
+            // header band with the patient's name and ID at the left and
+            // its broken references at the right in `err`.
+            for section in root.sections: Rectangle {
+                x: section.x;
+                y: section.y;
+                width: section.width;
+                height: section.height;
+                border-color: Tokens.line2;
+                border-width: 1px;
+                border-radius: 12px;
+                accessible-role: groupbox;
+                accessible-label: section.accessible;
+
+                HorizontalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 28px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 8px;
+
+                    Text {
+                        text: section.label;
+                        color: Tokens.fg;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+
+                    Text {
+                        text: section.id;
+                        color: Tokens.muted;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    if section.count != "": Text {
+                        text: section.count;
+                        color: Tokens.err;
+                        font-size: Tokens.small-size;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
 
             for group in root.groups: Rectangle {
                 x: group.x;

@@ -3,8 +3,11 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Installs the Sigil Edit installer silently, checks that sigiledit.exe, the
-# Start menu shortcut and the Apps and features entry (with its icon and
-# uninstaller) are there, then uninstalls it and checks that they are gone.
+# agent bridge sigiledit-mcp.exe beside it, the Start menu shortcut and the
+# Apps and features entry (with its icon and uninstaller) are there, runs
+# the installed bridge once (an MCP initialize on its input, which it must
+# answer with a JSON-RPC reply, or an error while agent access is off, as on
+# the agents: bug 1055), then uninstalls it and checks that they are gone.
 # Fails if any check does, and leaves nothing installed. -Check chooses
 # which install:
 #
@@ -18,9 +21,9 @@
 #     Program Files, the shortcut in the all-users Start menu, and the
 #     entry under HKLM.
 #
-# With -VerifySigned, a signing run's check: the installed sigiledit.exe
-# and uninstaller, unins000.exe, must pass verify-signatures.ps1, one signer
-# for both, before it uninstalls. The uninstaller exists only once
+# With -VerifySigned, a signing run's check: the installed sigiledit.exe,
+# sigiledit-mcp.exe and uninstaller, unins000.exe, must pass
+# verify-signatures.ps1, one signer for all three, before it uninstalls. The uninstaller exists only once
 # installed, so this is where it is checked.
 #
 #   ./ci/windows/smoke-install.ps1 -Installer <setup.exe> -InstallDir <folder>
@@ -49,6 +52,8 @@ $ErrorActionPreference = 'Stop'
 $meta = & (Join-Path $PSScriptRoot 'installer-meta.ps1')
 $keyName = "$($meta.AppId)_is1"
 $allUsersDir = Join-Path $env:ProgramFiles $meta.AppName
+# The agent bridge, installed beside the app (bug 1055).
+$bridgeName = 'sigiledit-mcp.exe'
 
 # Where each install mode puts its Apps and features entry and its Start
 # menu shortcut. A 64-bit install writes HKLM's 64-bit view, which a 64-bit
@@ -107,6 +112,9 @@ function Test-Installed([string] $Dir, [string] $Scope, [string] $Version) {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         "$($meta.ExeName) is not installed in $Dir"
     }
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir $bridgeName) -PathType Leaf)) {
+        "the agent bridge, $bridgeName, is not installed in $Dir"
+    }
     $shortcut = Get-Shortcut $Scope
     if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
         "no Start menu shortcut $shortcut"
@@ -153,6 +161,9 @@ function Test-Removed([string] $Dir, [string] $Scope) {
     if (Test-Path -LiteralPath (Join-Path $Dir $meta.ExeName)) {
         "$($meta.ExeName) is still there after uninstalling"
     }
+    if (Test-Path -LiteralPath (Join-Path $Dir $bridgeName)) {
+        "$bridgeName is still there after uninstalling"
+    }
     if (Test-Path -LiteralPath (Get-Shortcut $Scope)) {
         'the Start menu shortcut is still there after uninstalling'
     }
@@ -162,6 +173,84 @@ function Test-Removed([string] $Dir, [string] $Scope) {
     }
     if (Test-Path -LiteralPath $Dir) {
         "$Dir is still there after uninstalling"
+    }
+}
+
+# What is wrong with the agent bridge installed in $Dir, run once as an MCP
+# client runs it: one initialize on its input, which then ends. It must
+# answer within a minute with one line of JSON-RPC for that id, a result or
+# an error; agent access is off on a fresh install, so the bridge tries to
+# start sigiledit.exe headless from beside it, which ends at once, and
+# answers an error. The bridge, and any sigiledit.exe from $Dir it started,
+# must have ended before this returns, or the uninstall could not remove
+# them.
+function Test-BridgeStarts([string] $Dir) {
+    $bridge = Join-Path $Dir $bridgeName
+    if (-not (Test-Path -LiteralPath $bridge -PathType Leaf)) {
+        # Test-Installed reports it.
+        return
+    }
+    $initialize = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke-install","version":"1"}}}'
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $start = [Diagnostics.ProcessStartInfo]::new($bridge)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardInputEncoding = $utf8
+    $start.StandardOutputEncoding = $utf8
+    $start.StandardErrorEncoding = $utf8
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $line = $process.StandardOutput.ReadLineAsync()
+        $process.StandardInput.Write("$initialize`n")
+        $process.StandardInput.Close()
+        if (-not $line.Wait([TimeSpan]::FromSeconds(60))) {
+            "$bridgeName answered nothing to an MCP initialize within 60 seconds"
+        } elseif (-not $line.Result) {
+            "$bridgeName ended without answering an MCP initialize: $($stderr.Result)"
+        } else {
+            $reply = $null
+            try {
+                $reply = $line.Result | ConvertFrom-Json
+            } catch {
+                "$bridgeName's answer to an MCP initialize is not JSON: $($line.Result)"
+            }
+            if ($reply) {
+                if ($reply.jsonrpc -ne '2.0' -or $reply.id -ne 1 -or
+                    -not ($reply.PSObject.Properties.Name -contains 'result' -or
+                        $reply.PSObject.Properties.Name -contains 'error')) {
+                    "$bridgeName's answer to an MCP initialize is not a JSON-RPC 2.0 reply or error for its id: $($line.Result)"
+                } elseif ($reply.error) {
+                    Write-Host "$bridgeName answered an MCP initialize with an error, as while agent access is off: $($reply.error.message)"
+                } else {
+                    Write-Host "$bridgeName answered an MCP initialize with a reply"
+                }
+            }
+            if (-not $process.WaitForExit(60000)) {
+                "$bridgeName did not end within 60 seconds of its input ending"
+            }
+        }
+    } finally {
+        if (-not $process.HasExited) {
+            $process.Kill($true)
+            $process.WaitForExit()
+        }
+        # The handle, dropped before the uninstall removes the file.
+        $process.Dispose()
+    }
+    # The headless sigiledit.exe the bridge may have started from $Dir.
+    $deadline = (Get-Date).AddSeconds(30)
+    while (($left = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($meta.ExeName)) -ErrorAction SilentlyContinue |
+                Where-Object { Test-Within $_.Path $Dir })).Count -gt 0 -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+    }
+    if ($left.Count -gt 0) {
+        "$($meta.ExeName), started headless by $bridgeName, was still running 30 seconds after it"
+        $left | Stop-Process -Force -ErrorAction SilentlyContinue
+        $left | ForEach-Object { $_.WaitForExit(10000) | Out-Null; $_.Dispose() }
     }
 }
 
@@ -248,13 +337,14 @@ if ($before.Count -gt 0) {
             }
         }
         $failures += @(Test-Installed $dir $scope $meta.Version)
+        $failures += @(Test-BridgeStarts $dir)
         if ($VerifySigned) {
             # In a process of its own, which prints what it found, so its
             # failure is counted here rather than ending this script.
-            $installed = @((Join-Path $dir $meta.ExeName), (Join-Path $dir 'unins000.exe'))
+            $installed = @((Join-Path $dir $meta.ExeName), (Join-Path $dir $bridgeName), (Join-Path $dir 'unins000.exe'))
             & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'verify-signatures.ps1') @installed
             if ($LASTEXITCODE -ne 0) {
-                $failures += 'the installed sigiledit.exe and unins000.exe are not both validly signed, by one signer'
+                $failures += "the installed $($meta.ExeName), $bridgeName and unins000.exe are not all validly signed, by one signer"
             }
         }
     } finally {

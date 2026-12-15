@@ -5,6 +5,8 @@
 
 # Verifies the signed app and `.dmg` as Gatekeeper will: each must pass
 # `codesign --verify --strict`, `spctl --assess` and `stapler validate`.
+# The agent bridge in the app, Contents/MacOS/sigiledit-mcp, must pass
+# `codesign --verify --strict` on its own and carry the hardened runtime.
 # Runs every check, then fails if any did not pass. Prints each tool's
 # report: the signing authority and notarization status, public parts of the
 # signature; nothing secret.
@@ -32,6 +34,23 @@ check() {
 }
 
 check "codesign --verify --strict (app)" codesign --verify --strict --deep --verbose=2 "$app"
+bridge="$app/Contents/MacOS/sigiledit-mcp"
+check "codesign --verify --strict (bridge)" codesign --verify --strict --verbose=2 "$bridge"
+# `codesign -d` prints the flags, `runtime` among them, on stderr. Its whole
+# report is read before it is matched: `grep -q` in a pipe stops reading at
+# the match, codesign then dies of SIGPIPE writing the rest, and pipefail
+# fails the check on a bridge that has the runtime (run 20261214.5).
+bridge_runtime() {
+  local report flags
+  report=$(codesign -d --verbose=2 "$bridge" 2>&1) || {
+    echo "$report"
+    return 1
+  }
+  flags=$(grep -m 1 'flags=' <<< "$report")
+  echo "$flags"
+  [[ $flags == *runtime* ]]
+}
+check "hardened runtime (bridge)" bridge_runtime
 check "spctl --assess (app)" spctl --assess --type execute --verbose=4 "$app"
 check "stapler validate (app)" xcrun stapler validate "$app"
 check "codesign --verify --strict (dmg)" codesign --verify --strict --verbose=2 "$dmg"

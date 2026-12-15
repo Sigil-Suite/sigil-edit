@@ -239,6 +239,9 @@ fn e2e_gate_corpus_round_trips_byte_identical() {
 // Requirement 1.15: headers for a full session (2,500 images) load in
 // under 5 s, the patient tree complete. The SE-19 test
 // (`open_session::typical_session_headers_load`) only reports the time.
+// The session is loaded `SESSION_HEADERS_LOADS` times, each in a fresh
+// window, and the median is judged: on a shared pipeline agent one load
+// can be slow by chance (Bug 1092), and a slowdown shows in most loads.
 #[test]
 #[ignore = "e2e"]
 fn e2e_gate_session_headers_load_under_5_s() {
@@ -253,25 +256,31 @@ fn e2e_gate_session_headers_load_under_5_s() {
     )
     .expect("the session is written");
     assert_eq!(written, 2_500);
-    let session = open_window();
 
-    let start = Instant::now();
-    session.open_paths(vec![dir.0.clone()]);
-    let elapsed = start.elapsed().as_secs_f64();
-
-    // The patient tree is complete: every file in it, as the status bar
-    // counts it once the tree is built.
-    let complete = session.workspace().files().len() == 2_500
-        && session.window().get_status_left()
-            == "1 patient · 1 study · 41 series · 2,500 instances"
-        && session.window().get_skipped_title().is_empty();
+    let mut seconds = Vec::new();
+    let mut complete = true;
+    for _ in 0..gate_report::SESSION_HEADERS_LOADS {
+        let session = open_window();
+        let start = Instant::now();
+        session.open_paths(vec![dir.0.clone()]);
+        seconds.push(start.elapsed().as_secs_f64());
+        // The patient tree is complete: every file in it, as the status bar
+        // counts it once the tree is built.
+        complete &= session.workspace().files().len() == 2_500
+            && session.window().get_status_left()
+                == "1 patient · 1 study · 41 series · 2,500 instances"
+            && session.window().get_skipped_title().is_empty();
+        drop(session);
+    }
+    let median = gate_report::median(&seconds).expect("the session was loaded");
     let measurement = measurement
-        .judged(elapsed, complete && elapsed < 5.0)
+        .judged(median, complete && median < 5.0)
         .with_note(if complete {
             "2,500 files, 41 series"
         } else {
             "the patient tree was not complete"
-        });
+        })
+        .with_note(&gate_report::median_note("loads", &seconds));
     record_and_check(&measurement);
 }
 

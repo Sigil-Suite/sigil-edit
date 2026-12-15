@@ -34,7 +34,8 @@ skipped, and a dialog lists them.
    Ctrl + click (Cmd + click on macOS) to add or remove one row. Right-click
    a row, or press the Menu key or Shift+F10, for its menu.
 3. **The view tabs.** Tag Tree (Ctrl+1), Graphics (Ctrl+2), Beam's-Eye View
-   (Ctrl+3) and Compliance (Ctrl+4).
+   (Ctrl+3), Compliance (Ctrl+4) and Reference Graph (Ctrl+5), always in
+   this order. No tab can be closed, so the shortcuts never change.
 4. **The tag panel.** The tags of the file selected, one row each, with its
    tag, name, VR, VM, length and value. Sequences open and close with their
    caret.

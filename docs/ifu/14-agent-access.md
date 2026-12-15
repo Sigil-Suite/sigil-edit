@@ -12,10 +12,50 @@ on the desktop only. It is off until you turn it on.
 2. Add the **agent folders**: every file an agent opens or writes must be
    inside them. They limit agents only, never you.
 3. Set the **output folder** where an agent's copies go.
-4. In the agent's MCP client, add a stdio server whose command is
-   `sigiledit-mcp`, with no arguments. It is a small program of its own,
-   which passes the agent's messages to Sigil Edit; put it beside the
-   `sigiledit` program.
+4. In the agent's MCP client, add a stdio server whose command is the full
+   path of `sigiledit-mcp`, with no arguments. It is a small program of its
+   own, installed beside Sigil Edit, which passes the agent's messages to
+   it. Give the full path: a client does not look in the install folder.
+
+## Where the bridge is installed
+
+| Installed | Full path of `sigiledit-mcp` |
+|---|---|
+| Windows, for me only | `%LOCALAPPDATA%\Programs\Sigil Edit\sigiledit-mcp.exe` |
+| Windows, for all users | `C:\Program Files\Sigil Edit\sigiledit-mcp.exe` |
+| macOS | `/Applications/Sigil Edit.app/Contents/MacOS/sigiledit-mcp` |
+
+A client may not expand `%LOCALAPPDATA%`: write it out, as
+`C:\Users\<you>\AppData\Local\Programs\Sigil Edit\sigiledit-mcp.exe`.
+
+For example, in Claude Desktop, add Sigil Edit to `mcpServers` in its
+`claude_desktop_config.json` (**Settings › Developer › Edit Config**), then
+restart Claude Desktop. On macOS:
+
+```json
+{
+  "mcpServers": {
+    "sigiledit": {
+      "command": "/Applications/Sigil Edit.app/Contents/MacOS/sigiledit-mcp"
+    }
+  }
+}
+```
+
+On Windows, installed for all users, with each `\` written twice, as JSON
+needs:
+
+```json
+{
+  "mcpServers": {
+    "sigiledit": {
+      "command": "C:\\Program Files\\Sigil Edit\\sigiledit-mcp.exe"
+    }
+  }
+}
+```
+
+## How it connects
 
 Sigil Edit listens only on a local connection that your own user account
 alone can open, never on a network port. The status bar shows *Agent: off*,

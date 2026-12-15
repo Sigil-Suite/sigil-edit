@@ -87,6 +87,34 @@ pub const SESSION_HEADERS: Gated = Gated {
     limit: "< 5 s",
 };
 
+/// How many times the gate loads the 2,500-image session, each in a fresh
+/// window. It judges their median: one slow moment of a shared pipeline
+/// agent cannot fail the gate alone (the same code has measured 2.15 s to
+/// 6.19 s on the hosted macOS agent), and a slowdown in most loads still
+/// does.
+pub const SESSION_HEADERS_LOADS: usize = 3;
+
+/// The median of `values`: the middle one of an odd count, the mean of the
+/// two middle ones of an even count, and `None` for none.
+pub fn median(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(sorted[middle]),
+        _ => Some((sorted[middle - 1] + sorted[middle]) / 2.0),
+    }
+}
+
+/// The note of a figure judged on the median of several timings, in
+/// seconds, each given in the order taken: "median of 3 loads: 2.10 s,
+/// 6.19 s, 2.30 s".
+pub fn median_note(what: &str, seconds: &[f64]) -> String {
+    let each: Vec<String> = seconds.iter().map(|s| format!("{s:.2} s")).collect();
+    format!("median of {} {what}: {}", seconds.len(), each.join(", "))
+}
+
 /// Reformats stay at 30 fps or more.
 pub const REFORMAT_FRAME_RATE: Gated = Gated {
     id: "3-reformat-frame-rate",
@@ -619,6 +647,39 @@ mod tests {
         assert_eq!(
             skipped.with_note("a").with_note("b").note,
             "no GPU runner; a; b"
+        );
+    }
+
+    #[test]
+    fn the_median_is_the_middle_value_whatever_the_order() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[4.0]), Some(4.0));
+        assert_eq!(median(&[6.19, 2.10, 2.30]), Some(2.30));
+        assert_eq!(median(&[3.0, 1.0, 4.0, 2.0]), Some(2.5));
+    }
+
+    #[test]
+    fn one_slow_load_passes_the_header_gate_and_a_slowdown_in_most_fails_it() {
+        // Run 810's macOS agent: one load slow by chance.
+        let chance = [2.10, 6.19, 2.30];
+        let value = median(&chance).unwrap();
+        assert_eq!(headers().judged(value, value < 5.0).state, State::Pass);
+        // A real slowdown shows in most loads, and still fails.
+        let slower = [5.40, 2.20, 5.90];
+        let value = median(&slower).unwrap();
+        assert_eq!(headers().judged(value, value < 5.0).state, State::Fail);
+        assert_eq!(
+            SESSION_HEADERS_LOADS % 2,
+            1,
+            "an odd count has one middle load"
+        );
+    }
+
+    #[test]
+    fn the_median_note_gives_every_timing_in_order() {
+        assert_eq!(
+            median_note("loads", &[2.1, 6.19, 2.3]),
+            "median of 3 loads: 2.10 s, 6.19 s, 2.30 s"
         );
     }
 

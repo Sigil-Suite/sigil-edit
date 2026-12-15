@@ -381,6 +381,7 @@ impl Renderer {
     }
 
     /// Uploads `volume` as a 3D texture for [`Renderer::render_slab`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_volume(&self, volume: &VolumeData) -> Result<VolumeTexture, RenderError> {
         self.upload_volume_values(volume.size, &volume.values)
     }
@@ -389,12 +390,40 @@ impl Renderer {
     /// `size` columns, rows and planes of them, column fastest, then row,
     /// then plane: a large volume is uploaded without a copy of its values
     /// made to hand it over.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn upload_volume_values(
         &self,
         size: [u32; 3],
         values: &[f32],
     ) -> Result<VolumeTexture, RenderError> {
+        crate::block_on(self.upload_volume_values_async(size, values))
+    }
+
+    /// [`Renderer::upload_volume_values`], as a future: the only way in the
+    /// web build. The texture is made and written inside error scopes, so a
+    /// device that refuses it gives its reason here (bug 1057) rather than
+    /// to the uncaptured-error handler, which drops it, and a slab drawn
+    /// from it later failing with no word of why.
+    pub async fn upload_volume_values_async(
+        &self,
+        size: [u32; 3],
+        values: &[f32],
+    ) -> Result<VolumeTexture, RenderError> {
         check_volume(size, values, self.max_volume_size())?;
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = self.write_volume(size, values);
+        let out_of_memory = memory.pop().await;
+        let invalid = validation.pop().await;
+        match out_of_memory.or(invalid) {
+            Some(error) => Err(RenderError::Render(error.to_string())),
+            None => Ok(texture),
+        }
+    }
+
+    /// Makes the 3D texture of `values`, `size` columns, rows and planes of
+    /// them, and writes them to it.
+    fn write_volume(&self, size: [u32; 3], values: &[f32]) -> VolumeTexture {
         let [width, height, depth] = size;
         let extent = wgpu::Extent3d {
             width,
@@ -430,10 +459,10 @@ impl Renderer {
             },
             extent,
         );
-        Ok(VolumeTexture {
+        VolumeTexture {
             size,
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
-        })
+        }
     }
 
     /// The slab of `volume` as `params` say, drawn at `width` × `height`:

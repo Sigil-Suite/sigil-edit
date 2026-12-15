@@ -5,15 +5,16 @@
 //! The macOS bundle for the release pipeline, with the version read from the
 //! workspace's `<Cargo.toml>`:
 //!
-//! - `macos-bundle bundle <Cargo.toml> <out-dir> <binary> <icns> <ifu.html>`
-//!   assembles `Sigil Edit.app` in `<out-dir>`, the Instructions for Use in
-//!   its Resources, and prints its path;
+//! - `macos-bundle bundle <Cargo.toml> <out-dir> <binary> <bridge> <icns> <ifu.html>`
+//!   assembles `Sigil Edit.app` in `<out-dir>`, the agent bridge beside the
+//!   binary and the Instructions for Use in its Resources, and prints its
+//!   path;
 //! - `macos-bundle dmg-name <Cargo.toml>` prints the `.dmg`'s file name.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: macos-bundle bundle <Cargo.toml> <out-dir> <binary> <icns> <ifu.html>\n       \
+const USAGE: &str = "usage: macos-bundle bundle <Cargo.toml> <out-dir> <binary> <bridge> <icns> <ifu.html>\n       \
                      macos-bundle dmg-name <Cargo.toml>";
 
 /// What to do, from the command-line arguments after the program name.
@@ -23,6 +24,7 @@ enum Command {
         cargo_toml: PathBuf,
         out_dir: PathBuf,
         binary: PathBuf,
+        bridge: PathBuf,
         icns: PathBuf,
         ifu: PathBuf,
     },
@@ -33,11 +35,12 @@ enum Command {
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
-        [command, cargo_toml, out_dir, binary, icns, ifu] if command == "bundle" => {
+        [command, cargo_toml, out_dir, binary, bridge, icns, ifu] if command == "bundle" => {
             Ok(Command::Bundle {
                 cargo_toml: PathBuf::from(cargo_toml),
                 out_dir: PathBuf::from(out_dir),
                 binary: PathBuf::from(binary),
+                bridge: PathBuf::from(bridge),
                 icns: PathBuf::from(icns),
                 ifu: PathBuf::from(ifu),
             })
@@ -62,11 +65,12 @@ fn run(command: Command) -> Result<String, String> {
             cargo_toml,
             out_dir,
             binary,
+            bridge,
             icns,
             ifu,
         } => {
             let version = version(&cargo_toml)?;
-            let app = macos_bundle::assemble(&out_dir, &binary, &icns, &ifu, &version)
+            let app = macos_bundle::assemble(&out_dir, &binary, &bridge, &icns, &ifu, &version)
                 .map_err(|e| e.to_string())?;
             Ok(app.display().to_string())
         }
@@ -106,13 +110,14 @@ mod tests {
     }
 
     #[test]
-    fn bundle_takes_the_manifest_folder_binary_icon_and_ifu() {
+    fn bundle_takes_the_manifest_folder_binary_bridge_icon_and_ifu() {
         assert_eq!(
             parse_args(&args(&[
                 "bundle",
                 "Cargo.toml",
                 "out",
                 "bin",
+                "bin-mcp",
                 "icon.icns",
                 "ifu.html"
             ])),
@@ -120,12 +125,35 @@ mod tests {
                 cargo_toml: PathBuf::from("Cargo.toml"),
                 out_dir: PathBuf::from("out"),
                 binary: PathBuf::from("bin"),
+                bridge: PathBuf::from("bin-mcp"),
                 icns: PathBuf::from("icon.icns"),
                 ifu: PathBuf::from("ifu.html"),
             })
         );
         // The IFU is required.
-        assert!(parse_args(&args(&["bundle", "Cargo.toml", "out", "bin", "icon.icns"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "bundle",
+                "Cargo.toml",
+                "out",
+                "bin",
+                "bin-mcp",
+                "icon.icns"
+            ]))
+            .is_err()
+        );
+        // So is the bridge (bug 1055): the arguments of the bundle before it.
+        assert!(
+            parse_args(&args(&[
+                "bundle",
+                "Cargo.toml",
+                "out",
+                "bin",
+                "icon.icns",
+                "ifu.html"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

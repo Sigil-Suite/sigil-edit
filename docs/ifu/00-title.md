@@ -4,7 +4,7 @@
 # Sigil Edit: Instructions for Use
 
 - **Product:** Sigil Edit (SigilEdit), a DICOM tag editor with RT-aware graphics, for Windows, macOS and the web
-- **Version:** <!-- ifu:version -->0.4.0<!-- /ifu:version -->
+- **Version:** <!-- ifu:version -->0.4.1<!-- /ifu:version -->
 - **Build:** <!-- ifu:build --><!-- /ifu:build -->
 - **Date:** <!-- ifu:date --><!-- /ifu:date -->
 - **Manufacturer:** Sigil Suite, [www.sigil-suite.com](https://www.sigil-suite.com/)

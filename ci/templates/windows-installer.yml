@@ -1,11 +1,13 @@
 # The Windows installer, after the release build of `target`: generates the
 # icon, checks that sigiledit.exe asks for the high-performance GPU and
 # starts with each renderer (ci/windows/check-exports.ps1 and
-# smoke-renderers.ps1), signs sigiledit.exe, builds the Inno Setup
-# installer around it (ci/windows/sigiledit.iss), signing the installer and
+# smoke-renderers.ps1), signs sigiledit.exe and the agent bridge
+# sigiledit-mcp.exe (bug 1055), builds the Inno Setup installer around them
+# (ci/windows/sigiledit.iss), signing the installer and
 # its uninstaller as it goes, verifies the signatures, installs it silently
 # on the agent, checks it and uninstalls it, and publishes it as the
-# artifact `sigiledit-windows`. The bare sigiledit.exe is not published.
+# artifact `sigiledit-windows`. The bare sigiledit.exe and
+# sigiledit-mcp.exe are not published.
 #
 # The install check (ci/windows/smoke-install.ps1) installs it three ways:
 # per user with no switch; over an older installer, built unsigned from the
@@ -23,14 +25,14 @@
 # the same step as before signing came in.
 #
 # What a signing run signs, all with one certificate profile and timestamp
-# service: sigiledit.exe, with the `TrustedSigning@0` task
-# (ci/templates/artifact-signing.yml), before the installer is built around
-# it; then the uninstaller, unins000.exe, and the installer, which Inno
+# service: sigiledit.exe and sigiledit-mcp.exe, with the `TrustedSigning@0`
+# task (ci/templates/artifact-signing.yml), before the installer is built
+# around them; then the uninstaller, unins000.exe, and the installer, which Inno
 # Setup signs as it builds them, with signtool and the Artifact Signing dlib
 # (ci/windows/prepare-sign-tool.ps1 prepares them; sigiledit.iss). The
 # uninstaller exists only once installed, so a signing run also installs
-# per user once more and checks that the installed sigiledit.exe and
-# unins000.exe are signed, by one signer (smoke-install.ps1
+# per user once more and checks that the installed sigiledit.exe,
+# sigiledit-mcp.exe and unins000.exe are signed, by one signer (smoke-install.ps1
 # -VerifySigned). Signing cannot be tried on a pull request: a change to it
 # is seen working only on the next nightly or manual run of `main`, which
 # fails, naming the step, if any of it does.
@@ -65,7 +67,8 @@ steps:
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
 
   # The .ico for the installer, from the same generator as the app's icons.
-  # The exe goes alone into its own folder, for the signing task.
+  # The app's exe and the agent bridge's go alone into their own folder, for
+  # the signing task, which signs every .exe in it.
   - pwsh: |
       $ErrorActionPreference = 'Stop'
       $PSNativeCommandUseErrorActionPreference = $true
@@ -73,8 +76,11 @@ steps:
       cargo run --quiet --locked -p icon-gen -- assets/icon/sigiledit-icon.svg "$staging/icon"
       New-Item -ItemType Directory -Force -Path "$staging/app" | Out-Null
       Copy-Item -LiteralPath 'target/${{ parameters.target }}/release/sigiledit.exe' -Destination "$staging/app/"
-      Write-Output ('sigiledit.exe: {0:N0} bytes' -f (Get-Item -LiteralPath "$staging/app/sigiledit.exe").Length)
-    displayName: Stage sigiledit.exe and the icon
+      Copy-Item -LiteralPath 'target/${{ parameters.target }}/release/sigiledit-mcp.exe' -Destination "$staging/app/"
+      foreach ($exe in 'sigiledit.exe', 'sigiledit-mcp.exe') {
+        Write-Output ('{0}: {1:N0} bytes' -f $exe, (Get-Item -LiteralPath "$staging/app/$exe").Length)
+      }
+    displayName: Stage sigiledit.exe, sigiledit-mcp.exe and the icon
     condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
     ${{ if ne(parameters.linker, '') }}:
       env:
@@ -113,13 +119,14 @@ steps:
   - ${{ if parameters.sign }}:
       - template: artifact-signing.yml
         parameters:
-          displayName: Sign sigiledit.exe (Azure Artifact Signing)
+          displayName: Sign sigiledit.exe and sigiledit-mcp.exe (Azure Artifact Signing)
           filesFolder: $(Build.ArtifactStagingDirectory)/app
 
   - ${{ if not(parameters.sign) }}:
       - pwsh: >-
           ./ci/windows/build-installer.ps1
           -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+          -BridgeExe '$(Build.ArtifactStagingDirectory)/app/sigiledit-mcp.exe'
           -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
           -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
           -Iscc '$(ISCC)'
@@ -147,6 +154,7 @@ steps:
             - pwsh: >-
                 ./ci/windows/build-installer.ps1
                 -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+                -BridgeExe '$(Build.ArtifactStagingDirectory)/app/sigiledit-mcp.exe'
                 -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
                 -OutputDir '$(Build.ArtifactStagingDirectory)/installer'
                 -Iscc '$(ISCC)'
@@ -161,6 +169,7 @@ steps:
   - pwsh: >-
       ./ci/windows/build-installer.ps1
       -Exe '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+      -BridgeExe '$(Build.ArtifactStagingDirectory)/app/sigiledit-mcp.exe'
       -Icon '$(Build.ArtifactStagingDirectory)/icon/sigiledit.ico'
       -OutputDir '$(Build.ArtifactStagingDirectory)/installer-old'
       -Iscc '$(ISCC)'
@@ -172,18 +181,21 @@ steps:
         CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
   - ${{ if parameters.sign }}:
-      # Fails the build unless sigiledit.exe and the installer carry a
-      # valid, timestamped signature issued through Artifact Signing, by
-      # one signer. The uninstaller is checked once installed, below.
+      # Fails the build unless sigiledit.exe, sigiledit-mcp.exe and the
+      # installer carry a valid, timestamped signature issued through
+      # Artifact Signing, by one signer. The uninstaller is checked once
+      # installed, below.
       - pwsh: >-
           ./ci/windows/verify-signatures.ps1
           '$(Build.ArtifactStagingDirectory)/app/sigiledit.exe'
+          '$(Build.ArtifactStagingDirectory)/app/sigiledit-mcp.exe'
           (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName
-        displayName: Verify the signatures of sigiledit.exe and the installer
+        displayName: Verify the signatures of sigiledit.exe, sigiledit-mcp.exe and the installer
 
-      # Fails the build unless the installed sigiledit.exe and uninstaller,
-      # unins000.exe, are both validly signed, by one signer: the uninstaller
-      # is what Apps and features runs, and shows the publisher of.
+      # Fails the build unless the installed sigiledit.exe, sigiledit-mcp.exe
+      # and uninstaller, unins000.exe, are all validly signed, by one signer:
+      # the uninstaller is what Apps and features runs, and shows the
+      # publisher of.
       - pwsh: >-
           ./ci/windows/smoke-install.ps1 -VerifySigned
           -Installer (Get-ChildItem '$(Build.ArtifactStagingDirectory)/installer/*.exe').FullName

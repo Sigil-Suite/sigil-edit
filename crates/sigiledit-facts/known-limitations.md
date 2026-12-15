@@ -29,11 +29,10 @@
   recovery file and no change log, shows the statement at every start, and
   has no De-identify, agent access, job history, exports or links to the
   DICOM Standard.
+- In the web build, the 3D view may draw nothing for some MR series. When
+  that happens, use the desktop app to see the series in 3D.
 - The tag info card shows a citation of the DICOM Standard, with a link,
   instead of the Standard's own wording of each definition.
-- The Windows installer and the macOS disk image do not include
-  `sigiledit-mcp`, the program an agent's MCP client starts for agent
-  access; it is built from the Sigil Edit sources.
 - The app and this document are in English only.
 - Early signed releases for Windows may show a Microsoft Defender
   SmartScreen warning until the signing identity has built up reputation.

@@ -20,11 +20,64 @@
 //! and File › De-identify…, as it keeps no app data folder for the saved
 //! replacement values and writes no de-identified copies ([`OnWeb`]). [`menu_bar`] gives the bar as each build shows it.
 
-use slint::Keys;
+use std::rc::Rc;
+
+use slint::{Keys, ModelRc, VecModel};
 
 pub use sigiledit_facts::menus::{
-    GRAPH_OPEN_VIEW_SHORTCUTS, Item, MENU_BAR, Menu, OnWeb, PROFILE_ITEMS, ShownMenu, menu_bar,
+    Item, MENU_BAR, Menu, OnWeb, PROFILE_ITEMS, ShownMenu, VIEW_TABS, ViewTab, menu_bar,
 };
+
+use crate::ui::{AppWindow, ViewTabEntry, ViewTabId, ViewTabKeys};
+
+/// The `ViewTabId` of the view tab whose [`ViewTab::id`] is `id`.
+pub fn view_tab_id(id: &str) -> Option<ViewTabId> {
+    Some(match id {
+        "tags" => ViewTabId::Tags,
+        "graphics" => ViewTabId::Graphics,
+        "beams-eye" => ViewTabId::BeamsEye,
+        "compliance" => ViewTabId::Compliance,
+        "graph" => ViewTabId::Graph,
+        _ => return None,
+    })
+}
+
+/// The view tab row's tabs, from [`VIEW_TABS`], in its order.
+pub fn view_tab_entries() -> Vec<ViewTabEntry> {
+    VIEW_TABS
+        .iter()
+        .filter_map(|tab| {
+            Some(ViewTabEntry {
+                id: view_tab_id(tab.id)?,
+                text: tab.title.into(),
+            })
+        })
+        .collect()
+}
+
+/// Each view tab's shortcut, from [`VIEW_TABS`], for the View items.
+pub fn view_tab_keys() -> ViewTabKeys {
+    let mut keys_of = ViewTabKeys::default();
+    for tab in &VIEW_TABS {
+        let shortcut = keys(tab.shortcut).unwrap_or_default();
+        match view_tab_id(tab.id) {
+            Some(ViewTabId::Tags) => keys_of.tags = shortcut,
+            Some(ViewTabId::Graphics) => keys_of.graphics = shortcut,
+            Some(ViewTabId::BeamsEye) => keys_of.beams_eye = shortcut,
+            Some(ViewTabId::Compliance) => keys_of.compliance = shortcut,
+            Some(ViewTabId::Graph) => keys_of.graph = shortcut,
+            Some(ViewTabId::None) | None => {}
+        }
+    }
+    keys_of
+}
+
+/// Fills `window`'s view tab row and its View items' shortcuts from
+/// [`VIEW_TABS`].
+pub fn connect_view_tabs(window: &AppWindow) {
+    window.set_view_tabs(ModelRc::from(Rc::new(VecModel::from(view_tab_entries()))));
+    window.set_view_tab_keys(view_tab_keys());
+}
 
 /// The keys of a shortcut written as the design writes it, such as
 /// `"Ctrl+Shift+O"`, `"F7"` or `"Ctrl+,"`: modifiers and a key joined by
@@ -130,36 +183,56 @@ mod tests {
         );
     }
 
-    // Bug 1035: with the graph closed Ctrl+1 to Ctrl+4 are the four tabs
-    // and Ctrl+5 opens the graph; with it open, Ctrl+1 to Ctrl+5 are the
-    // five tabs in the row's order. Each is a View item.
+    // Bug 1058: the tab row and the View items' shortcuts are made from
+    // the one table: every tab maps to its view, in the table's order, and
+    // each View item of a tab has the tab's shortcut.
     #[test]
-    fn the_view_shortcuts_follow_the_tab_row() {
-        let view = MENU_BAR.iter().find(|menu| menu.title == "View").unwrap();
-        let closed: Vec<(&str, &str)> = view
-            .items()
-            .filter(|item| item.shortcut.starts_with("Ctrl+") && item.shortcut.len() == 6)
-            .filter(|item| item.shortcut[5..].parse::<u8>().is_ok())
-            .map(|item| (item.title, item.shortcut))
-            .collect();
+    fn the_tab_row_and_the_view_shortcuts_are_the_tables() {
+        let entries = view_tab_entries();
+        let titles: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(
-            closed,
+            titles,
             [
-                ("Tag Tree", "Ctrl+1"),
-                ("Graphics", "Ctrl+2"),
-                ("Beam's-Eye View", "Ctrl+3"),
-                ("Compliance", "Ctrl+4"),
-                ("Reference Graph", "Ctrl+5"),
+                "Tag tree",
+                "Graphics",
+                "Beam's-eye view",
+                "Compliance",
+                "Reference graph"
             ]
         );
-        let open: Vec<&str> = GRAPH_OPEN_VIEW_SHORTCUTS
-            .iter()
-            .map(|(_, keys)| *keys)
-            .collect();
-        assert_eq!(open, ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5"]);
-        for (title, _) in GRAPH_OPEN_VIEW_SHORTCUTS {
-            assert!(view.items().any(|item| item.title == *title), "{title}");
+        let ids: Vec<ViewTabId> = entries.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids,
+            [
+                ViewTabId::Tags,
+                ViewTabId::Graphics,
+                ViewTabId::BeamsEye,
+                ViewTabId::Compliance,
+                ViewTabId::Graph
+            ]
+        );
+        assert_eq!(view_tab_id("none"), None);
+        let keys_of = view_tab_keys();
+        let shown = [
+            &keys_of.tags,
+            &keys_of.graphics,
+            &keys_of.beams_eye,
+            &keys_of.compliance,
+            &keys_of.graph,
+        ];
+        for (tab, shown) in VIEW_TABS.iter().zip(shown) {
+            assert_eq!(Some(shown.clone()), keys(tab.shortcut), "{}", tab.title);
         }
+        for (index, shown) in shown.iter().enumerate() {
+            assert_eq!(
+                parts_of(shown),
+                ["Control".to_owned(), (index + 1).to_string()]
+            );
+        }
+    }
+
+    fn parts_of(keys: &Keys) -> Vec<String> {
+        keys.to_parts().map(str::to_owned).collect()
     }
 
     #[test]

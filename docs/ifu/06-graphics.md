@@ -22,6 +22,12 @@ series, so the first look can take a few seconds.
 - **Frame of reference.** Structures, dose and plan are drawn only on a
   series that shares their Frame of Reference. The Layers panel and the
   status bar say when one does not.
+- **3D view.** The volume is drawn as a slab projection, MIP, MinIP or
+  Average, through the whole volume (**Full**) or a slab of 5 to 50 mm, with
+  the box, the slice shown and the structures, dose and beams. Shift + drag
+  sets its own window and level. When the volume cannot be drawn, a note at
+  the top of the view says why, starting *Volume not drawn*: for example
+  when the graphics device refuses it. The rest of the view still draws.
 - **Linked selection.** Clicking a contour or isodose line selects its tags
   in the tag table, and the Linked tags panel shows them.
 

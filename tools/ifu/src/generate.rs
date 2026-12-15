@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use sigiledit_facts::menus::{Item, Menu, OnWeb};
+use sigiledit_facts::menus::{Item, Menu, OnWeb, ViewTab};
 
 use crate::markers::{self, Marker};
 
@@ -18,8 +18,8 @@ pub struct Facts {
     pub version: String,
     /// The menu bar's table.
     pub menus: Vec<Menu>,
-    /// The View items' shortcuts while the reference graph's tab is open.
-    pub graph_open_shortcuts: Vec<(&'static str, &'static str)>,
+    /// The view tabs, in the tab row's order, with their shortcuts.
+    pub view_tabs: Vec<ViewTab>,
     /// The "Not for clinical use" statement's heading.
     pub statement_heading: String,
     /// The statement, its paragraphs separated by blank lines.
@@ -103,7 +103,7 @@ impl Facts {
         Facts {
             version: version.to_owned(),
             menus: sigiledit_facts::menus::MENU_BAR.to_vec(),
-            graph_open_shortcuts: sigiledit_facts::menus::GRAPH_OPEN_VIEW_SHORTCUTS.to_vec(),
+            view_tabs: sigiledit_facts::menus::VIEW_TABS.to_vec(),
             statement_heading: sigiledit_facts::statement::HEADING.to_owned(),
             statement: sigiledit_facts::statement::STATEMENT_TEXT.to_owned(),
             limitations: sigiledit_facts::known_limitations(),
@@ -224,16 +224,23 @@ fn shortcuts(facts: &Facts) -> String {
             );
         }
     }
-    if !facts.graph_open_shortcuts.is_empty() {
+    if !facts.view_tabs.is_empty() {
         let tabs: Vec<String> = facts
-            .graph_open_shortcuts
+            .view_tabs
             .iter()
-            .map(|(title, keys)| format!("{keys} {title}"))
+            .map(|tab| format!("{} {}", tab.shortcut, tab.menu_title))
             .collect();
+        let (first, last) = (
+            &facts.view_tabs[0],
+            &facts.view_tabs[facts.view_tabs.len() - 1],
+        );
         let _ = write!(
             out,
-            "\nWhile the Reference Graph's tab is open, the view shortcuts follow the tab row: {}.\n",
-            tabs.join(", ")
+            "\nThe view tabs are always there, in this order, and none can be closed, so their \
+             shortcuts never change: {}. On macOS they are {} to {}.\n",
+            tabs.join(", "),
+            mac_shortcut(first.shortcut),
+            mac_shortcut(last.shortcut)
         );
     }
     out
@@ -338,7 +345,13 @@ mod tests {
         assert!(menus.contains("Submenu: BRTO-II, MMRO-III, TPPC"));
         let shortcuts = body(Marker::Shortcuts, &facts).unwrap();
         assert!(shortcuts.contains("| Ctrl+S | Cmd+S | File › Save |"));
-        assert!(shortcuts.contains("Ctrl+2 Reference Graph"));
+        assert!(shortcuts.contains(
+            "always there, in this order, and none can be closed, so their shortcuts never \
+             change: Ctrl+1 Tag Tree, Ctrl+2 Graphics, Ctrl+3 Beam's-Eye View, Ctrl+4 \
+             Compliance, Ctrl+5 Reference Graph. On macOS they are Cmd+1 to Cmd+5."
+        ));
+        assert!(shortcuts.contains("| Ctrl+5 | Cmd+5 | View › Reference Graph |"));
+        assert!(!shortcuts.contains("While the Reference Graph's tab is open"));
     }
 
     #[test]

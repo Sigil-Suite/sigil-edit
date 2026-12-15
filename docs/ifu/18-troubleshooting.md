@@ -8,6 +8,7 @@
 | Graphics stays black, and the status bar says no renderer is available | The computer has no graphics adapter Sigil Edit can use, not even a software one. Tags can still be edited. |
 | The web build shows *This browser can't open and save your files* | Use Chrome or Edge, or the desktop app. |
 | Graphics in the web build shows a panel about WebGPU | The browser has no WebGPU. Update it, or use the desktop app. |
+| The 3D view says *Volume not drawn* and gives a reason | The graphics device could not draw the volume, or there is nothing of it to draw. A reason from the device (or, in the web build, from the browser's WebGPU) is shown as the device gave it: try the desktop app, or another graphics card. |
 | On Windows the window draws badly or not at all | Start Sigil Edit with the environment variable `SLINT_BACKEND` set to `winit-femtovg` or `winit-software`. Deleting `%LOCALAPPDATA%\SigilEdit\direct3d-12-gpu.txt` makes it look at the graphics card again. |
 | A save stops with *changed on disk* | Another program changed the file. Choose *Reload and re-apply edits*, or *Overwrite anyway*. |
 | The layout or theme is not what you want | Window › Reset Panel Layout, or the View menu's theme items. Deleting the settings file goes back to the defaults, and shows the statement again. |

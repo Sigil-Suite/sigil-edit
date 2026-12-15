@@ -17,13 +17,15 @@
 // the next standard view, reset and *Show volume*, which stays open while
 // its rows are clicked) and ?. The window/level readout is at the bottom
 // left, with the value of the pixel under the pointer and its voxel above
-// it. Raw pointer, wheel, pinch and key input goes to Rust, which turns it
+// it. When the volume is asked for and cannot be drawn, an amber note at
+// the top says why, so the view is never an empty box with no word of it.
+// Raw pointer, wheel, pinch and key input goes to Rust, which turns it
 // into the 3D view's actions (`sigiledit_model::graphics::input`); the
 // view does nothing with it itself.
 
 import { Tokens } from "tokens.slint";
 import { MenuCard, MenuRow } from "compliance-view.slint";
-import { ToolButton, Readout } from "viewport.slint";
+import { ToolButton, Readout, NoteChip } from "viewport.slint";
 
 // An orientation label where Rust projected it, in the view's own
 // coordinates: its centre.
@@ -56,6 +58,10 @@ export struct Scene3dView {
     // Whether the volume's slab is drawn.
     volume: bool,
     labels: [Label3d],
+    // Why the volume is not drawn, when it is asked for and cannot be, such
+    // as *Volume not drawn: larger than the device's 256 voxels* (bug
+    // 1057); empty when it is drawn, or not asked for.
+    note: string,
 }
 
 export component Viewport3d inherits Rectangle {
@@ -211,6 +217,15 @@ export component Viewport3d inherits Rectangle {
         font-weight: 600;
         accessible-role: text;
         accessible-label: "3D";
+    }
+
+    // Why the volume is not drawn, centred under the toolbar's readout.
+    if root.data.shown && root.data.note != "": NoteChip {
+        x: (parent.width - self.width) / 2;
+        y: 62px;
+        text: root.data.note;
+        warning: true;
+        max-text-width: max(40px, parent.width - 56px);
     }
 
     if root.data.shown && root.data.readout != "": Readout {

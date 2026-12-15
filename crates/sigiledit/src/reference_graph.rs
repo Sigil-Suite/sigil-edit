@@ -3,23 +3,31 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! The reference graph (requirement 5.4; RT views page, *Reference
-//! graph*): View › Reference Graph opens it as a tab beside the tag tree.
-//! It draws [`sigiledit_model::ReferenceGraph`]: what points at what among
-//! the open files, pending edits included.
+//! graph*): the fifth view tab, after Compliance (View › Reference Graph,
+//! Ctrl+5). It draws [`sigiledit_model::ReferenceGraph`]: what points at
+//! what among the open files, pending edits included.
 //!
 //! - **Header:** *Reference graph*, its line, and at the right the number
 //!   of broken references ([`header_count_text`]), none at zero.
+//! - **Sections:** with two patients or more open, one labelled section
+//!   per patient, its name and Patient ID as the patient tree shows them
+//!   and its own broken references ([`section_count_text`]), in the tree's
+//!   order, stacked top to bottom ([`sections`]). With one patient there is
+//!   no section frame, and the graph looks as it did before sections.
 //! - **Nodes:** one box per image series, per RT or REG object and per
 //!   missing target, titled and with one line under the title
 //!   ([`node_texts`]). A box is drawn normal, selected, with a broken
 //!   reference, or as a missing target.
-//! - **Groups:** the objects that share a Frame of Reference sit in one
-//!   labelled box; those without one in a *(no Frame of Reference)* box.
-//!   Missing targets stand in a column at the right ([`layout`]).
+//! - **Groups:** the objects of one patient that share a Frame of Reference
+//!   sit in one labelled box; those without one in a *(no Frame of
+//!   Reference)* box. A group's missing targets stand in a column at its
+//!   right, inside it, each beside the row of what references it
+//!   ([`layout`]).
 //! - **Arrows:** from the referencing object to the object it points at,
-//!   solid, or dashed to a missing target.
-//! - **Footer:** the objects that share each Frame of Reference, then the
-//!   hint ([`footer_text`]).
+//!   solid, or dashed to a missing target. None runs from one patient's
+//!   section to another's.
+//! - **Footer:** per patient, the objects that share each Frame of
+//!   Reference, then the hint ([`footer_text`]).
 //! - **Selection:** a click on a box selects its object in the patient
 //!   tree ([`selection_for`]); the box of what the tree has selected is
 //!   drawn selected ([`selected_node`]).
@@ -34,11 +42,11 @@ use slint::{Model, ModelRc, VecModel};
 
 use sigiledit_model::tree::labels::count_text;
 use sigiledit_model::{
-    FrameGroup, GraphNode, NodeKind, ObjectId, PatientTree, ReferenceGraph, Selection, TargetKind,
-    Workspace,
+    FrameGroup, GraphNode, NodeKind, ObjectId, PatientKey, PatientTree, ReferenceGraph, Selection,
+    TargetKind, Workspace,
 };
 
-use crate::ui::{GraphArrow, GraphGroupBox, GraphNodeBox, GraphNodeState};
+use crate::ui::{GraphArrow, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphSectionBox};
 
 /// A box's width.
 pub const NODE_WIDTH: f32 = 168.0;
@@ -48,7 +56,7 @@ pub const NODE_HEIGHT: f32 = 52.0;
 pub const NODE_GAP: f32 = 24.0;
 /// Between two rows.
 pub const ROW_GAP: f32 = 40.0;
-/// Between two groups, and between the last group and the missing targets.
+/// Between two groups.
 pub const GROUP_GAP: f32 = 32.0;
 /// Inside a group's box, around its rows.
 pub const GROUP_PADDING: f32 = 16.0;
@@ -56,6 +64,12 @@ pub const GROUP_PADDING: f32 = 16.0;
 pub const GROUP_LABEL: f32 = 20.0;
 /// Around the whole graph.
 pub const MARGIN: f32 = 16.0;
+/// A patient's section's header band: its label and count.
+pub const SECTION_LABEL: f32 = 28.0;
+/// Inside a patient's section, around its groups.
+pub const SECTION_PADDING: f32 = 12.0;
+/// Between two patients' sections.
+pub const SECTION_GAP: f32 = 24.0;
 /// An arrowhead's length and width.
 pub const ARROWHEAD: f32 = 8.0;
 /// A dash of a broken arrow or a missing target's border.
@@ -74,6 +88,12 @@ pub fn header_count_text(count: usize) -> String {
     } else {
         count_text(count, "broken reference", "broken references")
     }
+}
+
+/// A patient's section's count, at the right of its header band: its own
+/// broken references, as [`header_count_text`] words them; empty at none.
+pub fn section_count_text(count: usize) -> String {
+    header_count_text(count)
 }
 
 /// `uid` cut to fit a box: its first nine characters, *…* and its last two
@@ -144,7 +164,7 @@ pub fn node_texts(graph: &ReferenceGraph, index: usize, tree: &PatientTree) -> N
                 .registered
                 .iter()
                 .map(|uid| {
-                    first_series_in(graph, uid)
+                    first_series_in(graph, &node.patient, uid)
                         .map(|series| series_name(&graph.nodes[series], tree))
                         .unwrap_or_else(|| short_uid(uid))
                 })
@@ -179,12 +199,13 @@ pub fn node_texts(graph: &ReferenceGraph, index: usize, tree: &PatientTree) -> N
     }
 }
 
-/// The first image series node in the group of Frame of Reference `uid`.
-fn first_series_in(graph: &ReferenceGraph, uid: &str) -> Option<usize> {
+/// The first image series node in `patient`'s group of Frame of Reference
+/// `uid`.
+fn first_series_in(graph: &ReferenceGraph, patient: &PatientKey, uid: &str) -> Option<usize> {
     let group = graph
         .groups
         .iter()
-        .find(|group| group.uid.as_deref() == Some(uid))?;
+        .find(|group| group.patient == *patient && group.uid.as_deref() == Some(uid))?;
     group
         .nodes
         .iter()
@@ -201,13 +222,16 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-/// The footer: one sentence per Frame of Reference group, *A, B and C share
-/// Frame of Reference 2.25.…*, or *A has Frame of Reference …* for one
-/// member, the group without one left out; then [`HINT`]. `titles` gives
-/// each node's title.
-pub fn footer_text(groups: &[FrameGroup], titles: &[String]) -> String {
-    let mut sentences: Vec<String> = groups
-        .iter()
+/// One sentence per Frame of Reference group of `groups`, *A, B and C
+/// share Frame of Reference 2.25.…*, or *A has Frame of Reference …* for
+/// one member, the group without one left out. `titles` gives each node's
+/// title.
+fn group_sentences<'a>(
+    groups: impl IntoIterator<Item = &'a FrameGroup>,
+    titles: &[String],
+) -> Vec<String> {
+    groups
+        .into_iter()
         .filter_map(|group| {
             let uid = group.uid.as_deref()?;
             let names: Vec<String> = group.nodes.iter().map(|&n| titles[n].clone()).collect();
@@ -218,9 +242,58 @@ pub fn footer_text(groups: &[FrameGroup], titles: &[String]) -> String {
                 short_uid(uid)
             ))
         })
+        .collect()
+}
+
+/// A patient as its section names it: its label, and its Patient ID in
+/// brackets when it has one, as *SYNTHETIC^HNC (SYN-HNC-0001)*.
+pub fn patient_name(section: &Section) -> String {
+    if section.right.is_empty() {
+        section.label.clone()
+    } else {
+        format!("{} ({})", section.label, section.right)
+    }
+}
+
+/// The footer.
+///
+/// - With one patient, or none: one sentence per Frame of Reference group
+///   (see [`group_sentences`]), then [`HINT`], on one line.
+/// - With two or more: a line per patient, in the sections' order, the
+///   patient's name ([`patient_name`]), a colon, its groups' sentences, and
+///   its broken references when it has any; then [`HINT`] on a line of its
+///   own.
+///
+/// `groups` are the graph's groups, `counts` each section's broken
+/// references, and `titles` each node's title.
+pub fn footer_text(
+    groups: &[FrameGroup],
+    sections: &[Section],
+    counts: &[usize],
+    titles: &[String],
+) -> String {
+    if sections.len() < 2 {
+        let mut sentences = group_sentences(groups, titles);
+        sentences.push(HINT.to_owned());
+        return sentences.join(" ");
+    }
+    let mut lines: Vec<String> = sections
+        .iter()
+        .enumerate()
+        .map(|(index, section)| {
+            let mut sentences = group_sentences(section.groups.iter().map(|&g| &groups[g]), titles);
+            if sentences.is_empty() {
+                sentences.push("No Frame of Reference.".to_owned());
+            }
+            let count = counts.get(index).copied().unwrap_or(0);
+            if count > 0 {
+                sentences.push(format!("{}.", section_count_text(count)));
+            }
+            format!("{}: {}", patient_name(section), sentences.join(" "))
+        })
         .collect();
-    sentences.push(HINT.to_owned());
-    sentences.join(" ")
+    lines.push(HINT.to_owned());
+    lines.join("\n")
 }
 
 /// A group's label: *Frame of Reference 2.25.…* or *(no Frame of
@@ -300,8 +373,69 @@ pub struct Layout {
     pub nodes: Vec<Rect>,
     /// Each group's box, in group order.
     pub groups: Vec<Rect>,
+    /// Each section's box, in section order. With one section it is where
+    /// its groups are, and is not drawn ([`Layout::framed`]).
+    pub sections: Vec<Rect>,
+    /// Whether the sections are drawn, framed and labelled: with two or
+    /// more.
+    pub framed: bool,
     /// The graph's width and height.
     pub size: (f32, f32),
+}
+
+/// One patient's section of the graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    /// The patient.
+    pub patient: PatientKey,
+    /// Its label as the patient tree shows it: the patient's name, or
+    /// *(no Patient ID)*.
+    pub label: String,
+    /// The text at the right of its tree row: the Patient ID and issuer;
+    /// empty for the *(no Patient ID)* group.
+    pub right: String,
+    /// The indices of its groups, in the graph's group order.
+    pub groups: Vec<usize>,
+}
+
+/// The sections of `graph`, one per patient with a node: in the order of
+/// `tree`'s patients, then any patient the tree does not have, in the
+/// graph's order, so that nothing is left out. A patient with no node has
+/// no section.
+pub fn sections(graph: &ReferenceGraph, tree: &PatientTree) -> Vec<Section> {
+    let groups_of = |patient: &PatientKey| -> Vec<usize> {
+        (0..graph.groups.len())
+            .filter(|&g| graph.groups[g].patient == *patient)
+            .collect()
+    };
+    let mut out: Vec<Section> = tree
+        .patients
+        .iter()
+        .map(|patient| Section {
+            patient: patient.key.clone(),
+            label: patient.label.clone(),
+            right: patient.right.clone(),
+            groups: groups_of(&patient.key),
+        })
+        .filter(|section| !section.groups.is_empty())
+        .collect();
+    for patient in graph.patients() {
+        if out.iter().any(|section| section.patient == *patient) {
+            continue;
+        }
+        let (label, right) = match patient {
+            PatientKey::Patient { id, issuer } if issuer.is_empty() => (id.clone(), String::new()),
+            PatientKey::Patient { id, issuer } => (id.clone(), issuer.clone()),
+            PatientKey::NoPatientId => ("(no Patient ID)".to_owned(), String::new()),
+        };
+        out.push(Section {
+            patient: patient.clone(),
+            label,
+            right,
+            groups: groups_of(patient),
+        });
+    }
+    out
 }
 
 /// A node's row in its group, top first: doses, plans, structure sets and
@@ -315,10 +449,21 @@ pub fn rank(kind: &NodeKind) -> usize {
     }
 }
 
-/// Lays out `graph`: each group a box, left to right, its nodes in rows by
-/// [`rank`], each row centred, empty rows left out; the missing targets in
-/// a column right of the last group.
-pub fn layout(graph: &ReferenceGraph) -> Layout {
+/// Lays out `graph` by `sections`:
+///
+/// - the sections stacked top to bottom, each, when [`Layout::framed`],
+///   with a header band of [`SECTION_LABEL`] and [`SECTION_PADDING`] round
+///   its groups;
+/// - in a section, each group a box, left to right, its objects in rows by
+///   [`rank`], each row centred, empty rows left out;
+/// - a group's missing targets in a column at its right, inside its box,
+///   each level with the first row of what references it, or under the one
+///   above it where that row is taken.
+///
+/// With one section nothing is drawn for it, and the groups and objects
+/// are where they were before sections; only the missing targets have
+/// moved, from a column right of every group into their own group.
+pub fn layout(graph: &ReferenceGraph, sections: &[Section]) -> Layout {
     let mut nodes = vec![
         Rect {
             x: 0.0,
@@ -328,60 +473,129 @@ pub fn layout(graph: &ReferenceGraph) -> Layout {
         };
         graph.nodes.len()
     ];
-    let mut groups = Vec::new();
-    let mut x = MARGIN;
-    let mut bottom = MARGIN;
-    let top = MARGIN + GROUP_PADDING + GROUP_LABEL;
-    for group in &graph.groups {
-        let mut rows: Vec<Vec<usize>> = vec![Vec::new(); 4];
-        for &node in &group.nodes {
-            rows[rank(&graph.nodes[node].kind)].push(node);
+    let mut groups = vec![
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+        graph.groups.len()
+    ];
+    let framed = sections.len() > 1;
+    let (inset_x, inset_top, inset_bottom) = if framed {
+        (SECTION_PADDING, SECTION_LABEL, SECTION_PADDING)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let mut out_sections = Vec::with_capacity(sections.len());
+    let mut right = MARGIN;
+    let mut y = MARGIN;
+    for section in sections {
+        let top = y + inset_top;
+        let mut x = MARGIN + inset_x;
+        let mut bottom = top;
+        for &group in &section.groups {
+            let rect = layout_group(graph, &graph.groups[group], x, top, &mut nodes);
+            bottom = bottom.max(rect.bottom());
+            x = rect.right() + GROUP_GAP;
+            groups[group] = rect;
         }
-        rows.retain(|row| !row.is_empty());
-        let row_width =
-            |count: usize| count as f32 * NODE_WIDTH + count.saturating_sub(1) as f32 * NODE_GAP;
-        let inner = rows
-            .iter()
-            .map(|row| row_width(row.len()))
-            .fold(NODE_WIDTH, f32::max);
-        let width = inner + 2.0 * GROUP_PADDING;
-        let mut y = top;
-        for row in &rows {
-            let mut node_x = x + GROUP_PADDING + (inner - row_width(row.len())) / 2.0;
-            for &node in row {
-                nodes[node].x = node_x;
-                nodes[node].y = y;
-                node_x += NODE_WIDTH + NODE_GAP;
-            }
-            y += NODE_HEIGHT + ROW_GAP;
-        }
-        let height = (y - ROW_GAP - MARGIN) + GROUP_PADDING;
-        groups.push(Rect {
-            x,
-            y: MARGIN,
-            width,
-            height,
-        });
-        bottom = bottom.max(MARGIN + height);
-        x += width + GROUP_GAP;
+        let inner_right = if section.groups.is_empty() {
+            x
+        } else {
+            x - GROUP_GAP
+        };
+        let rect = Rect {
+            x: MARGIN,
+            y,
+            width: inner_right + inset_x - MARGIN,
+            height: bottom + inset_bottom - y,
+        };
+        right = right.max(rect.right());
+        y = rect.bottom() + SECTION_GAP;
+        out_sections.push(rect);
     }
-    // The missing targets, in a column.
-    let mut y = top;
-    let mut right = x - GROUP_GAP;
-    for (index, node) in graph.nodes.iter().enumerate() {
-        if node.object.is_some() {
-            continue;
-        }
-        nodes[index].x = x;
-        nodes[index].y = y;
-        y += NODE_HEIGHT + ROW_GAP;
-        bottom = bottom.max(y - ROW_GAP);
-        right = x + NODE_WIDTH;
-    }
+    let bottom = out_sections.last().map_or(MARGIN, Rect::bottom);
     Layout {
         nodes,
         groups,
-        size: ((right + MARGIN).max(0.0), bottom + MARGIN),
+        sections: out_sections,
+        framed,
+        size: (right + MARGIN, bottom + MARGIN),
+    }
+}
+
+/// Lays out `group` with its top left corner at `(x, y)`: places its nodes
+/// in `nodes` and gives its box.
+fn layout_group(
+    graph: &ReferenceGraph,
+    group: &FrameGroup,
+    x: f32,
+    y: f32,
+    nodes: &mut [Rect],
+) -> Rect {
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); 4];
+    for &node in &group.nodes {
+        rows[rank(&graph.nodes[node].kind)].push(node);
+    }
+    rows.retain(|row| !row.is_empty());
+    let row_width =
+        |count: usize| count as f32 * NODE_WIDTH + count.saturating_sub(1) as f32 * NODE_GAP;
+    let inner = rows
+        .iter()
+        .map(|row| row_width(row.len()))
+        .fold(NODE_WIDTH, f32::max);
+    let top = y + GROUP_PADDING + GROUP_LABEL;
+    let row_top = |row: usize| top + row as f32 * (NODE_HEIGHT + ROW_GAP);
+    let mut row_of = vec![usize::MAX; graph.nodes.len()];
+    for (index, row) in rows.iter().enumerate() {
+        let mut node_x = x + GROUP_PADDING + (inner - row_width(row.len())) / 2.0;
+        for &node in row {
+            nodes[node].x = node_x;
+            nodes[node].y = row_top(index);
+            row_of[node] = index;
+            node_x += NODE_WIDTH + NODE_GAP;
+        }
+    }
+    let mut content_bottom = row_top(rows.len()) - ROW_GAP;
+    let mut width = inner + 2.0 * GROUP_PADDING;
+
+    // The missing targets: by the row of what references them, then in
+    // node order, each level with that row or under the one above.
+    if !group.missing.is_empty() {
+        let source_row = |missing: usize| {
+            graph
+                .edges
+                .iter()
+                .filter(|edge| edge.to == missing)
+                .map(|edge| row_of[edge.from])
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        let mut missing: Vec<(usize, usize)> = group
+            .missing
+            .iter()
+            .map(|&node| (source_row(node), node))
+            .collect();
+        missing.sort_unstable();
+        let column_x = x + GROUP_PADDING + inner + NODE_GAP;
+        let mut next = top;
+        for (row, node) in missing {
+            let wanted = if row == usize::MAX { top } else { row_top(row) };
+            let node_y = wanted.max(next);
+            nodes[node].x = column_x;
+            nodes[node].y = node_y;
+            next = node_y + NODE_HEIGHT + ROW_GAP;
+        }
+        content_bottom = content_bottom.max(next - ROW_GAP);
+        width += NODE_GAP + NODE_WIDTH;
+    }
+    Rect {
+        x,
+        y,
+        width,
+        height: content_bottom + GROUP_PADDING - y,
     }
 }
 
@@ -487,6 +701,7 @@ pub fn selected_node(graph: &ReferenceGraph, selection: &Selection) -> Option<us
 /// what each box selects.
 pub struct ReferenceGraphState {
     graph: ReferenceGraph,
+    sections: Rc<VecModel<GraphSectionBox>>,
     groups: Rc<VecModel<GraphGroupBox>>,
     nodes: Rc<VecModel<GraphNodeBox>>,
     arrows: Rc<VecModel<GraphArrow>>,
@@ -501,6 +716,7 @@ impl Default for ReferenceGraphState {
     fn default() -> Self {
         ReferenceGraphState {
             graph: ReferenceGraph::default(),
+            sections: Rc::new(VecModel::default()),
             groups: Rc::new(VecModel::default()),
             nodes: Rc::new(VecModel::default()),
             arrows: Rc::new(VecModel::default()),
@@ -540,8 +756,14 @@ impl ReferenceGraphState {
         Self::default()
     }
 
-    /// The group boxes, for the window. The same model for the life of the
-    /// state, as are [`Self::nodes`] and [`Self::arrows`].
+    /// The patients' section boxes, for the window: none with one patient.
+    /// The same model for the life of the state, as are [`Self::groups`],
+    /// [`Self::nodes`] and [`Self::arrows`].
+    pub fn sections(&self) -> ModelRc<GraphSectionBox> {
+        ModelRc::from(self.sections.clone())
+    }
+
+    /// The group boxes, for the window.
     pub fn groups(&self) -> ModelRc<GraphGroupBox> {
         ModelRc::from(self.groups.clone())
     }
@@ -576,8 +798,8 @@ impl ReferenceGraphState {
         self.size
     }
 
-    /// Builds the graph of `workspace` again, naming series from `tree`,
-    /// lays it out and draws the node of `selection` selected.
+    /// Builds the graph of `workspace` again, naming series and patients
+    /// from `tree`, lays it out and draws the node of `selection` selected.
     pub fn refresh(&mut self, workspace: &Workspace, tree: &PatientTree, selection: &Selection) {
         self.graph = ReferenceGraph::build(workspace);
         let graph = &self.graph;
@@ -585,8 +807,43 @@ impl ReferenceGraphState {
             .map(|index| node_texts(graph, index, tree))
             .collect();
         let titles: Vec<String> = texts.iter().map(|t| t.title.clone()).collect();
-        let layout = layout(graph);
+        let sections = sections(graph, tree);
+        let counts: Vec<usize> = sections
+            .iter()
+            .map(|section| graph.broken_count_of(&section.patient))
+            .collect();
+        let layout = layout(graph, &sections);
         let selected = selected_node(graph, selection);
+
+        let boxes: Vec<GraphSectionBox> = if layout.framed {
+            sections
+                .iter()
+                .zip(&layout.sections)
+                .zip(&counts)
+                .map(|((section, rect), &count)| {
+                    let count = section_count_text(count);
+                    let name = patient_name(section);
+                    GraphSectionBox {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        label: section.label.clone().into(),
+                        id: section.right.clone().into(),
+                        accessible: if count.is_empty() {
+                            name
+                        } else {
+                            format!("{name}, {count}")
+                        }
+                        .into(),
+                        count: count.into(),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.sections.set_vec(boxes);
 
         self.groups.set_vec(
             graph
@@ -612,8 +869,7 @@ impl ReferenceGraphState {
         );
         self.arrows.set_vec(
             graph
-                .edges
-                .iter()
+                .edges_within_patients()
                 .map(|edge| {
                     let (line, head) = arrow(
                         &layout.nodes[edge.from],
@@ -653,7 +909,7 @@ impl ReferenceGraphState {
                 .collect::<Vec<_>>(),
         );
         self.header = header_count_text(graph.broken_count());
-        self.footer = footer_text(&graph.groups, &titles);
+        self.footer = footer_text(&graph.groups, &sections, &counts, &titles);
         self.size = layout.size;
     }
 
@@ -685,7 +941,7 @@ impl ReferenceGraphState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sigiledit_model::{Edge, MissingTarget, PatientKey, SeriesKey};
+    use sigiledit_model::{Edge, MissingTarget, SeriesKey};
 
     fn key(series: &str) -> SeriesKey {
         SeriesKey {
@@ -707,8 +963,24 @@ mod tests {
             detail: "detail".to_owned(),
             registered: Vec::new(),
             frame_of_reference: frame.map(str::to_owned),
+            patient: PatientKey::NoPatientId,
             broken: false,
         }
+    }
+
+    fn group(uid: Option<&str>, nodes: Vec<usize>, missing: Vec<usize>) -> FrameGroup {
+        FrameGroup {
+            patient: PatientKey::NoPatientId,
+            uid: uid.map(str::to_owned),
+            nodes,
+            missing,
+        }
+    }
+
+    /// `graph` laid out with the sections it has and no patient tree: one
+    /// for a graph of one patient.
+    fn laid_out(graph: &ReferenceGraph) -> Layout {
+        layout(graph, &sections(graph, &PatientTree::default()))
     }
 
     fn series(uid: &str, frame: &str) -> GraphNode {
@@ -778,18 +1050,9 @@ mod tests {
                 },
             ],
             groups: vec![
-                FrameGroup {
-                    uid: Some("2.25.1111111111111".to_owned()),
-                    nodes: vec![0, 1, 3, 4],
-                },
-                FrameGroup {
-                    uid: Some("2.25.2222".to_owned()),
-                    nodes: vec![5],
-                },
-                FrameGroup {
-                    uid: None,
-                    nodes: vec![2],
-                },
+                group(Some("2.25.1111111111111"), vec![0, 1, 3, 4], Vec::new()),
+                group(Some("2.25.2222"), vec![5], Vec::new()),
+                group(None, vec![2], vec![6]),
             ],
             broken: vec![sigiledit_model::BrokenObject {
                 object: ObjectId::File(sigiledit_model::FileId(11)),
@@ -862,28 +1125,23 @@ mod tests {
         let titles: Vec<String> = ["CT-Sim", "RTSTRUCT", "RTPLAN", "RTDOSE"]
             .map(str::to_owned)
             .to_vec();
-        let group = |uid: Option<&str>, nodes: Vec<usize>| FrameGroup {
-            uid: uid.map(str::to_owned),
-            nodes,
-        };
+        let group = |uid: Option<&str>, nodes: Vec<usize>| group(uid, nodes, Vec::new());
+        let footer = |groups: &[FrameGroup]| footer_text(groups, &[], &[], &titles);
         assert_eq!(
-            footer_text(
-                &[
-                    group(Some("2.25.661012345678941"), vec![3, 2, 1, 0]),
-                    group(Some("1.2"), vec![0]),
-                    group(None, vec![1]),
-                ],
-                &titles
-            ),
+            footer(&[
+                group(Some("2.25.661012345678941"), vec![3, 2, 1, 0]),
+                group(Some("1.2"), vec![0]),
+                group(None, vec![1]),
+            ]),
             "RTDOSE, RTPLAN, RTSTRUCT and CT-Sim share Frame of Reference 2.25.6610…41. \
              CT-Sim has Frame of Reference 1.2. \
              Click a box to select it in the patient tree."
         );
         assert_eq!(
-            footer_text(&[group(Some("1.2"), vec![0, 1])], &titles),
+            footer(&[group(Some("1.2"), vec![0, 1])]),
             "CT-Sim and RTSTRUCT share Frame of Reference 1.2. Click a box to select it in the patient tree."
         );
-        assert_eq!(footer_text(&[group(None, vec![0])], &titles), HINT);
+        assert_eq!(footer(&[group(None, vec![0])]), HINT);
         assert_eq!(group_label(None), "(no Frame of Reference)");
         assert_eq!(group_label(Some("1.2")), "Frame of Reference 1.2");
     }
@@ -891,7 +1149,7 @@ mod tests {
     #[test]
     fn boxes_do_not_overlap_and_each_group_holds_its_nodes() {
         let graph = graph();
-        let layout = layout(&graph);
+        let layout = laid_out(&graph);
         for (i, a) in layout.nodes.iter().enumerate() {
             for b in &layout.nodes[i + 1..] {
                 assert!(!a.overlaps(b), "{a:?} and {b:?}");
@@ -903,7 +1161,7 @@ mod tests {
             }
         }
         for (group, rect) in graph.groups.iter().zip(&layout.groups) {
-            for &node in &group.nodes {
+            for &node in group.nodes.iter().chain(&group.missing) {
                 assert!(rect.contains(&layout.nodes[node]), "node {node}");
                 // Below the label.
                 assert!(layout.nodes[node].y >= rect.y + GROUP_LABEL);
@@ -913,9 +1171,15 @@ mod tests {
         // the CT.
         let y = |i: usize| layout.nodes[i].y;
         assert!(y(3) < y(1) && y(1) == y(4) && y(4) < y(0));
-        // The missing target is right of every group.
+        // The missing target is in its source's group, right of the plan
+        // that references it, level with it.
         let missing = layout.nodes[6];
-        assert!(layout.groups.iter().all(|g| g.x + g.width < missing.x));
+        assert!(layout.groups[2].contains(&missing));
+        assert!(missing.x > layout.nodes[2].x + NODE_WIDTH);
+        assert_eq!(missing.y, layout.nodes[2].y);
+        // One patient: no section is drawn.
+        assert!(!layout.framed);
+        assert_eq!(layout.sections.len(), 1);
         // Everything fits the graph's size.
         let all = Rect {
             x: 0.0,
@@ -934,8 +1198,9 @@ mod tests {
 
     #[test]
     fn an_empty_graph_has_no_size_to_speak_of() {
-        let layout = layout(&ReferenceGraph::default());
+        let layout = laid_out(&ReferenceGraph::default());
         assert!(layout.nodes.is_empty() && layout.groups.is_empty());
+        assert!(layout.sections.is_empty());
         assert!(layout.size.0 <= 2.0 * MARGIN && layout.size.1 <= 2.0 * MARGIN);
     }
 
@@ -1085,5 +1350,368 @@ mod tests {
             "PLAN · selected"
         );
         assert_eq!(shown_line("PLAN", GraphNodeState::Broken), "PLAN");
+    }
+
+    /// The layout before sections (bug 1058): every group left to right,
+    /// and every missing target in one column right of the last group.
+    fn layout_before_sections(graph: &ReferenceGraph) -> Layout {
+        let mut nodes = vec![
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: NODE_WIDTH,
+                height: NODE_HEIGHT,
+            };
+            graph.nodes.len()
+        ];
+        let mut groups = Vec::new();
+        let mut x = MARGIN;
+        let mut bottom = MARGIN;
+        let top = MARGIN + GROUP_PADDING + GROUP_LABEL;
+        for group in &graph.groups {
+            let mut rows: Vec<Vec<usize>> = vec![Vec::new(); 4];
+            for &node in &group.nodes {
+                rows[rank(&graph.nodes[node].kind)].push(node);
+            }
+            rows.retain(|row| !row.is_empty());
+            let row_width = |count: usize| {
+                count as f32 * NODE_WIDTH + count.saturating_sub(1) as f32 * NODE_GAP
+            };
+            let inner = rows
+                .iter()
+                .map(|row| row_width(row.len()))
+                .fold(NODE_WIDTH, f32::max);
+            let width = inner + 2.0 * GROUP_PADDING;
+            let mut y = top;
+            for row in &rows {
+                let mut node_x = x + GROUP_PADDING + (inner - row_width(row.len())) / 2.0;
+                for &node in row {
+                    nodes[node].x = node_x;
+                    nodes[node].y = y;
+                    node_x += NODE_WIDTH + NODE_GAP;
+                }
+                y += NODE_HEIGHT + ROW_GAP;
+            }
+            let height = (y - ROW_GAP - MARGIN) + GROUP_PADDING;
+            groups.push(Rect {
+                x,
+                y: MARGIN,
+                width,
+                height,
+            });
+            bottom = bottom.max(MARGIN + height);
+            x += width + GROUP_GAP;
+        }
+        Layout {
+            nodes,
+            groups,
+            sections: Vec::new(),
+            framed: false,
+            size: (x - GROUP_GAP + MARGIN, bottom + MARGIN),
+        }
+    }
+
+    // Bug 1058: with one patient the graph is laid out as before sections,
+    // with no section drawn; only the missing targets move, into the group
+    // of what references it, which widens by their column.
+    #[test]
+    fn one_patient_is_laid_out_as_before_but_for_the_missing_targets() {
+        let graph = graph();
+        let before = layout_before_sections(&graph);
+        let now = laid_out(&graph);
+        assert!(!now.framed);
+        for node in 0..6 {
+            assert_eq!(now.nodes[node], before.nodes[node], "node {node}");
+        }
+        assert_eq!(now.groups[..2], before.groups[..2]);
+        assert_eq!(
+            now.groups[2],
+            Rect {
+                width: before.groups[2].width + NODE_GAP + NODE_WIDTH,
+                ..before.groups[2]
+            }
+        );
+        // Without a missing target, nothing moves at all.
+        let mut whole = graph;
+        whole.nodes.truncate(6);
+        whole.edges.retain(|edge| edge.to < 6);
+        whole.groups[2].missing.clear();
+        let before = layout_before_sections(&whole);
+        let now = laid_out(&whole);
+        assert_eq!(
+            (now.nodes, now.groups, now.size),
+            (before.nodes, before.groups, before.size)
+        );
+    }
+
+    // Bug 1058: several missing targets of one group stack in its column,
+    // each beside the row of what references it when that place is free.
+    #[test]
+    fn a_groups_missing_targets_stack_beside_their_sources() {
+        let mut graph = graph();
+        // The CT (row 3) and the dose (row 0) each miss one more target.
+        graph
+            .nodes
+            .push(missing("2.25.7", None, TargetKind::SopInstance));
+        graph
+            .nodes
+            .push(missing("2.25.8", None, TargetKind::SopInstance));
+        graph
+            .nodes
+            .push(missing("2.25.9", None, TargetKind::SopInstance));
+        graph.groups[0].missing = vec![7, 8, 9];
+        for (from, to) in [(0, 7), (3, 8), (3, 9)] {
+            graph.edges.push(Edge {
+                from,
+                to,
+                broken: true,
+            });
+        }
+        let layout = laid_out(&graph);
+        let group = layout.groups[0];
+        let column = layout.nodes[8].x;
+        for node in [7, 8, 9] {
+            let rect = layout.nodes[node];
+            assert!(group.contains(&rect), "node {node}");
+            assert_eq!(rect.x, column);
+            for other in graph.groups[0].nodes.iter() {
+                assert!(rect.x > layout.nodes[*other].x + NODE_WIDTH);
+            }
+        }
+        // The dose's beside the dose; the CT's beside the CT, and under it.
+        assert_eq!(layout.nodes[8].y, layout.nodes[3].y);
+        assert_eq!(layout.nodes[9].y, layout.nodes[3].y + NODE_HEIGHT + ROW_GAP);
+        assert_eq!(layout.nodes[7].y, layout.nodes[0].y);
+        for (i, a) in layout.nodes.iter().enumerate() {
+            for b in &layout.nodes[i + 1..] {
+                assert!(!a.overlaps(b), "{a:?} and {b:?}");
+            }
+        }
+        // The group below the last missing target and before the next group.
+        assert!(layout.groups[1].x > group.x + group.width);
+    }
+
+    fn patient_key(id: &str) -> PatientKey {
+        PatientKey::from_parts(id.to_owned(), String::new())
+    }
+
+    fn of(patient: &PatientKey, mut node: GraphNode) -> GraphNode {
+        node.patient = patient.clone();
+        node
+    }
+
+    /// Two patients whose files share Frame of Reference 9.9: A's CT and
+    /// structure set, and its plan with none, which misses a structure set;
+    /// B's CT and REG, which misses the same UID and also points at A's
+    /// structure set.
+    fn two_patients() -> ReferenceGraph {
+        let (a, b) = (patient_key("A"), patient_key("B"));
+        let file = |n| Some(ObjectId::File(sigiledit_model::FileId(n)));
+        let mut plan = node(NodeKind::Plan, file(11), None);
+        plan.broken = true;
+        let mut reg = node(NodeKind::Registration, file(20), Some("9.9"));
+        reg.broken = true;
+        let mut missing_of_b = missing("2.25.5", Some(RTSTRUCT_CLASS), TargetKind::SopInstance);
+        missing_of_b.frame_of_reference = Some("9.9".to_owned());
+        let nodes = vec![
+            of(&a, series("1.1", "9.9")),
+            of(&a, node(NodeKind::StructureSet, file(10), Some("9.9"))),
+            of(&a, plan),
+            of(&b, series("1.22", "9.9")),
+            of(&b, reg),
+            of(
+                &a,
+                missing("2.25.5", Some(RTSTRUCT_CLASS), TargetKind::SopInstance),
+            ),
+            of(&b, missing_of_b),
+        ];
+        let edge = |from, to, broken| Edge { from, to, broken };
+        let target = MissingTarget {
+            kind: TargetKind::SopInstance,
+            uid: "2.25.5".to_owned(),
+            class: None,
+        };
+        ReferenceGraph {
+            nodes,
+            edges: vec![
+                edge(1, 0, false),
+                edge(2, 5, true),
+                edge(4, 6, true),
+                edge(4, 1, false),
+            ],
+            groups: vec![
+                FrameGroup {
+                    patient: a.clone(),
+                    ..group(Some("9.9"), vec![0, 1], Vec::new())
+                },
+                FrameGroup {
+                    patient: a.clone(),
+                    ..group(None, vec![2], vec![5])
+                },
+                FrameGroup {
+                    patient: b.clone(),
+                    ..group(Some("9.9"), vec![3, 4], vec![6])
+                },
+            ],
+            broken: vec![
+                sigiledit_model::BrokenObject {
+                    object: ObjectId::File(sigiledit_model::FileId(11)),
+                    missing: vec![target.clone()],
+                },
+                sigiledit_model::BrokenObject {
+                    object: ObjectId::File(sigiledit_model::FileId(20)),
+                    missing: vec![target],
+                },
+            ],
+        }
+    }
+
+    const RTSTRUCT_CLASS: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+
+    /// A patient tree of `patients`, each `(id, name)`, with nothing in it.
+    fn tree_of(patients: &[(&str, &str)]) -> PatientTree {
+        PatientTree {
+            patients: patients
+                .iter()
+                .map(|&(id, name)| sigiledit_model::tree::PatientNode {
+                    key: patient_key(id),
+                    label: name.to_owned(),
+                    right: id.to_owned(),
+                    studies: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    // Bug 1058: one section per patient with a node, in the patient tree's
+    // order; a patient the tree does not have comes last, named by its ID,
+    // and a patient with no node has none.
+    #[test]
+    fn sections_follow_the_patient_tree() {
+        let graph = two_patients();
+        let tree = tree_of(&[("C", "NOBODY^C"), ("B", "SECOND^B"), ("A", "FIRST^A")]);
+        let sections = sections(&graph, &tree);
+        let shown: Vec<_> = sections
+            .iter()
+            .map(|s| (s.label.as_str(), s.right.as_str(), s.groups.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("SECOND^B", "B", vec![2]), ("FIRST^A", "A", vec![0, 1])]
+        );
+        let sections = super::sections(&graph, &tree_of(&[("B", "SECOND^B")]));
+        let shown: Vec<_> = sections
+            .iter()
+            .map(|s| (s.label.as_str(), s.right.as_str(), s.groups.clone()))
+            .collect();
+        assert_eq!(shown, [("SECOND^B", "B", vec![2]), ("A", "", vec![0, 1])]);
+        assert_eq!(patient_name(&sections[0]), "SECOND^B (B)");
+        assert_eq!(patient_name(&sections[1]), "A");
+    }
+
+    // Bug 1058: two patients never share a section: each node lies inside
+    // its own patient's section only, a missing target inside the group of
+    // what references it, the sections do not overlap, and no drawn arrow
+    // runs from one section to another.
+    #[test]
+    fn two_patients_are_laid_out_in_sections_of_their_own() {
+        let graph = two_patients();
+        let sections = sections(&graph, &tree_of(&[("A", "FIRST^A"), ("B", "SECOND^B")]));
+        let layout = layout(&graph, &sections);
+        assert!(layout.framed);
+        assert_eq!(layout.sections.len(), 2);
+        let (first, second) = (layout.sections[0], layout.sections[1]);
+        assert!(!first.overlaps(&second));
+        assert!(first.bottom() + SECTION_GAP <= second.y, "stacked");
+        let section_of = |node: usize| {
+            sections
+                .iter()
+                .position(|s| s.patient == graph.nodes[node].patient)
+                .unwrap()
+        };
+        for (node, rect) in layout.nodes.iter().enumerate() {
+            let own = section_of(node);
+            for (index, section) in layout.sections.iter().enumerate() {
+                assert_eq!(
+                    section.contains(rect),
+                    index == own,
+                    "node {node} in section {index}"
+                );
+            }
+        }
+        for (index, section) in sections.iter().enumerate() {
+            for &group in &section.groups {
+                let rect = layout.groups[group];
+                assert!(layout.sections[index].contains(&rect), "group {group}");
+                // Under the section's header band.
+                assert!(rect.y >= layout.sections[index].y + SECTION_LABEL);
+                for &missing in &graph.groups[group].missing {
+                    assert!(rect.contains(&layout.nodes[missing]), "node {missing}");
+                }
+            }
+        }
+        // The drawn arrows stay in their section; the REG's arrow to A's
+        // structure set is not drawn.
+        let drawn: Vec<_> = graph.edges_within_patients().copied().collect();
+        assert_eq!(drawn.len(), 3);
+        assert!(!drawn.iter().any(|e| (e.from, e.to) == (4, 1)));
+        for edge in &drawn {
+            assert_eq!(section_of(edge.from), section_of(edge.to), "{edge:?}");
+        }
+        let all = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: layout.size.0,
+            height: layout.size.1,
+        };
+        assert!(layout.sections.iter().all(|r| all.contains(r)));
+    }
+
+    // Bug 1058: with two patients the footer has a line per patient, named
+    // as its section is, with its own broken references; the header band's
+    // count is the patient's own.
+    #[test]
+    fn the_footer_and_counts_are_per_patient() {
+        let graph = two_patients();
+        let tree = tree_of(&[("A", "FIRST^A"), ("B", "SECOND^B")]);
+        let sections = sections(&graph, &tree);
+        let counts: Vec<usize> = sections
+            .iter()
+            .map(|s| graph.broken_count_of(&s.patient))
+            .collect();
+        assert_eq!(counts, [1, 1]);
+        let titles: Vec<String> = (0..graph.nodes.len())
+            .map(|i| node_texts(&graph, i, &tree).title)
+            .collect();
+        assert_eq!(
+            footer_text(&graph.groups, &sections, &counts, &titles),
+            "FIRST^A (A): CT and RTSTRUCT share Frame of Reference 9.9. 1 broken reference.\n\
+             SECOND^B (B): CT and REG share Frame of Reference 9.9. 1 broken reference.\n\
+             Click a box to select it in the patient tree."
+        );
+        // A patient without a Frame of Reference, and with nothing broken.
+        let only_plan = Section {
+            groups: vec![1],
+            ..sections[0].clone()
+        };
+        assert_eq!(
+            footer_text(
+                &graph.groups,
+                &[only_plan, sections[1].clone()],
+                &[0, 0],
+                &titles
+            ),
+            "FIRST^A (A): No Frame of Reference.\n\
+             SECOND^B (B): CT and REG share Frame of Reference 9.9.\n\
+             Click a box to select it in the patient tree."
+        );
+        // One patient reads as before sections.
+        assert_eq!(
+            footer_text(&graph.groups[..1], &sections[..1], &counts[..1], &titles),
+            "CT and RTSTRUCT share Frame of Reference 9.9. Click a box to select it in the patient tree."
+        );
+        assert_eq!(section_count_text(0), "");
+        assert_eq!(section_count_text(1), "1 broken reference");
+        assert_eq!(section_count_text(3), "3 broken references");
     }
 }

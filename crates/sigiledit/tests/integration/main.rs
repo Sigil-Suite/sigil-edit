@@ -29,6 +29,10 @@ mod dose_views;
 // does not start.
 #[cfg(not(target_arch = "wasm32"))]
 mod drr_background;
+// Bug 1057's MR layout in the 3D view, on the desktop's software adapter,
+// which the web build does not start.
+#[cfg(not(target_arch = "wasm32"))]
+mod flair_3d;
 mod frame_check;
 // The Windows build's note of whether a GPU offers Direct3D 12 (story 892).
 #[cfg(windows)]

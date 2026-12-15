@@ -103,7 +103,7 @@
 //!   SOP Instance and Series references of the bundled reference map
 //!   followed to the open files they point at or found broken, the
 //!   objects with a broken reference, and the reference graph grouped by
-//!   Frame of Reference; and the scan of every reference to one UID, of
+//!   patient and Frame of Reference; and the scan of every reference to one UID, of
 //!   all four kinds, with the edits that follow a UID change to them
 //!   (6.4). Read only, pending edits included.
 //! - [`regenerate`]: regenerating the Study, Series, SOP Instance and

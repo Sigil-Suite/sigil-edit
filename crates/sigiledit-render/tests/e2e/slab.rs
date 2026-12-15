@@ -161,3 +161,96 @@ fn a_pet_range_value_is_exact_and_a_gap_is_not_interpolated_across() {
     assert_eq!(value, 0.0, "plane 0's value at voxel (0, 0)");
     check(&renderer, &volume, &min, "MinIP over a gap");
 }
+
+/// A volume of the layout of bug 1057's MR: 192 columns (not square) by
+/// 256 rows by 60 planes, its values from 0 to 1945, a head in air.
+fn flair_layout() -> VolumeData {
+    let size = [192u32, 256, 60];
+    let unit = |at: u32, count: u32| {
+        (f64::from(at) - f64::from(count - 1) / 2.0) / (f64::from(count) * 0.4)
+    };
+    let mut values = Vec::with_capacity(size.iter().product::<u32>() as usize);
+    for plane in 0..size[2] {
+        for row in 0..size[1] {
+            for column in 0..size[0] {
+                let (x, y, z) = (
+                    unit(column, size[0]),
+                    unit(row, size[1]),
+                    unit(plane, size[2]),
+                );
+                let r = x * x + y * y + z * z;
+                values.push(if r >= 1.0 {
+                    0.0
+                } else {
+                    (1945.0 - 1545.0 * r) as f32
+                });
+            }
+        }
+    }
+    VolumeData { size, values }
+}
+
+// Bug 1057: a volume of the MR's layout, 192 × 256 × 60, uploads and draws
+// its MIP, MinIP and Average through all its planes (Full) and through a
+// slab of them, straight down the planes and at an angle, as the CPU
+// works them out, with every pixel over the volume drawn.
+#[test]
+#[ignore = "e2e"]
+fn a_volume_of_the_flair_mrs_layout_draws_its_slabs() {
+    let Some(renderer) = renderer() else {
+        return;
+    };
+    let volume = flair_layout();
+    // 40 × 32 pixels over the 192 × 256 voxels; 3 mm between planes, so a
+    // third of a plane a millimetre, sampled every 0.9375 mm.
+    let full = |projection| SlabParams {
+        base: [-0.5, -0.5, 0.0],
+        across: [4.8, 0.0, 0.0],
+        down: [0.0, 8.0, 0.0],
+        along: [0.0, 0.0, 1.0 / 3.0],
+        near: -1.5,
+        step: 0.9375,
+        count: 192,
+        projection,
+        window: WindowLevel {
+            center: 554.0,
+            width: 1187.0,
+        },
+        colormap: Colormap::Gray,
+        invert: false,
+    };
+    for projection in [Projection::Mip, Projection::MinIp, Projection::Average] {
+        check(
+            &renderer,
+            &volume,
+            &full(projection),
+            &format!("{projection:?} Full"),
+        );
+        // A 20 mm slab through the middle.
+        let slab = SlabParams {
+            near: 80.0,
+            count: 22,
+            ..full(projection)
+        };
+        check(&renderer, &volume, &slab, &format!("{projection:?} 20 mm"));
+        // At an angle, as a turned camera sees it.
+        let turned = SlabParams {
+            along: [0.4, 0.2, 0.25],
+            near: 0.0,
+            count: 120,
+            ..full(projection)
+        };
+        check(
+            &renderer,
+            &volume,
+            &turned,
+            &format!("{projection:?} at an angle"),
+        );
+    }
+    // Every ray of the Full MIP meets the volume: the image is opaque.
+    let texture = renderer.upload_volume(&volume).expect("uploaded");
+    let image = renderer
+        .render_slab(&texture, &full(Projection::Mip), 40, 32)
+        .expect("rendered");
+    assert!(image.pixels.chunks(4).all(|pixel| pixel[3] == 255));
+}

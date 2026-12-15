@@ -24,6 +24,9 @@
 #   ci/macos/make-dmg.sh <app> <out-dir>
 
 set -euo pipefail
+# A command that fails is named: a quiet one (hdiutil -quiet) otherwise ends
+# the script with no message (run 20261214.10).
+trap 'echo "##[error]make-dmg.sh line $LINENO: $BASH_COMMAND failed" >&2' ERR
 
 if [[ $# -ne 2 ]]; then
   echo "usage: $0 <app> <out-dir>" >&2
@@ -98,7 +101,20 @@ SetFile -a C "$mount"
 chflags hidden "$mount/.background" "$mount/.VolumeIcon.icns" "$mount/.DS_Store"
 # Anything macOS wrote while the volume was mounted.
 rm -rf "$mount/.fseventsd" "$mount/.Trashes"
-hdiutil detach "$mount" -quiet || hdiutil detach "$mount" -force -quiet
+# Detaching can meet "Resource busy" too: tried as the calls above are,
+# forced on the later tries.
+detach_retry() {
+  local try
+  for try in 1 2 3; do
+    if hdiutil detach "$mount" -quiet || hdiutil detach "$mount" -force -quiet; then
+      return 0
+    fi
+    echo "hdiutil detach failed (try $try of 4); trying again in $((try * 10)) s" >&2
+    sleep $((try * 10))
+  done
+  hdiutil detach "$mount" -force
+}
+detach_retry
 attached=false
 
 hdiutil_retry convert "$rw" -ov -format UDZO -o "$dmg" > /dev/null

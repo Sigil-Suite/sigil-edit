@@ -1213,12 +1213,13 @@ impl Session {
         }
     }
 
-    /// Connects View › Reference Graph and its boxes, and Tools › Check
+    /// Connects the reference graph's tab and its boxes, and Tools › Check
     /// References…: one model each for the window's life, refilled.
     fn connect_references(&self) {
         let window = &self.window;
         {
             let graph = self.inner.reference_graph.borrow();
+            window.set_graph_sections(graph.sections());
             window.set_graph_groups(graph.groups());
             window.set_graph_nodes(graph.nodes());
             window.set_graph_arrows(graph.arrows());
@@ -1232,7 +1233,7 @@ impl Session {
         );
         window.set_check_rows(self.inner.check_references.borrow().model());
         let inner = self.inner.clone();
-        window.on_open_reference_graph(move || inner.open_reference_graph());
+        window.on_show_reference_graph(move || inner.show_reference_graph());
         let inner = self.inner.clone();
         window.on_graph_node_clicked(move |index| {
             if let Ok(index) = usize::try_from(index) {
@@ -6522,15 +6523,14 @@ impl Inner {
         }
     }
 
-    /// View › Reference Graph: shows the Tags view with the reference graph
-    /// in the tag panel's place, as its own tab, built from the files as
-    /// they are now.
-    fn open_reference_graph(&self) {
+    /// The reference graph's tab, View › Reference Graph or Ctrl+5: shows
+    /// the Tags view with the reference graph in the tag panel's place,
+    /// built from the files as they are now.
+    fn show_reference_graph(&self) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
         window.set_main_view(MainView::Tags);
-        window.set_graph_open(true);
         window.set_graph_active(true);
         self.sync_reference_graph();
     }
@@ -7260,14 +7260,15 @@ impl Inner {
     }
 
     /// Builds the reference graph again from the files as they are now,
-    /// pending edits included, while its tab is open, and says whether any
-    /// file is open, for the items that need one.
+    /// pending edits included, while its tab is the one chosen, and says
+    /// whether any file is open, for the items that need one. Choosing the
+    /// tab builds it again ([`Self::show_reference_graph`]).
     fn sync_reference_graph(&self) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
         window.set_has_files(!self.workspace.borrow().files().is_empty());
-        if !window.get_graph_open() {
+        if !window.get_graph_active() {
             return;
         }
         let mut state = self.reference_graph.borrow_mut();
@@ -13974,41 +13975,54 @@ mod tests {
             .any(|e| e.accessible_role() == Some(role))
     }
 
-    // @req-5.4: View › Reference Graph needs open files; it shows the graph
-    // as a tab in the tag panel's place, with its header, boxes, arrows and
-    // footer, and the tab's × closes it.
+    // @req-5.4 (bug 1058): the reference graph is always the fifth tab,
+    // after Compliance, with no ×; choosing it shows the graph in the tag
+    // panel's place, with its header, boxes, arrows and footer, built from
+    // the files open then.
     #[test]
-    fn the_reference_graph_opens_as_a_tab_in_place_of_the_tag_panel() {
+    fn the_reference_graph_is_always_the_fifth_tab_in_place_of_the_tag_panel() {
         use i_slint_core::items::AccessibleRole;
         let dir = SessionDir::new("graph-opens");
         let session = open_session(Rc::default());
         let window = session.window();
         assert!(!window.get_has_files());
+        let tabs = |window: &AppWindow| -> Vec<String> {
+            let mut tabs: Vec<_> =
+                i_slint_backend_testing::ElementHandle::find_by_element_type_name(
+                    window, "ViewTab",
+                )
+                .filter(|tab| tab.accessible_role() == Some(AccessibleRole::Tab))
+                .collect();
+            tabs.sort_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x));
+            tabs.iter()
+                .map(|tab| tab.accessible_label().unwrap_or_default().to_string())
+                .collect()
+        };
+        let five = [
+            "Tag tree",
+            "Graphics",
+            "Beam's-eye view",
+            "Compliance",
+            "Reference graph",
+        ];
+        assert_eq!(tabs(window), five, "with nothing open");
         session.open_paths(vec![dir.path("patient")]);
         assert!(window.get_has_files());
-        assert!(shown_with_role(window, "Tag tree", AccessibleRole::Tab));
-        assert!(!shown_with_role(
-            window,
-            "Reference graph",
-            AccessibleRole::Tab
-        ));
+        assert_eq!(tabs(window), five);
+        assert!(!exists(window, "Close reference graph"));
 
         window.set_main_view(MainView::Find);
-        window.invoke_open_reference_graph();
+        window.invoke_show_reference_graph();
         slint::platform::update_timers_and_animations();
         assert_eq!(window.get_main_view(), MainView::Tags);
-        assert!(window.get_graph_open() && window.get_graph_active());
-        assert!(shown_with_role(
-            window,
-            "Reference graph",
-            AccessibleRole::Tab
-        ));
+        assert!(window.get_graph_active());
+        assert_eq!(tabs(window), five);
         assert!(shown_with_role(
             window,
             "Reference graph",
             AccessibleRole::Groupbox
         ));
-        assert!(exists(window, "Close reference graph"));
+        assert!(!exists(window, "Close reference graph"));
         assert!(!exists(window, "Tag panel"));
         assert!(exists(window, "Patient panel") && exists(window, "Inspector"));
         assert!(exists(
@@ -14085,24 +14099,167 @@ mod tests {
         assert!(exists(window, &footer));
         assert!(window.get_graph_width() > 0.0 && window.get_graph_height() > 0.0);
 
+        // One patient: no section is drawn.
+        assert_eq!(window.get_graph_sections().row_count(), 0);
+
         // The *Tag tree* tab shows the tag panel again, the graph's tab
-        // stays; the tab's × closes the graph.
+        // stays; its tab shows the graph again.
         click_tab(window, "Tag tree");
         assert!(exists(window, "Tag panel"));
-        assert!(window.get_graph_open() && !window.get_graph_active());
+        assert!(!window.get_graph_active());
+        assert_eq!(tabs(window), five);
         click_tab(window, "Reference graph");
         assert!(!exists(window, "Tag panel"));
-        crate::test_support::find(window, "Close reference graph")
-            .invoke_accessible_default_action();
-        slint::platform::update_timers_and_animations();
-        assert!(!window.get_graph_open() && !window.get_graph_active());
-        assert!(exists(window, "Tag panel"));
-        assert!(!shown_with_role(
-            window,
-            "Reference graph",
-            AccessibleRole::Tab
-        ));
+        assert!(window.get_graph_active());
+        assert_eq!(tabs(window), five);
         assert!(session.workspace().pending().is_empty());
+    }
+
+    // Bug 1058: while another tab is shown the graph is not built again on
+    // every change; choosing its tab, by a click, builds it from the files
+    // as they are then.
+    #[test]
+    fn choosing_the_graphs_tab_builds_it_from_the_files_open_then() {
+        let dir = SessionDir::new("graph-tab-builds");
+        let session = open_session(Rc::default());
+        let window = session.window();
+        session.open_paths(vec![dir.path("patient/rt")]);
+        click_tab(window, "Reference graph");
+        let before = window.get_graph_nodes().row_count();
+        assert!(before > 0);
+        click_tab(window, "Tag tree");
+        session.open_paths(vec![dir.path("patient")]);
+        assert_eq!(window.get_graph_nodes().row_count(), before, "not built");
+        click_tab(window, "Reference graph");
+        assert!(
+            !graph_nodes(&session)
+                .iter()
+                .any(|node| node.title.starts_with("Missing")),
+            "built again with the CT open"
+        );
+    }
+
+    // @req-5.4 (bug 1058): with two patients open, the graph has a labelled
+    // section per patient, in the patient tree's order, named as the tree
+    // names it, each with its own broken references; every box and arrow
+    // stays in its patient's section, and the footer has a line per
+    // patient.
+    #[test]
+    fn two_patients_are_drawn_in_sections_of_their_own() {
+        let dir = SessionDir::new("graph-two-patients");
+        // The second patient without its structure set: its plan's link is
+        // broken.
+        let second: Vec<_> = test_corpus::patient_session(
+            21,
+            &test_corpus::SessionSpec::SMALL,
+            &test_corpus::SECOND_PATIENT,
+        )
+        .into_iter()
+        .filter(|file| !file.name.contains("rtstruct"))
+        .collect();
+        test_corpus::write_files(second, &dir.path("second")).unwrap();
+        let session = open_session(Rc::default());
+        session.open_paths(vec![dir.path("patient"), dir.path("second")]);
+        let window = session.window();
+        window.invoke_show_reference_graph();
+        slint::platform::update_timers_and_animations();
+
+        let patients: Vec<(String, String)> = session
+            .inner
+            .tree
+            .borrow()
+            .tree()
+            .patients
+            .iter()
+            .map(|p| (p.label.clone(), p.right.clone()))
+            .collect();
+        assert_eq!(patients.len(), 2);
+        let sections: Vec<_> = window.get_graph_sections().iter().collect();
+        let shown: Vec<(String, String)> = sections
+            .iter()
+            .map(|s| (s.label.to_string(), s.id.to_string()))
+            .collect();
+        assert_eq!(shown, patients, "in the tree's order");
+        assert!(
+            patients
+                .iter()
+                .any(|(_, id)| id == test_corpus::SECOND_PATIENT.id.unwrap())
+        );
+        let second = patients
+            .iter()
+            .position(|(_, id)| id == test_corpus::SECOND_PATIENT.id.unwrap())
+            .unwrap();
+        for (index, section) in sections.iter().enumerate() {
+            let count = if index == second {
+                "1 broken reference"
+            } else {
+                ""
+            };
+            assert_eq!(section.count, count, "section {index}");
+        }
+        assert_eq!(window.get_graph_count(), "1 broken reference");
+        assert!(sections[0].y + sections[0].height < sections[1].y);
+
+        // Each box in its patient's section, and only there.
+        let inside = |s: &crate::ui::GraphSectionBox, x: f32, y: f32, w: f32, h: f32| {
+            x >= s.x && y >= s.y && x + w <= s.x + s.width && y + h <= s.y + s.height
+        };
+        let nodes = graph_nodes(&session);
+        let state = session.inner.reference_graph.borrow();
+        let graph = state.graph();
+        for node in &nodes {
+            let patient = &graph.nodes[node.index as usize].patient;
+            let own = session
+                .inner
+                .tree
+                .borrow()
+                .tree()
+                .patients
+                .iter()
+                .position(|p| p.key == *patient)
+                .unwrap();
+            for (index, section) in sections.iter().enumerate() {
+                assert_eq!(
+                    inside(section, node.x, node.y, node.width, node.height),
+                    index == own,
+                    "{} in section {index}",
+                    node.accessible
+                );
+            }
+        }
+        let missing = nodes
+            .iter()
+            .find(|node| node.title.starts_with("Missing"))
+            .expect("the second patient's missing structure set");
+        assert!(inside(
+            &sections[second],
+            missing.x,
+            missing.y,
+            missing.width,
+            missing.height
+        ));
+        assert_eq!(
+            window.get_graph_arrows().row_count(),
+            graph.edges_within_patients().count()
+        );
+        drop(state);
+
+        // The footer: a line per patient, then the hint.
+        let footer = window.get_graph_footer().to_string();
+        let lines: Vec<&str> = footer.lines().collect();
+        assert_eq!(lines.len(), 3, "{footer}");
+        for ((label, id), line) in patients.iter().zip(&lines) {
+            assert!(line.starts_with(&format!("{label} ({id}): ")), "{line}");
+        }
+        assert!(lines[second].ends_with("1 broken reference."), "{footer}");
+        assert_eq!(lines[2], crate::reference_graph::HINT);
+        // The sections are on screen, read out with their counts.
+        assert!(exists(window, &sections[0].accessible));
+        assert!(
+            sections[second]
+                .accessible
+                .ends_with(", 1 broken reference")
+        );
     }
 
     /// Clicks the view tab `label`.
@@ -14123,7 +14280,7 @@ mod tests {
         let session = open_session(Rc::default());
         session.open_paths(vec![dir.path("patient")]);
         let window = session.window();
-        window.invoke_open_reference_graph();
+        window.invoke_show_reference_graph();
         let ct = series_named(&session, "CT-Sim");
         let ct_name = session
             .inner
@@ -14192,7 +14349,7 @@ mod tests {
         let window = session.window();
         click_tree_row(&session, "rtdose-01.dcm");
         let before = session.selection();
-        window.invoke_open_reference_graph();
+        window.invoke_show_reference_graph();
 
         assert_eq!(window.get_graph_count(), "1 broken reference");
         assert!(exists(window, "1 broken reference"));
@@ -14229,7 +14386,7 @@ mod tests {
         let session = open_session(Rc::default());
         session.open_paths(vec![dir.path("patient")]);
         let window = session.window();
-        window.invoke_open_reference_graph();
+        window.invoke_show_reference_graph();
         assert_eq!(window.get_graph_count(), "");
         let plan = file_named(&session, &dir.path("patient/rt"), "rtplan-01.dcm");
         session
@@ -14345,12 +14502,11 @@ mod tests {
             session.window().invoke_choose_theme(theme);
             session.open_paths(vec![dir.path("patient")]);
             let window = session.window();
-            window.invoke_open_reference_graph();
+            window.invoke_show_reference_graph();
             slint::platform::update_timers_and_animations();
             for label in [
                 "Reference graph",
                 "1 broken reference",
-                "Close reference graph",
                 "Patient panel",
                 "Inspector",
                 window.get_graph_footer().as_ref(),

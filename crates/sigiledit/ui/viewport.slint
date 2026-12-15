@@ -176,8 +176,9 @@ component SliceSlider inherits Rectangle {
 }
 
 // The note chip: 11 px, padding 4 × 8 px, radius 5 px, at most the width
-// given, wrapping onto a second line when it must.
-component NoteChip inherits Rectangle {
+// given, wrapping onto a second line when it must. The 3D view's note
+// (`viewport-3d.slint`) is one too.
+export component NoteChip inherits Rectangle {
     in property <string> text;
     in property <bool> warning;
     in property <length> max-text-width;

@@ -3,8 +3,9 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Builds the Sigil Edit installer, SigilEdit-<version>-x64-setup.exe, around
-# an sigiledit.exe with Inno Setup 6 (ci/windows/sigiledit.iss), and prints
-# its path. The version, identity and file name come from
+# an sigiledit.exe and the agent bridge sigiledit-mcp.exe (bug 1055), which
+# it installs beside it, with Inno Setup 6 (ci/windows/sigiledit.iss), and
+# prints its path. The version, identity and file name come from
 # tools/installer-meta. The Instructions for Use go in beside the app, as one
 # HTML file that tools/ifu renders from docs/ifu (story 1052). Run it from
 # anywhere; it runs cargo in the repository.
@@ -15,11 +16,12 @@
 # prepare-sign-tool.ps1 prints it; without it, neither is signed. An empty
 # or blank -SignTool fails the build.
 #
-#   ./ci/windows/build-installer.ps1 -Exe <sigiledit.exe> -Icon <sigiledit.ico> `
-#       -OutputDir <folder> [-Iscc <ISCC.exe>] [-Version <version>] [-SignTool <command>]
+#   ./ci/windows/build-installer.ps1 -Exe <sigiledit.exe> -BridgeExe <sigiledit-mcp.exe> `
+#       -Icon <sigiledit.ico> -OutputDir <folder> [-Iscc <ISCC.exe>] [-Version <version>] [-SignTool <command>]
 
 param(
     [Parameter(Mandatory)] [string] $Exe,
+    [Parameter(Mandatory)] [string] $BridgeExe,
     [Parameter(Mandatory)] [string] $Icon,
     [Parameter(Mandatory)] [string] $OutputDir,
     [string] $Iscc,
@@ -44,12 +46,14 @@ if (-not $Iscc) {
     $Iscc = & (Join-Path $PSScriptRoot 'find-iscc.ps1') | Select-Object -First 1
 }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
+$BridgeExe = (Resolve-Path -LiteralPath $BridgeExe).Path
 $Icon = (Resolve-Path -LiteralPath $Icon).Path
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
 $defines = & (Join-Path $PSScriptRoot 'installer-meta.ps1') -Version $Version
 $defines['ExeFile'] = $Exe
+$defines['BridgeFile'] = $BridgeExe
 $defines['IconFile'] = $Icon
 $defines['OutputDir'] = $OutputDir
 

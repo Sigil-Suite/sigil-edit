@@ -8,20 +8,39 @@ import { SearchField } from "search-field.slint";
 import { ViewTab } from "reference-graph.slint";
 
 // Which view tab is active; `none` while Find in all files or Compare files
-// is shown in the views' place.
-export enum ViewTabId { none, tags, graph, graphics, beams-eye, compliance }
+// is shown in the views' place. In the tab row's order, `VIEW_TABS` in
+// `sigiledit-facts`.
+export enum ViewTabId { none, tags, graphics, beams-eye, compliance, graph }
 
-// The one row under the menu bar that every view shares (bug 1035): the
-// view tabs at the left, *Tag tree*, *Reference graph* while it is open
-// with its ×, *Graphics*, *Beam's-eye view* and *Compliance*; the *Search
-// tags* field and the moon/sun switch at the right. The menus are in the
-// menu bar above it.
+// One tab of the row: which view it shows and its title. Rust fills the
+// row from `VIEW_TABS` (`src/menus.rs`).
+export struct ViewTabEntry {
+    id: ViewTabId,
+    text: string,
+}
+
+// Each view tab's shortcut, from `VIEW_TABS`: the View items read them.
+export struct ViewTabKeys {
+    tags: keys,
+    graphics: keys,
+    beams-eye: keys,
+    compliance: keys,
+    graph: keys,
+}
+
+// The one row under the menu bar that every view shares (bugs 1035 and
+// 1058): the view tabs at the left, always the same five in the same
+// order, *Tag tree*, *Graphics*, *Beam's-eye view*, *Compliance* and
+// *Reference graph*, none of which can be closed; the *Search tags* field
+// and the moon/sun switch at the right. The menus are in the menu bar
+// above it.
 //
 // The tabs keep their full width and never wrap or clip: in a narrow row
 // the search field gives way first, down to its magnifier.
 export component ViewTabRow inherits Rectangle {
     in property <ViewTabId> active;
-    in property <bool> graph-open;
+    // The tabs, in order.
+    in property <[ViewTabEntry]> tabs;
     // Whether the dark theme is in effect, shown by the switch.
     in property <bool> dark;
     // Whether the search field takes typing: while the tag table, the one
@@ -34,13 +53,8 @@ export component ViewTabRow inherits Rectangle {
     callback edited(string);
     // The moon/sun switch was flipped.
     callback toggled();
-    // A tab was clicked, or the reference graph's × .
-    callback tags();
-    callback graph();
-    callback graphics();
-    callback beams-eye();
-    callback compliance();
-    callback close-graph();
+    // A tab was clicked.
+    callback chosen(ViewTabId);
 
     // Puts the focus in the search field: Edit › Search Tags (Ctrl+F).
     public function focus-field() {
@@ -55,55 +69,18 @@ export component ViewTabRow inherits Rectangle {
         padding-right: 12px;
         spacing: 8px;
 
-        tabs := HorizontalLayout {
+        tab-strip := HorizontalLayout {
             spacing: 4px;
             horizontal-stretch: 0;
             min-width: self.preferred-width;
             accessible-role: tab-list;
             accessible-label: "Views";
 
-            ViewTab {
-                text: "Tag tree";
-                active: root.active == ViewTabId.tags;
+            for tab in root.tabs: ViewTab {
+                text: tab.text;
+                active: root.active == tab.id;
                 clicked => {
-                    root.tags();
-                }
-            }
-
-            if root.graph-open: ViewTab {
-                text: "Reference graph";
-                active: root.active == ViewTabId.graph;
-                closable: true;
-                close-label: "Close reference graph";
-                clicked => {
-                    root.graph();
-                }
-                close => {
-                    root.close-graph();
-                }
-            }
-
-            ViewTab {
-                text: "Graphics";
-                active: root.active == ViewTabId.graphics;
-                clicked => {
-                    root.graphics();
-                }
-            }
-
-            ViewTab {
-                text: "Beam's-eye view";
-                active: root.active == ViewTabId.beams-eye;
-                clicked => {
-                    root.beams-eye();
-                }
-            }
-
-            ViewTab {
-                text: "Compliance";
-                active: root.active == ViewTabId.compliance;
-                clicked => {
-                    root.compliance();
+                    root.chosen(tab.id);
                 }
             }
         }

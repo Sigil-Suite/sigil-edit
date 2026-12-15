@@ -5,7 +5,11 @@
 
 # Signs `Sigil Edit.app` or the `.dmg` with the Developer ID Application
 # certificate, notarizes it with notarytool, and staples the ticket to it.
-# The app is signed with the hardened runtime and a secure timestamp.
+# The app is signed with the hardened runtime and a secure timestamp. Its
+# second executable, the agent bridge Contents/MacOS/sigiledit-mcp, is
+# signed the same way first, on its own: codesign without --deep signs only
+# the bundle's main executable, and the app's seal then covers the signed
+# bridge, which the notarization's zip holds with the rest of the app.
 #
 #   ci/macos/sign-and-notarize.sh <app-or-dmg>
 #
@@ -136,6 +140,14 @@ echo "Found the Developer ID Application identity"
 
 case $target in
   *.app)
+    bridge="$target/Contents/MacOS/sigiledit-mcp"
+    if [[ ! -f $bridge ]]; then
+      echo "##[error]$(basename "$target") holds no Contents/MacOS/sigiledit-mcp" >&2
+      exit 1
+    fi
+    echo "Signing the agent bridge, sigiledit-mcp, with the hardened runtime"
+    codesign --force --options runtime --timestamp --keychain "$keychain" \
+      --sign "$identity" "$bridge"
     echo "Signing $(basename "$target") with the hardened runtime"
     codesign --force --options runtime --timestamp --keychain "$keychain" \
       --sign "$identity" "$target"

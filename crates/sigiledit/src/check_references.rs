@@ -203,6 +203,7 @@ mod tests {
                 detail: "1 structure".to_owned(),
                 registered: Vec::new(),
                 frame_of_reference: None,
+                patient: sigiledit_model::PatientKey::NoPatientId,
                 broken: true,
             }],
             broken: vec![BrokenObject {

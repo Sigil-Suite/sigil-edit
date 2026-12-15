@@ -13,6 +13,11 @@
 //! Shortcuts are written as the design writes them, for Windows. Slint maps
 //! Ctrl to Cmd on macOS (1.6), so one shortcut serves both platforms.
 //!
+//! The view tabs are one table too, [`VIEW_TABS`]: their order in the tab
+//! row and their shortcuts, Ctrl+1 to Ctrl+5, which never change. The View
+//! menu's first group is made from it, and the app fills its tab row and
+//! the View items' shortcuts from it.
+//!
 //! The web build leaves out *Agent Access (MCP)…* and Window › Job
 //! History, as it has no agent access and no headless runs, and File ›
 //! Exit, as a page cannot quit; it disables File › Private Dictionaries…,
@@ -101,6 +106,62 @@ const fn built(title: &'static str, shortcut: &'static str) -> Item {
     }
 }
 
+/// One view tab of the view tab row, which is always there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewTab {
+    /// Which view it shows: the name of its value of `ViewTabId` in the
+    /// app's `ui/view-tab-row.slint`, such as `"beams-eye"`.
+    pub id: &'static str,
+    /// Its title in the tab row, such as `"Beam's-eye view"`.
+    pub title: &'static str,
+    /// The title of its View menu item, such as `"Beam's-Eye View"`.
+    pub menu_title: &'static str,
+    /// Its shortcut, as [`Item::shortcut`] writes it.
+    pub shortcut: &'static str,
+}
+
+/// The view tabs, in the order the tab row shows them, each with its
+/// shortcut: Tag tree Ctrl+1, Graphics Ctrl+2, Beam's-eye view Ctrl+3,
+/// Compliance Ctrl+4 and Reference graph Ctrl+5. Every tab is always there
+/// and none can be closed, so no tab's place or shortcut ever changes.
+pub const VIEW_TABS: [ViewTab; 5] = [
+    ViewTab {
+        id: "tags",
+        title: "Tag tree",
+        menu_title: "Tag Tree",
+        shortcut: "Ctrl+1",
+    },
+    ViewTab {
+        id: "graphics",
+        title: "Graphics",
+        menu_title: "Graphics",
+        shortcut: "Ctrl+2",
+    },
+    ViewTab {
+        id: "beams-eye",
+        title: "Beam's-eye view",
+        menu_title: "Beam's-Eye View",
+        shortcut: "Ctrl+3",
+    },
+    ViewTab {
+        id: "compliance",
+        title: "Compliance",
+        menu_title: "Compliance",
+        shortcut: "Ctrl+4",
+    },
+    ViewTab {
+        id: "graph",
+        title: "Reference graph",
+        menu_title: "Reference Graph",
+        shortcut: "Ctrl+5",
+    },
+];
+
+/// The View menu's item of view tab `index` of [`VIEW_TABS`], working now.
+const fn tab_item(index: usize) -> Item {
+    built(VIEW_TABS[index].menu_title, VIEW_TABS[index].shortcut)
+}
+
 /// An item that works now, enabled only while there is something for it to
 /// do: disabled in a new window.
 const fn when_available(title: &'static str, shortcut: &'static str) -> Item {
@@ -174,11 +235,14 @@ pub const MENU_BAR: &[Menu] = &[
     Menu {
         title: "View",
         groups: &[
+            // The view tabs, in the row's order: VIEW_TABS. Beam's-Eye View
+            // needs a plan's beam, and Reference Graph an open file.
             &[
-                built("Tag Tree", "Ctrl+1"),
-                built("Graphics", "Ctrl+2"),
-                when_available("Beam's-Eye View", "Ctrl+3"),
-                built("Compliance", "Ctrl+4"),
+                tab_item(0),
+                tab_item(1),
+                when_available(VIEW_TABS[2].menu_title, VIEW_TABS[2].shortcut),
+                tab_item(3),
+                when_available(VIEW_TABS[4].menu_title, VIEW_TABS[4].shortcut),
             ],
             &[
                 built("Patient Panel", "Ctrl+B"),
@@ -189,7 +253,6 @@ pub const MENU_BAR: &[Menu] = &[
                 built("Expand All Sequences", ""),
                 built("Collapse All Sequences", ""),
                 built("Compare Files…", ""),
-                when_available("Reference Graph", "Ctrl+5"),
             ],
             &[
                 built("Dark Theme", ""),
@@ -254,20 +317,6 @@ pub const MENU_BAR: &[Menu] = &[
     },
 ];
 
-/// The View items' shortcuts while the reference graph's tab is open.
-/// Ctrl+1 to Ctrl+5 are the view tabs in the order the view tab row shows
-/// them: [`MENU_BAR`] gives them with the graph closed (Tag tree, Graphics,
-/// Beam's-eye view, Compliance, then Ctrl+5 to open the graph); once it is
-/// open its tab is the second and the tabs after it move up one. Slint's
-/// shortcuts are fixed per item, so each item's shortcut follows the row.
-pub const GRAPH_OPEN_VIEW_SHORTCUTS: &[(&str, &str)] = &[
-    ("Tag Tree", "Ctrl+1"),
-    ("Reference Graph", "Ctrl+2"),
-    ("Graphics", "Ctrl+3"),
-    ("Beam's-Eye View", "Ctrl+4"),
-    ("Compliance", "Ctrl+5"),
-];
-
 /// A menu as one build shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownMenu {
@@ -318,3 +367,52 @@ pub const PROFILE_ITEMS: [Item; 3] = [
     built("MMRO-III", ""),
     built("TPPC", ""),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bug 1058: five view tabs, each once, Ctrl+1 to Ctrl+5 in the row's
+    // order, the reference graph fifth, after Compliance; the View menu's
+    // first group is the same five, in the same order, with the same
+    // shortcuts, and no other View item has one of them.
+    #[test]
+    fn the_view_tabs_are_one_table_the_view_menu_follows() {
+        let ids: Vec<&str> = VIEW_TABS.iter().map(|tab| tab.id).collect();
+        assert_eq!(
+            ids,
+            ["tags", "graphics", "beams-eye", "compliance", "graph"]
+        );
+        let shortcuts: Vec<&str> = VIEW_TABS.iter().map(|tab| tab.shortcut).collect();
+        assert_eq!(
+            shortcuts,
+            ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5"]
+        );
+        assert_eq!(VIEW_TABS[4].menu_title, "Reference Graph");
+        for (i, a) in VIEW_TABS.iter().enumerate() {
+            for b in &VIEW_TABS[i + 1..] {
+                assert!(a.id != b.id && a.title != b.title && a.menu_title != b.menu_title);
+            }
+        }
+
+        let view = MENU_BAR.iter().find(|menu| menu.title == "View").unwrap();
+        let first: Vec<(&str, &str)> = view.groups[0]
+            .iter()
+            .map(|item| (item.title, item.shortcut))
+            .collect();
+        let table: Vec<(&str, &str)> = VIEW_TABS
+            .iter()
+            .map(|tab| (tab.menu_title, tab.shortcut))
+            .collect();
+        assert_eq!(first, table);
+        assert!(
+            view.groups[1..]
+                .iter()
+                .flat_map(|group| group.iter())
+                .all(|item| !shortcuts.contains(&item.shortcut)
+                    && !VIEW_TABS.iter().any(|tab| tab.menu_title == item.title))
+        );
+        // None of them is a check item or opens a submenu.
+        assert!(view.groups[0].iter().all(|item| !item.submenu));
+    }
+}

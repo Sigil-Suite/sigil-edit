@@ -30,6 +30,13 @@
 //!   the plan's angles, the selected beam at its selected control point,
 //!   and with *Field outlines* on, its field outline.
 //!
+//! When the volume is asked for and cannot be drawn, the view says why in a
+//! note ([`Scene3dView`]'s `note`): the device refused its texture or its
+//! slab, with the device's own words, its axes are flat, the slab misses it,
+//! or the slab drawn holds none of its values. Before bug 1057 each of these
+//! drew the box alone, with no word of why, and a device's refusal was
+//! dropped.
+//!
 //! Each costly part is made again only when its input changes: the volume
 //! grid and texture once a series (shared with the beam's-eye view's DRR,
 //! [`shown_grid`] and [`volume_texture`]), the slab image when the camera, the
@@ -109,8 +116,8 @@ pub struct Scene3dState {
     grid: Option<(GridKey, Rc<VolumeGrid>)>,
     /// Its texture on the renderer's device.
     texture: Option<(GridKey, VolumeTexture)>,
-    /// A grid whose upload failed, not tried again.
-    failed: Option<GridKey>,
+    /// A grid whose upload failed, not tried again, and why.
+    failed: Option<(GridKey, String)>,
     /// The last slab drawn.
     slab: Option<(SlabKey, RgbaImage)>,
     /// The dose's isodose surface: for the dose's serial and the level in
@@ -231,6 +238,39 @@ pub(super) struct SlabRequest {
     params: SlabParams,
 }
 
+/// The start of the 3D view's note when the volume cannot be drawn: it is
+/// followed by the reason.
+pub const NOT_DRAWN: &str = "Volume not drawn";
+
+/// Why the volume is not drawn when the series' grid has no values.
+pub const NO_PIXELS_REASON: &str = "the series has no pixels to draw";
+
+/// Why it is not drawn when the grid's axes are flat: its rows, columns and
+/// slices do not span a volume.
+pub const FLAT_REASON: &str = "its rows, columns and slices do not span a volume";
+
+/// Why it is not drawn when the slab has no depth inside the volume.
+pub const OUTSIDE_REASON: &str = "the slab lies outside the volume";
+
+/// Why it is not drawn when the slab came back with no pixel drawn: no ray
+/// met a value of the volume.
+pub const EMPTY_REASON: &str = "no value of the volume lies along the view's rays";
+
+/// The 3D view's note for a volume not drawn because of `reason`.
+pub fn not_drawn(reason: &str) -> String {
+    format!("{NOT_DRAWN}: {reason}")
+}
+
+/// `error`'s reason, in the words of the 3D view's note: the device's own,
+/// without the render crate's lead-in, which speaks of a slice.
+fn reason_of(error: &sigiledit_render::RenderError) -> String {
+    use sigiledit_render::RenderError;
+    match error {
+        RenderError::InvalidInput(reason) | RenderError::Render(reason) => reason.clone(),
+        RenderError::NoAdapter | RenderError::Device(_) => error.to_string(),
+    }
+}
+
 /// The 3D view with nothing to show: before a series is loaded.
 fn empty_view() -> Scene3dView {
     Scene3dView {
@@ -244,6 +284,7 @@ fn empty_view() -> Scene3dView {
         mode: SharedString::new(),
         volume: true,
         labels: ModelRc::default(),
+        note: SharedString::new(),
     }
 }
 
@@ -517,7 +558,15 @@ pub(super) fn shown_grid(st: &mut GraphicsState) -> Option<(GridKey, Rc<VolumeGr
 impl Scene3dState {
     /// Whether uploading grid `key` failed: it is not tried again.
     pub(super) fn upload_failed(&self, key: GridKey) -> bool {
-        self.failed == Some(key)
+        self.failed_upload(key).is_some()
+    }
+
+    /// Why uploading grid `key` failed, if it did.
+    fn failed_upload(&self, key: GridKey) -> Option<&str> {
+        self.failed
+            .as_ref()
+            .filter(|(failed, _)| *failed == key)
+            .map(|(_, reason)| reason.as_str())
     }
 
     /// Whether a renderer has started, so the volume's grid has a use.
@@ -528,56 +577,65 @@ impl Scene3dState {
 
 /// The texture of grid `key`, `grid`, on `renderer`'s device, uploaded
 /// first if `three_d` does not hold it yet: the 3D view's slab and the DRR
-/// read the same one. `None` when the upload failed.
+/// read the same one. Why not, when the upload failed, now or before.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn volume_texture<'a>(
     three_d: &'a mut Scene3dState,
     renderer: &sigiledit_render::Renderer,
     key: GridKey,
     grid: &VolumeGrid,
-) -> Option<&'a VolumeTexture> {
+) -> Result<&'a VolumeTexture, String> {
     if three_d.texture.as_ref().map(|(k, _)| *k) != Some(key) {
         three_d.texture = None;
-        if three_d.failed == Some(key) {
-            return None;
+        if let Some(reason) = three_d.failed_upload(key) {
+            return Err(reason.to_owned());
         }
         match renderer.upload_volume_values(volume_size(grid), &grid.values) {
             Ok(texture) => three_d.texture = Some((key, texture)),
-            Err(_) => {
-                three_d.failed = Some(key);
-                return None;
+            Err(error) => {
+                let reason = reason_of(&error);
+                three_d.failed = Some((key, reason.clone()));
+                return Err(reason);
             }
         }
     }
-    three_d.texture.as_ref().map(|(_, texture)| texture)
+    three_d
+        .texture
+        .as_ref()
+        .map(|(_, texture)| texture)
+        .ok_or_else(|| NO_PIXELS_REASON.to_owned())
 }
 
 /// [`volume_texture`] in the web build, with `renderer`, taken out of the
 /// state for a draw: the texture is taken out too, to be put back with
-/// [`put_texture`] once the draw is done.
+/// [`put_texture`] once the draw is done. The upload is awaited, so that a
+/// device that refuses it says why (bug 1057).
 #[cfg(target_arch = "wasm32")]
-pub(super) fn take_texture(
+pub(super) async fn take_texture(
     state: &Rc<RefCell<GraphicsState>>,
     renderer: &sigiledit_render::Renderer,
     key: GridKey,
     grid: &VolumeGrid,
-) -> Option<(GridKey, VolumeTexture)> {
-    let mut texture = state.borrow_mut().scene3d.texture.take();
-    if texture.as_ref().map(|(k, _)| *k) != Some(key) {
-        // Another series' texture is dropped before the new one uploads.
-        drop(texture.take());
-        if state.borrow().scene3d.failed == Some(key) {
-            return None;
-        }
-        match renderer.upload_volume_values(volume_size(grid), &grid.values) {
-            Ok(uploaded) => texture = Some((key, uploaded)),
-            Err(_) => {
-                state.borrow_mut().scene3d.failed = Some(key);
-                return None;
-            }
+) -> Result<(GridKey, VolumeTexture), String> {
+    let texture = state.borrow_mut().scene3d.texture.take();
+    if let Some(texture) = texture.filter(|(k, _)| *k == key) {
+        return Ok(texture);
+    }
+    // Another series' texture is dropped before the new one uploads.
+    if let Some(reason) = state.borrow().scene3d.failed_upload(key) {
+        return Err(reason.to_owned());
+    }
+    match renderer
+        .upload_volume_values_async(volume_size(grid), &grid.values)
+        .await
+    {
+        Ok(uploaded) => Ok((key, uploaded)),
+        Err(error) => {
+            let reason = reason_of(&error);
+            state.borrow_mut().scene3d.failed = Some((key, reason.clone()));
+            Err(reason)
         }
     }
-    texture
 }
 
 /// Puts back the texture [`take_texture`] took.
@@ -800,18 +858,33 @@ pub(super) fn prepare_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow)
     };
     let ratio = [width as f32 / full.0 as f32, height as f32 / full.1 as f32];
 
-    let slab = match (&three_d.grid, three_d.layers.volume) {
-        (Some((key, grid)), true) => {
+    // The slab, when the volume is shown and a renderer can draw it; else
+    // why it cannot be drawn, when it is asked for.
+    let mut note = None;
+    let slab = match &three_d.grid {
+        _ if !three_d.layers.volume || three_d.limit.is_none() => None,
+        None => {
+            note = Some(not_drawn(NO_PIXELS_REASON));
+            None
+        }
+        Some((key, grid)) => {
             let range = three_d.layers.slab.range(depths);
-            slab_params(
+            match slab_params(
                 grid,
                 &three_d.camera,
                 size,
                 [full_scale * ratio[0], full_scale * ratio[1]],
                 range,
-            )
-            .map(
-                |([base, across, down, along], near, step, count)| SlabRequest {
+            ) {
+                None => {
+                    note = Some(not_drawn(FLAT_REASON));
+                    None
+                }
+                Some((.., 0)) => {
+                    note = Some(not_drawn(OUTSIDE_REASON));
+                    None
+                }
+                Some(([base, across, down, along], near, step, count)) => Some(SlabRequest {
                     key: *key,
                     grid: grid.clone(),
                     params: SlabParams {
@@ -830,10 +903,9 @@ pub(super) fn prepare_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow)
                         colormap,
                         invert,
                     },
-                },
-            )
+                }),
+            }
         }
-        _ => None,
     };
     let labels: Vec<Label3d> = projected
         .labels
@@ -861,6 +933,7 @@ pub(super) fn prepare_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow)
         mode: three_d.layers.slab.mode.label().into(),
         volume: three_d.layers.volume,
         labels: ModelRc::new(VecModel::from(labels)),
+        note: note.unwrap_or_default().into(),
     };
     let rendered = render_scene(&projected, full_scale);
     let (scene, marks) = if coarse {
@@ -902,29 +975,42 @@ fn volume_size(grid: &VolumeGrid) -> [u32; 3] {
     grid.size.map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// What became of a slab asked for: drawn, or refused by the device, and
+/// why. `None` in its place: none was drawn, as there is no renderer yet.
+pub(super) type SlabDrawn = Option<Result<RgbaImage, String>>;
+
 /// Draws the slab `request` asks for, on the desktop: from the last image
 /// when nothing it depends on changed, else with the renderer, uploading
-/// the grid's texture first if it is not there yet. `None` with no renderer,
-/// or when the device refused.
+/// the grid's texture first if it is not there yet. `None` with no
+/// renderer; why not, when the device refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_slab(
     state: &Rc<RefCell<GraphicsState>>,
     request: &SlabRequest,
     width: u32,
     height: u32,
-) -> Option<RgbaImage> {
+) -> SlabDrawn {
     if let Some(image) = cached_slab(&state.borrow(), request, width, height) {
-        return Some(image);
+        return Some(Ok(image));
     }
     let mut borrowed = state.borrow_mut();
     let st = &mut *borrowed;
+    // A grid the device refused is not tried again: why is known without
+    // asking it.
+    if let Some(reason) = st.scene3d.failed_upload(request.key) {
+        return Some(Err(reason.to_owned()));
+    }
     let renderer = st.renderer.as_ref()?;
-    let texture = volume_texture(&mut st.scene3d, renderer, request.key, &request.grid)?;
-    let image = renderer
-        .render_slab(texture, &request.params, width, height)
-        .ok()?;
+    let texture = match volume_texture(&mut st.scene3d, renderer, request.key, &request.grid) {
+        Ok(texture) => texture,
+        Err(reason) => return Some(Err(reason)),
+    };
+    let image = match renderer.render_slab(texture, &request.params, width, height) {
+        Ok(image) => image,
+        Err(error) => return Some(Err(reason_of(&error))),
+    };
     st.scene3d.slab = Some(((request.key, request.params, width, height), image.clone()));
-    Some(image)
+    Some(Ok(image))
 }
 
 /// [`draw_slab`] in the web build, with `renderer`, taken out of the state
@@ -936,35 +1022,62 @@ pub(super) async fn draw_slab_async(
     request: &SlabRequest,
     width: u32,
     height: u32,
-) -> Option<RgbaImage> {
+) -> SlabDrawn {
     if let Some(image) = cached_slab(&state.borrow(), request, width, height) {
-        return Some(image);
+        return Some(Ok(image));
     }
-    let (key, uploaded) = take_texture(state, renderer, request.key, &request.grid)?;
+    let (key, uploaded) = match take_texture(state, renderer, request.key, &request.grid).await {
+        Ok(texture) => texture,
+        Err(reason) => return Some(Err(reason)),
+    };
     let drawn = renderer
         .render_slab_async(&uploaded, &request.params, width, height)
         .await
-        .ok();
+        .map_err(|error| reason_of(&error));
     put_texture(state, (key, uploaded));
     let mut st = state.borrow_mut();
-    if let Some(image) = &drawn {
+    if let Ok(image) = &drawn {
         st.scene3d.slab = Some(((request.key, request.params, width, height), image.clone()));
     }
-    drawn
+    Some(drawn)
+}
+
+/// The note for a slab that came back `slab`, if it says the volume is not
+/// drawn: the device refused it, or it drew no pixel.
+fn slab_note(slab: &SlabDrawn) -> Option<String> {
+    match slab {
+        Some(Err(reason)) => Some(not_drawn(reason)),
+        Some(Ok(image)) if !image.pixels.chunks(4).any(|pixel| pixel[3] > 0) => {
+            Some(not_drawn(EMPTY_REASON))
+        }
+        _ => None,
+    }
 }
 
 /// Shows `draw` in the 3D viewport of `window`, over `slab` when there is
-/// one, with the Layers panel's 3D choices.
+/// one, with the Layers panel's 3D choices; with a note of why the volume
+/// is not drawn, when it is not.
 pub(super) fn finish_3d(
     state: &Rc<RefCell<GraphicsState>>,
     window: &AppWindow,
     draw: Draw3d,
-    slab: Option<RgbaImage>,
+    slab: SlabDrawn,
 ) {
+    let note = slab_note(&slab);
+    let slab = slab.and_then(Result::ok);
     let image = composite_scene(draw.width, draw.height, slab.as_ref(), &draw.scene);
     let mut view = draw.view;
+    if let Some(note) = note {
+        view.note = note.into();
+    }
     view.image = slint_image(&image);
     let mut st = state.borrow_mut();
+    // The window/level as it is now: in the web build a draw prepared
+    // before the last change may end after it, and its readout would go
+    // back.
+    if let Some(level) = st.scene3d.layers.window {
+        view.window_text = window_level::label(level).into();
+    }
     if let Some((width, height, marks)) = &draw.marks {
         let layer = st.scene3d.marks_layer.get_or_insert_with(|| RgbaImage {
             width: 0,
@@ -1016,10 +1129,27 @@ pub(super) fn draw_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
     finish_3d(state, window, draw, slab);
 }
 
+/// Shows the 3D view's own window/level in its readout at once, ahead of
+/// the picture drawn with it: in the web build the picture is drawn in a
+/// future, which may end only after more input, and the readout followed
+/// only once one did (bug 1057). Nothing before the view shows a series.
+pub(super) fn show_window_3d(state: &GraphicsState, window: &AppWindow) {
+    let Some(level) = state.scene3d.layers.window else {
+        return;
+    };
+    let text: SharedString = window_level::label(level).into();
+    let mut view = window.get_graphics_three_d();
+    if view.shown && view.window_text != text {
+        view.window_text = text;
+        window.set_graphics_three_d(view);
+    }
+}
+
 /// Draws the 3D view again after a change to it alone: on the desktop the
 /// 3D view only; in the web build every view, as one draw at a time holds
-/// the renderer.
+/// the renderer. Its window/level readout shows the change at once.
 fn redraw_3d(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow) {
+    show_window_3d(&state.borrow(), window);
     #[cfg(not(target_arch = "wasm32"))]
     draw_3d(state, window);
     #[cfg(target_arch = "wasm32")]
@@ -1665,6 +1795,232 @@ mod tests {
                 "{mode:?}: {grazing} of {compared}"
             );
         }
+    }
+
+    /// A session in the Graphics tab at the minimum window with the
+    /// anisotropic CT loaded, and a device limit as a renderer would give,
+    /// so the 3D view asks for its slab; the unit tier has no adapter to
+    /// draw it with.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_3d(test: &str) -> (crate::test_support::SessionDir, crate::Session) {
+        use crate::test_support::{BACKEND_READY, FakePicker, SessionDir, open_session};
+        use slint::ComponentHandle;
+
+        if !BACKEND_READY.replace(true) {
+            i_slint_backend_testing::init_no_event_loop();
+        }
+        let dir =
+            SessionDir::with_files(test, test_corpus::anisotropic_ct(test_corpus::DEFAULT_SEED));
+        let session = open_session(Rc::new(FakePicker::default()));
+        session.open_paths(vec![dir.path("patient")]);
+        let window = session.window();
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1024.0, 700.0));
+        window.show().expect("the window shows");
+        window.set_main_view(crate::ui::MainView::Graphics);
+        window.invoke_graphics_choose_series(0);
+        assert!(session.graphics().native().is_some(), "the CT is loaded");
+        session.graphics_mut().scene3d.limit = Some(TEXTURE_LIMIT as u32);
+        (dir, session)
+    }
+
+    /// What [`prepare_3d`] draws now, which must be a new picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepared(session: &crate::Session) -> Draw3d {
+        match prepare_3d(session.graphics_cell(), session.window()) {
+            Prepared::Draw(draw) => *draw,
+            _ => panic!("a new picture"),
+        }
+    }
+
+    /// A slab image of `draw`'s size, every pixel `alpha` opaque.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn slab_image(draw: &Draw3d, alpha: u8) -> RgbaImage {
+        RgbaImage {
+            width: draw.width,
+            height: draw.height,
+            pixels: [90, 90, 90, alpha].repeat((draw.width * draw.height) as usize),
+        }
+    }
+
+    // Bug 1057: a slab the device refused, an upload it refused, and a slab
+    // that came back with no pixel drawn each say so in the view, with the
+    // reason, rather than drawing the box alone; a slab drawn clears it, and
+    // a refused one is not kept as drawn, so the next draw tries again.
+    // The web build draws the 3D view in a future of its own: this
+    // draws it as the desktop does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_3d_view_says_why_its_volume_is_not_drawn() {
+        let (_dir, session) = session_3d("three-d-not-drawn");
+        let (state, window) = (session.graphics_cell(), session.window());
+
+        let draw = prepared(&session);
+        assert!(draw.slab.is_some(), "the slab is asked for");
+        assert_eq!(draw.view.note, "", "nothing said before it is drawn");
+        let reason = "Dawn: texture size exceeds the device's limit";
+        finish_3d(state, window, draw, Some(Err(reason.into())));
+        assert_eq!(
+            window.get_graphics_three_d().note,
+            not_drawn(reason).as_str(),
+        );
+        assert_eq!(
+            window.get_graphics_three_d().note,
+            "Volume not drawn: Dawn: texture size exceeds the device's limit"
+        );
+        assert!(
+            matches!(prepare_3d(state, window), Prepared::Draw(_)),
+            "a refused slab is not kept as drawn"
+        );
+
+        // Drawn: no note.
+        let draw = prepared(&session);
+        let image = slab_image(&draw, 255);
+        finish_3d(state, window, draw, Some(Ok(image)));
+        assert_eq!(window.get_graphics_three_d().note, "");
+        assert!(matches!(prepare_3d(state, window), Prepared::Unchanged));
+
+        // A slab with no pixel drawn: no ray met the volume.
+        session.graphics_mut().scene3d.camera.orbit(1.0, 0.0);
+        let draw = prepared(&session);
+        let image = slab_image(&draw, 0);
+        finish_3d(state, window, draw, Some(Ok(image)));
+        assert_eq!(
+            window.get_graphics_three_d().note,
+            not_drawn(EMPTY_REASON).as_str()
+        );
+
+        // The grid's upload refused: said at each draw, and not tried
+        // again, even before a renderer is asked.
+        let key = session.graphics().scene3d.grid.as_ref().unwrap().0;
+        let refused = "larger than the device's 8 voxels";
+        session.graphics_mut().scene3d.failed = Some((key, refused.into()));
+        session.graphics_mut().scene3d.camera.orbit(1.0, 0.0);
+        draw_3d(state, window);
+        assert_eq!(
+            window.get_graphics_three_d().note,
+            not_drawn(refused).as_str()
+        );
+        assert!(session.graphics().scene3d.upload_failed(key));
+
+        // With the volume hidden, nothing is asked for and nothing said.
+        three_d_command(state, window, 13);
+        assert!(!session.graphics().scene3d.layers.volume);
+        assert_eq!(window.get_graphics_three_d().note, "");
+    }
+
+    // Bug 1057: a slab that came back with pixels says nothing; one with
+    // none, or refused, says why.
+    #[test]
+    fn a_slab_with_no_pixel_drawn_or_refused_gives_a_note() {
+        let image = |alpha: u8| RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0, 0, 0, 9, 9, 9, alpha],
+        };
+        assert_eq!(slab_note(&None), None);
+        assert_eq!(slab_note(&Some(Ok(image(255)))), None);
+        assert_eq!(
+            slab_note(&Some(Ok(image(0)))),
+            Some(not_drawn(EMPTY_REASON))
+        );
+        assert_eq!(
+            slab_note(&Some(Err("lost".into()))),
+            Some("Volume not drawn: lost".into())
+        );
+        assert_eq!(
+            reason_of(&sigiledit_render::RenderError::InvalidInput(
+                "larger than the device's 256 voxels".into()
+            )),
+            "larger than the device's 256 voxels"
+        );
+    }
+
+    // Bug 1057, web build: the 3D view's window/level readout follows a
+    // window/level drag at once, before the picture is drawn again; and a
+    // picture prepared before the change and shown after it, as the web
+    // build's draw in flight is, shows the window as it is now, not the
+    // window it was prepared with.
+    // The web build draws the 3D view in a future of its own: this
+    // draws it as the desktop does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_3d_window_readout_follows_window_level_at_once() {
+        use sigiledit_model::graphics::input::{Button, PointerKind, Target};
+
+        let (_dir, session) = session_3d("three-d-window-level");
+        let (state, window) = (session.graphics_cell(), session.window());
+        draw_3d(state, window);
+        let before = window.get_graphics_three_d().window_text;
+        let first = session.graphics().scene3d.layers.window.unwrap();
+
+        // A picture prepared now, before the drag, and shown after it.
+        let in_flight = prepared(&session);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let at = Point::new(100.0, 100.0);
+        three_d_input(
+            state,
+            window,
+            RawInput::Down {
+                at,
+                kind: PointerKind::Mouse,
+                button: Button::Left,
+                modifiers: shift,
+                target: Target::Image,
+            },
+        );
+        for step in 1..=4 {
+            three_d_input(
+                state,
+                window,
+                RawInput::Move {
+                    at: Point::new(100.0 + 10.0 * step as f32, 100.0 + 5.0 * step as f32),
+                    modifiers: shift,
+                },
+            );
+        }
+        three_d_input(
+            state,
+            window,
+            RawInput::Up {
+                at: Point::new(140.0, 120.0),
+                button: Button::Left,
+                modifiers: shift,
+            },
+        );
+        let dragged = session.graphics().scene3d.layers.window.unwrap();
+        assert_ne!(dragged, first, "the drag changes the window");
+        let text: SharedString = window_level::label(dragged).into();
+        assert_ne!(text, before);
+        assert_eq!(window.get_graphics_three_d().window_text, text);
+
+        // The drawn slab's window is the dragged one.
+        let slab = prepared(&session).slab.expect("the slab is asked for");
+        assert_eq!(
+            (slab.params.window.center, slab.params.window.width),
+            (dragged.center as f32, dragged.width as f32)
+        );
+
+        // The readout ahead of the picture: shown with no draw.
+        let draws = session.graphics().scene3d.draws;
+        session.graphics_mut().scene3d.layers.window = Some(first);
+        show_window_3d(&session.graphics(), window);
+        assert_eq!(window.get_graphics_three_d().window_text, before);
+        assert_eq!(session.graphics().scene3d.draws, draws, "nothing drawn");
+        session.graphics_mut().scene3d.layers.window = Some(dragged);
+
+        // The picture prepared before the drag ends after it.
+        assert_eq!(in_flight.view.window_text, before, "prepared before");
+        finish_3d(state, window, in_flight, None);
+        assert_eq!(
+            window.get_graphics_three_d().window_text,
+            text,
+            "the readout does not go back"
+        );
     }
 
     #[test]

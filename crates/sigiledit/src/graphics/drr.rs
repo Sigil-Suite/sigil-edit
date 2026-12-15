@@ -339,7 +339,7 @@ pub(super) fn draw(state: &Rc<RefCell<GraphicsState>>, layer: Layer) -> Drawn {
             fresh: false,
         };
     };
-    let Some(texture) =
+    let Ok(texture) =
         super::three_d::volume_texture(&mut st.scene3d, renderer, request.key, &request.grid)
     else {
         return Drawn {
@@ -406,7 +406,9 @@ pub(super) fn draw(state: &Rc<RefCell<GraphicsState>>, window: &AppWindow, layer
     // again at full size, when it ends.
     let coarse = state.borrow().resize_coarse;
     wasm_bindgen_futures::spawn_local(async move {
-        let texture = super::three_d::take_texture(&state, &renderer, request.key, &request.grid);
+        let texture = super::three_d::take_texture(&state, &renderer, request.key, &request.grid)
+            .await
+            .ok();
         let drawn = match &texture {
             Some((_, uploaded)) => renderer
                 .render_drr_async(uploaded, &request.params, request.width, request.height)

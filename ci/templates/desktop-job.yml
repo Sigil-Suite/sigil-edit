@@ -346,12 +346,15 @@ jobs:
           ${{ if ne(parameters.linker, '') }}:
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: ${{ parameters.linker }}
 
+      # Named with the job's attempt: the step runs after a failure too, and a
+      # pipeline artifact cannot be replaced, so a rerun of a failed job
+      # ("Rerun failed jobs") publishes its own report beside the first's.
       - task: PublishPipelineArtifact@1
         displayName: Publish the pilot gate report
         condition: and(succeededOrFailed(), in(variables['Build.Reason'], 'Schedule', 'Manual'))
         inputs:
           targetPath: $(Agent.TempDirectory)/pilot-gate
-          artifact: pilot-gate-${{ parameters.name }}
+          artifact: pilot-gate-${{ parameters.name }}-$(System.JobAttempt)
           publishLocation: pipeline
 
       - ${{ each target in parameters.targets }}:

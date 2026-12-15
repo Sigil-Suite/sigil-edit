@@ -1,5 +1,6 @@
 # The macOS app, after the release builds of every target: joins them into
-# one universal `sigiledit` with `lipo`, generates the `.icns`, assembles
+# one universal `sigiledit`, and the agent bridge into one universal
+# `sigiledit-mcp`, with `lipo`, generates the `.icns`, assembles
 # `Sigil Edit.app`, puts it in a `.dmg` with an Applications link, laid out
 # as an install window, checks the `.dmg`, and publishes it as the artifact
 # `sigiledit-macos`. The bare `sigiledit` binaries are not published.

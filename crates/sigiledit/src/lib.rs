@@ -121,6 +121,7 @@ pub fn build_session(settings: SharedSettings, opener: Opener) -> Result<Session
     window.set_statement_text(statement::STATEMENT_TEXT.into());
     connect_layout_rules(&window);
     connect_menu_commands(&window);
+    menus::connect_view_tabs(&window);
     apply_panels(&window, &settings.get());
     connect_theme(&window, settings.clone())?;
 
@@ -826,7 +827,6 @@ mod tests {
         window.set_can_add_element(true);
         let items = ["Edit Value", "Delete Element", "Add Element…"];
         assert!(items.iter().all(|item| is_enabled(&window, "Edit", item)));
-        window.set_graph_open(true);
         window.set_graph_active(true);
         assert!(items.iter().all(|item| !is_enabled(&window, "Edit", item)));
         window.set_graph_active(false);
@@ -1615,60 +1615,87 @@ mod tests {
         window
     }
 
-    const FOUR_TABS: [&str; 4] = ["Tag tree", "Graphics", "Beam's-eye view", "Compliance"];
+    const FIVE_TABS: [&str; 5] = [
+        "Tag tree",
+        "Graphics",
+        "Beam's-eye view",
+        "Compliance",
+        "Reference graph",
+    ];
 
-    // Bug 1035: every view shows the one tab row, with the four tabs of the
-    // design, the view's own active; a click on each tab reaches its view.
+    // Bugs 1035 and 1058: every view shows the one tab row, with the five
+    // tabs of the table in its order, the reference graph fifth, the view's
+    // own active; a click on each tab reaches its view, and no tab has a ×.
     #[test]
-    fn every_view_shows_the_same_four_tabs() {
+    fn every_view_shows_the_same_five_tabs() {
         let window = window_with_views(1440.0, 900.0);
-        for (view, active) in [
-            (ui::MainView::Tags, "Tag tree"),
-            (ui::MainView::Graphics, "Graphics"),
-            (ui::MainView::BeamsEye, "Beam's-eye view"),
-            (ui::MainView::Compliance, "Compliance"),
+        let table: Vec<&str> = menus::VIEW_TABS.iter().map(|tab| tab.title).collect();
+        assert_eq!(table, FIVE_TABS);
+        for (view, graph, active) in [
+            (ui::MainView::Tags, false, "Tag tree"),
+            (ui::MainView::Graphics, false, "Graphics"),
+            (ui::MainView::BeamsEye, false, "Beam's-eye view"),
+            (ui::MainView::Compliance, false, "Compliance"),
+            (ui::MainView::Tags, true, "Reference graph"),
         ] {
-            window.set_main_view(view);
-            assert_eq!(tab_titles(&window), FOUR_TABS, "{view:?}");
-            assert_eq!(active_tab(&window).as_deref(), Some(active), "{view:?}");
-            for (title, to) in [
-                ("Graphics", ui::MainView::Graphics),
-                ("Beam's-eye view", ui::MainView::BeamsEye),
-                ("Compliance", ui::MainView::Compliance),
-                ("Tag tree", ui::MainView::Tags),
-            ] {
+            let show = |window: &AppWindow| {
                 window.set_main_view(view);
+                window.set_graph_active(graph);
+            };
+            show(&window);
+            assert_eq!(tab_titles(&window), FIVE_TABS, "{active}");
+            assert_eq!(active_tab(&window).as_deref(), Some(active), "{active}");
+            for (title, to, to_graph) in [
+                ("Graphics", ui::MainView::Graphics, graph),
+                ("Beam's-eye view", ui::MainView::BeamsEye, graph),
+                ("Compliance", ui::MainView::Compliance, graph),
+                ("Reference graph", ui::MainView::Tags, true),
+                ("Tag tree", ui::MainView::Tags, false),
+            ] {
+                show(&window);
                 tab(&window, title).mock_single_click(PointerEventButton::Left);
-                assert_eq!(window.get_main_view(), to, "{title} from {view:?}");
+                assert_eq!(window.get_main_view(), to, "{title} from {active}");
+                if to == ui::MainView::Tags {
+                    assert_eq!(window.get_graph_active(), to_graph, "{title} from {active}");
+                }
+                assert_eq!(active_tab(&window).as_deref(), Some(title), "{active}");
             }
         }
-        // With the reference graph open its tab is the second, in every
-        // view, and its × closes it.
-        window.set_graph_open(true);
-        for view in [
-            ui::MainView::Tags,
-            ui::MainView::Graphics,
-            ui::MainView::Compliance,
-        ] {
-            window.set_main_view(view);
-            assert_eq!(
-                tab_titles(&window),
-                [
-                    "Tag tree",
-                    "Reference graph",
-                    "Graphics",
-                    "Beam's-eye view",
-                    "Compliance"
-                ],
-                "{view:?}"
-            );
-        }
-        tab(&window, "Reference graph").mock_single_click(PointerEventButton::Left);
+        assert!(
+            !source_has("view-tab-row.slint", "closable")
+                && !source_has("reference-graph.slint", "close-label"),
+            "no tab can be closed"
+        );
+    }
+
+    /// Whether `ui/<name>` holds `text`.
+    fn source_has(name: &str, text: &str) -> bool {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("ui")
+            .join(name);
+        std::fs::read_to_string(path)
+            .expect("the Slint source")
+            .contains(text)
+    }
+
+    // Bug 1058: nothing remembers the reference graph open any more. A
+    // settings file that says it is, as an older or newer build might
+    // write, opens without an error, on the tag tree with all five tabs.
+    #[test]
+    fn a_setting_that_remembers_the_graph_open_is_ignored() {
+        let (store, dir) = temp_store("graph-open-setting");
+        std::fs::write(
+            store.path(),
+            r#"{ "patient_width": 300.0, "graph_open": true, "reference_graph": { "open": true } }"#,
+        )
+        .unwrap();
+        let window = open_window_with(&store);
         assert_eq!(window.get_main_view(), ui::MainView::Tags);
-        assert!(window.get_graph_active());
-        find(&window, "Close reference graph").invoke_accessible_default_action();
-        assert!(!window.get_graph_open() && !window.get_graph_active());
-        assert_eq!(tab_titles(&window), FOUR_TABS);
+        assert!(!window.get_graph_active());
+        assert_eq!(tab_titles(&window), FIVE_TABS);
+        assert_eq!(active_tab(&window).as_deref(), Some("Tag tree"));
+        assert_eq!(store.load().patient_width, 300.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Bug 1035: the tabs, the search field and the theme switch share one
@@ -1733,7 +1760,6 @@ mod tests {
             tabs(window).iter().map(|tab| tab.size().width).collect()
         };
         let window = open_window(1024.0, 700.0);
-        window.set_graph_open(true);
         let full = widths(&window);
         assert_eq!(full.len(), 5);
         assert_eq!(
@@ -1756,50 +1782,57 @@ mod tests {
         }
     }
 
-    // Bug 1035: Ctrl+1 to Ctrl+4 are the tabs in the row's order, Ctrl+1
-    // back to the tag tree from any view; with the reference graph open,
-    // Ctrl+1 to Ctrl+5 follow the row it is the second of. While a text
-    // field has the focus they type nothing and switch nothing.
+    // Bugs 1035 and 1058: Ctrl+1 to Ctrl+5 are the five tabs in the row's
+    // order, the table's, whatever was shown before and whether or not the
+    // reference graph has been shown; Ctrl+1 goes back to the tag tree from
+    // any view. While a text field has the focus they type nothing and
+    // switch nothing.
     #[test]
-    fn ctrl_and_a_number_follow_the_tab_row() {
+    fn ctrl_and_a_number_are_always_the_same_tab() {
         let window = window_with_views(1440.0, 900.0);
         window.set_beams_eye_available(true);
-        window.on_open_reference_graph({
-            let weak = window.as_weak();
-            move || {
-                if let Some(window) = weak.upgrade() {
-                    window.set_main_view(ui::MainView::Tags);
-                    window.set_graph_open(true);
-                    window.set_graph_active(true);
-                }
-            }
+        let shown_graph = Rc::new(Cell::new(0));
+        window.on_show_reference_graph({
+            let shown_graph = shown_graph.clone();
+            move || shown_graph.set(shown_graph.get() + 1)
         });
         window.set_has_files(true);
         let shown = |window: &AppWindow| active_tab(window).unwrap_or_default();
-        for (key, title) in [
-            ('2', "Graphics"),
-            ('1', "Tag tree"),
-            ('3', "Beam's-eye view"),
-            ('1', "Tag tree"),
-            ('4', "Compliance"),
-            ('1', "Tag tree"),
-        ] {
-            press_ctrl(&window, key);
-            assert_eq!(shown(&window), title, "Ctrl+{key}");
+        let table: Vec<(char, &str)> = menus::VIEW_TABS
+            .iter()
+            .map(|tab| (tab.shortcut.chars().last().unwrap(), tab.title))
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ('1', "Tag tree"),
+                ('2', "Graphics"),
+                ('3', "Beam's-eye view"),
+                ('4', "Compliance"),
+                ('5', "Reference graph"),
+            ]
+        );
+        // Before the graph is shown, then after, and from every tab.
+        for round in 0..2 {
+            for &(key, title) in &table {
+                for &(from, _) in &table {
+                    press_ctrl(&window, from);
+                    press_ctrl(&window, key);
+                    assert_eq!(
+                        shown(&window),
+                        title,
+                        "Ctrl+{key} after Ctrl+{from}, round {round}"
+                    );
+                }
+            }
         }
-        // Ctrl+5 opens the reference graph, which is then the second tab.
-        press_ctrl(&window, '5');
-        assert_eq!(shown(&window), "Reference graph");
-        let row = tab_titles(&window);
-        for (index, title) in row.iter().enumerate() {
-            let key = char::from_digit(index as u32 + 1, 10).unwrap();
-            press_ctrl(&window, key);
-            assert_eq!(&shown(&window), title, "Ctrl+{key} with the graph open");
-        }
+        assert!(shown_graph.get() > 0, "Ctrl+5 builds the graph");
+        assert_eq!(tab_titles(&window), FIVE_TABS);
         press_ctrl(&window, '1');
         assert_eq!(shown(&window), "Tag tree");
 
-        // The View menu shows each item's shortcut as the row gives it.
+        // The View menu shows each tab's item with the table's shortcut,
+        // and the Reference Graph item is no check item.
         let rows: Vec<(String, String)> = open_menu(&window, "View")
             .into_iter()
             .filter_map(|(row, _)| match row {
@@ -1810,13 +1843,16 @@ mod tests {
             })
             .collect();
         close_menu(&window, "View");
-        for (title, shortcut) in menus::GRAPH_OPEN_VIEW_SHORTCUTS {
-            let keys = menus::keys(shortcut).unwrap().to_string();
-            assert!(
-                rows.contains(&(title.to_string(), keys.clone())),
-                "View › {title} is {keys} with the graph open: {rows:?}"
-            );
-        }
+        let tabs: Vec<(String, String)> = menus::VIEW_TABS
+            .iter()
+            .map(|tab| {
+                (
+                    tab.menu_title.to_owned(),
+                    menus::keys(tab.shortcut).unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(rows[..5], tabs[..], "{rows:?}");
 
         // Typing in the search field, Ctrl+3 stays there.
         press_ctrl(&window, 'f');
@@ -1859,19 +1895,34 @@ mod tests {
         );
     }
 
-    // Bug 1035: View › Tag Tree goes back to the tag tree, from the
-    // reference graph too.
+    // Bugs 1035 and 1058: View › Tag Tree goes back to the tag tree, from
+    // the reference graph too; View › Reference Graph goes to the graph's
+    // tab, which stays there either way.
     #[test]
-    fn view_tag_tree_shows_the_tag_tree() {
+    fn view_tag_tree_and_view_reference_graph_go_to_their_tabs() {
         let window = open_window(1440.0, 900.0);
+        window.set_has_files(true);
         window.set_main_view(ui::MainView::Compliance);
         choose(&window, "View", "Tag Tree");
         assert_eq!(window.get_main_view(), ui::MainView::Tags);
-        window.set_graph_open(true);
-        window.set_graph_active(true);
+        window.set_main_view(ui::MainView::Compliance);
+        choose(&window, "View", "Reference Graph");
+        assert_eq!(window.get_main_view(), ui::MainView::Tags);
+        assert!(window.get_graph_active());
+        assert_eq!(active_tab(&window).as_deref(), Some("Reference graph"));
+        // The session behind the window has no file open, and says so as
+        // it builds the graph: the test says one is open again.
+        window.set_has_files(true);
+        // Chosen again, it stays on the graph: it is no check item that
+        // opens and closes it.
+        assert!(!is_ticked(&window, "View", "Reference Graph"), "no ✓");
+        choose(&window, "View", "Reference Graph");
+        assert!(window.get_graph_active());
+        window.set_has_files(true);
+        assert!(!is_ticked(&window, "View", "Reference Graph"), "no ✓");
         choose(&window, "View", "Tag Tree");
         assert!(!window.get_graph_active());
-        assert!(window.get_graph_open(), "the graph's tab stays open");
+        assert_eq!(tab_titles(&window), FIVE_TABS, "the graph's tab stays");
     }
 
     // Bug 1035: outside the tag tree the search field stays in its place,

@@ -14,8 +14,8 @@ same.
 - On macOS, opening a file from Finder or dropping it on the Dock icon starts SigilEdit without opening the file. Use File › Open, or drop the file onto the window.
 - Graphics and the beam's-eye view need a graphics adapter. On a computer with none, not even a software one, the views stay black; tags can still be edited.
 - The web build runs in Chrome and Edge only. It keeps no settings, no recovery file and no change log, shows the statement at every start, and has no De-identify, agent access, job history, exports or links to the DICOM Standard.
+- In the web build, the 3D view may draw nothing for some MR series. When that happens, use the desktop app to see the series in 3D.
 - The tag info card shows a citation of the DICOM Standard, with a link, instead of the Standard's own wording of each definition.
-- The Windows installer and the macOS disk image do not include `sigiledit-mcp`, the program an agent's MCP client starts for agent access; it is built from the Sigil Edit sources.
 - The app and this document are in English only.
 - Early signed releases for Windows may show a Microsoft Defender SmartScreen warning until the signing identity has built up reputation.
 <!-- /ifu:limitations -->

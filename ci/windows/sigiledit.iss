@@ -15,6 +15,9 @@
 ;
 ;   Version, AppId, AppName, Publisher, ExeName, OutputBaseFilename
 ;   ExeFile    the (already signed) sigiledit.exe to install
+;   BridgeFile the (already signed) agent bridge, sigiledit-mcp.exe,
+;              installed beside sigiledit.exe, which it starts headless
+;              from there (bug 1055)
 ;   IconFile   sigiledit.ico from tools/icon-gen
 ;   IfuFile    the Instructions for Use as one HTML file, from tools/ifu,
 ;              installed beside the app as SigilEdit-IFU-<version>.html
@@ -24,7 +27,8 @@
 ;                 /S<SignToolName>=<command>, that signs the installer and
 ;                 its uninstaller
 ;
-; The pipeline signs sigiledit.exe before this script runs. On a signing
+; The pipeline signs sigiledit.exe and sigiledit-mcp.exe before this script
+; runs. On a signing
 ; run it also passes a sign tool (ci/windows/prepare-sign-tool.ps1): Inno
 ; Setup then signs the uninstaller, unins000.exe, as it builds it, and the
 ; installer last, so Apps and features' uninstaller shows the publisher as
@@ -50,6 +54,9 @@
 #endif
 #ifndef ExeFile
   #error Pass /DExeFile
+#endif
+#ifndef BridgeFile
+  #error Pass /DBridgeFile
 #endif
 #ifndef IconFile
   #error Pass /DIconFile
@@ -117,6 +124,8 @@ Type: files; Name: "{app}\SigilEdit-IFU-*.html"
 
 [Files]
 Source: "{#ExeFile}"; DestDir: "{app}"; DestName: "{#ExeName}"; Flags: ignoreversion
+; The agent bridge an MCP client runs, beside the app (bug 1055).
+Source: "{#BridgeFile}"; DestDir: "{app}"; DestName: "sigiledit-mcp.exe"; Flags: ignoreversion
 Source: "{#IconFile}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#IfuFile}"; DestDir: "{app}"; DestName: "SigilEdit-IFU-{#Version}.html"; Flags: ignoreversion
 

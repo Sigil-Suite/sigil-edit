@@ -299,3 +299,64 @@ fn without_the_planning_ct_the_check_lists_the_structure_set_and_each_missing_ct
     assert_eq!(graph.broken, broken);
     assert_eq!(graph.broken_count(), 4);
 }
+
+// @req-5.4 @integration (bug 1058): with two patients open, each patient's
+// objects are grouped apart, and a missing target is drawn in the group of
+// the object that references it, in that object's patient. The second
+// patient's structure set is left out, so its plan's link is broken.
+#[test]
+fn two_patients_are_grouped_apart_and_a_missing_target_stays_with_its_patient() {
+    let dir = TempDir::new("two-patients");
+    let first = test_corpus::session(DEFAULT_SEED, &test_corpus::SessionSpec::SMALL);
+    let second = test_corpus::patient_session(
+        21,
+        &test_corpus::SessionSpec::SMALL,
+        &test_corpus::SECOND_PATIENT,
+    )
+    .into_iter()
+    .filter(|file| !file.name.contains("rtstruct"))
+    .collect::<Vec<_>>();
+    test_corpus::write_files(first, &dir.path().join("first")).unwrap();
+    test_corpus::write_files(second, &dir.path().join("second")).unwrap();
+    let mut workspace = Workspace::new();
+    let report = workspace.open(
+        &[dir.path().join("first"), dir.path().join("second")],
+        &StdFs,
+    );
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    let graph = ReferenceGraph::build(&workspace);
+
+    let patients = graph.patients();
+    assert_eq!(patients.len(), 2, "{patients:?}");
+    for group in &graph.groups {
+        for &node in group.nodes.iter().chain(&group.missing) {
+            assert_eq!(graph.nodes[node].patient, group.patient, "node {node}");
+            assert_eq!(graph.nodes[node].frame_of_reference, group.uid);
+        }
+    }
+    // Every node is in exactly one group.
+    let mut placed: Vec<usize> = graph
+        .groups
+        .iter()
+        .flat_map(|g| g.nodes.iter().chain(&g.missing).copied())
+        .collect();
+    placed.sort_unstable();
+    assert_eq!(placed, (0..graph.nodes.len()).collect::<Vec<_>>());
+    // Each drawn arrow stays within its patient, and the missing structure
+    // set is the second patient's.
+    assert!(
+        graph
+            .edges_within_patients()
+            .all(|e| graph.nodes[e.from].patient == graph.nodes[e.to].patient)
+    );
+    let missing: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.object.is_none())
+        .collect();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(&missing[0].patient, patients[1]);
+    assert_eq!(graph.broken_count_of(patients[0]), 0);
+    assert_eq!(graph.broken_count_of(patients[1]), 1);
+    assert_eq!(graph.broken_count(), 1);
+}

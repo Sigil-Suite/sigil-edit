@@ -26,7 +26,20 @@ not changed, and values that cannot be stored block the command.
   next save in place, listing the files of its folder as saved.
 - **Tools › Check References…** lists every open object that refers to a
   file that is not open.
-- **View › Reference Graph** (Ctrl+5) draws the open objects and their
-  references as a graph.
+- **View › Reference Graph** (Ctrl+5) goes to the Reference graph tab, the
+  fifth view tab, after Compliance. It is always there and cannot be closed.
+  It draws the open objects and their references as a graph, an arrow from
+  each object to what it refers to.
+
+The graph groups the objects that share a Frame of Reference. With two or
+more patients open, it draws one labelled section per patient, with the
+patient's name and Patient ID as the patient tree shows them and that
+patient's broken references, in the patient tree's order. No arrow is drawn
+from one patient's objects to another's. An object that is not open is
+drawn with a dashed red border in the group of the object that refers to
+it, beside that object; one referred to from two patients is drawn in each.
+The summary under the graph has a line per patient.
+
+![The reference graph with two patients, the second patient's plan referring to a structure set that is not open](images/reference-graph.png)
 
 References in files that are not open are never updated.

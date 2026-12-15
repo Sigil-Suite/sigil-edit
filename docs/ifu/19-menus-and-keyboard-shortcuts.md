@@ -31,14 +31,14 @@ On macOS, Cmd takes the place of Ctrl, and Option of Alt.
 | Ctrl+2 | Cmd+2 | View › Graphics |
 | Ctrl+3 | Cmd+3 | View › Beam's-Eye View |
 | Ctrl+4 | Cmd+4 | View › Compliance |
+| Ctrl+5 | Cmd+5 | View › Reference Graph |
 | Ctrl+B | Cmd+B | View › Patient Panel |
 | Ctrl+I | Cmd+I | View › Inspector Panel |
-| Ctrl+5 | Cmd+5 | View › Reference Graph |
 | F7 | F7 | Tools › Check Compliance… |
 | Ctrl+, | Cmd+, | Tools › Settings… (not yet available) |
 | F1 | F1 | Help › DICOM Dictionary (not yet available) |
 
-While the Reference Graph's tab is open, the view shortcuts follow the tab row: Ctrl+1 Tag Tree, Ctrl+2 Reference Graph, Ctrl+3 Graphics, Ctrl+4 Beam's-Eye View, Ctrl+5 Compliance.
+The view tabs are always there, in this order, and none can be closed, so their shortcuts never change: Ctrl+1 Tag Tree, Ctrl+2 Graphics, Ctrl+3 Beam's-Eye View, Ctrl+4 Compliance, Ctrl+5 Reference Graph. On macOS they are Cmd+1 to Cmd+5.
 <!-- /ifu:shortcuts -->
 
 ## Menus
@@ -95,13 +95,13 @@ others.
 | Graphics | Ctrl+2 | Cmd+2 |  |
 | Beam's-Eye View | Ctrl+3 | Cmd+3 |  |
 | Compliance | Ctrl+4 | Cmd+4 |  |
+| Reference Graph | Ctrl+5 | Cmd+5 |  |
 | Patient Panel | Ctrl+B | Cmd+B |  |
 | Inspector Panel | Ctrl+I | Cmd+I |  |
 | Auto-open Tag Info |  |  |  |
 | Expand All Sequences |  |  |  |
 | Collapse All Sequences |  |  |  |
 | Compare Files… |  |  |  |
-| Reference Graph | Ctrl+5 | Cmd+5 |  |
 | Dark Theme |  |  |  |
 | Light Theme |  |  |  |
 | Match System Theme |  |  |  |

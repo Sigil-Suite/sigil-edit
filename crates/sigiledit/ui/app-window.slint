@@ -26,7 +26,7 @@ import { RecoverEditsCard } from "recover-edits.slint";
 import { PatientTree, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts } from "patient-tree.slint";
 import { TagTable, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix } from "tag-table.slint";
 import { DictionaryErrorCard } from "private-dictionaries.slint";
-import { ViewTabRow, ViewTabId } from "view-tab-row.slint";
+import { ViewTabRow, ViewTabId, ViewTabEntry, ViewTabKeys } from "view-tab-row.slint";
 import { FindView, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy } from "find-view.slint";
 import { CompareView, CompareRow, CompareStatus, CompareValueKind } from "compare-view.slint";
 import { ComplianceView, ComplianceExportPanel, ComplianceRow, ComplianceResult, ComplianceObject } from "compliance-view.slint";
@@ -52,7 +52,7 @@ import { DeidentifyPanel, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRo
 import { FindReplacePanel } from "find-replace.slint";
 import { PatientCommandsPanel, PatientChoiceRow, PatientPreviewRow, PatientDialogMode } from "patient-commands.slint";
 import { SaveDialog, DryRunRow } from "save-dialog.slint";
-import { ReferenceGraphView, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
+import { ReferenceGraphView, GraphSectionBox, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow } from "reference-graph.slint";
 import { CheckReferencesCard, CheckReferenceRow } from "check-references.slint";
 import { BevViewPanel, BevView, BevBeam, BevLegend } from "bev-view.slint";
 import { BeamRow, GraphicsView, NoWebGpuStyle, ShortcutRow, StructureLayerRow, ViewChip, DoseLevelRow, DoseSection, LinkedTagRow, LinkedTags, Scene3dView, Label3d, Layers3dSection, ControlPointStepper } from "graphics-view.slint";
@@ -66,7 +66,7 @@ import "fonts/IBMPlexMono-Regular.ttf";
 import "fonts/IBMPlexMono-SemiBold.ttf";
 import "fonts/IBMPlexMono-Italic.ttf";
 
-export { Motion, AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, BeamRow, ViewChip, DoseLevelRow, DoseSection, JobRow, Scene3dView, Label3d, Layers3dSection, ControlPointStepper, BevView, BevBeam, BevLegend }
+export { Motion, AppIcon, LayoutRules, PanelSide, PanelWidths, ColumnWidths, TagColumn, Tokens, ThemeChoice, SystemScheme, StatementWindow, SkippedRow, PatientTreeRow, TreeRowKind, TreeDot, TreeTexts, TagTableRow, TagRowKind, TagValueKind, TagCardData, TagCardFix, FindRow, FindRowKind, FindFilterOption, FindFilterKind, FindOption, FindGroupBy, CompareRow, CompareStatus, CompareValueKind, ComplianceRow, ComplianceResult, ComplianceObject, PendingCard, PendingLine, StructureRow, InspectorView, PlanRow, PlanRowKind, PlanField, AngleAction, DoseField, MuBeamRow, AddMatchRow, PatientChoiceRow, PatientPreviewRow, PatientDialogMode, GraphSectionBox, GraphGroupBox, GraphNodeBox, GraphNodeState, GraphArrow, CheckReferenceRow, DryRunRow, RegenerateDuplicate, RegenerateReference, DeidOptionRow, DeidValueRow, DeidAddMatch, DeidCountRow, NoWebGpuStyle, ShortcutRow, StructureLayerRow, BeamRow, ViewChip, DoseLevelRow, DoseSection, JobRow, Scene3dView, Label3d, Layers3dSection, ControlPointStepper, BevView, BevBeam, BevLegend, ViewTabId, ViewTabEntry, ViewTabKeys }
 
 // What fills the space between the menu bar and the status bar: the
 // Workspace's view tabs and panels, Find in all files, Compare files, the
@@ -1186,19 +1186,18 @@ export component AppWindow inherits Window {
     // References… are enabled while one is. Rust sets it.
     in property <bool> has-files: false;
 
-    // The reference graph (5.4; RT views page, *Reference graph*). View ›
-    // Reference Graph raises `open-reference-graph`: Rust builds the graph,
-    // sets `graph-open` and `graph-active`, and the graph takes the tag
-    // panel's place, as a *Reference graph* tab beside the *Tag tree* tab in
-    // the view tab row. The tabs switch between the two; the tab's × closes the
-    // graph. Rust lays the graph out and sets what it shows
-    // (`src/reference_graph.rs`); a click on a box raises
+    // The reference graph (5.4; RT views page, *Reference graph*): the
+    // fifth view tab, always there, after Compliance (bug 1058). Its tab,
+    // View › Reference Graph and Ctrl+5 set `graph-active`, and the graph
+    // takes the tag panel's place, and raise `show-reference-graph`: Rust
+    // builds the graph again, lays it out and sets what it shows
+    // (`src/reference_graph.rs`). A click on a box raises
     // `graph-node-clicked`, which selects its object in the patient tree.
-    in-out property <bool> graph-open: false;
     in-out property <bool> graph-active: false;
-    callback open-reference-graph();
+    callback show-reference-graph();
     in property <string> graph-count;
     in property <string> graph-footer;
+    in property <[GraphSectionBox]> graph-sections;
     in property <[GraphGroupBox]> graph-groups;
     in property <[GraphNodeBox]> graph-nodes;
     in property <[GraphArrow]> graph-arrows;
@@ -1211,10 +1210,14 @@ export component AppWindow inherits Window {
     // it.
     property <bool> tag-table-shown: root.main-view == MainView.tags && !root.graph-active;
 
+    // The view tabs, in the row's order, and their shortcuts: Rust sets
+    // both from `VIEW_TABS` (`src/menus.rs`), so the row, the View items
+    // and their keys cannot drift apart. Ctrl+1 to Ctrl+5 never change.
+    in property <[ViewTabEntry]> view-tabs;
+    in property <ViewTabKeys> view-tab-keys;
+
     // Shows the view of a tab of the view tab row: its click, and the View
-    // menu's items. Ctrl+1 to Ctrl+4 are the tabs in the row's order, and
-    // Ctrl+5 the fifth while the reference graph is open; the View items'
-    // shortcuts follow the row (`src/menus.rs`).
+    // menu's items and their shortcuts.
     function show-tab(tab: ViewTabId) {
         if tab == ViewTabId.tags {
             root.graph-active = false;
@@ -1222,6 +1225,7 @@ export component AppWindow inherits Window {
         } else if tab == ViewTabId.graph {
             root.graph-active = true;
             root.main-view = MainView.tags;
+            root.show-reference-graph();
         } else if tab == ViewTabId.graphics {
             root.open-graphics();
         } else if tab == ViewTabId.beams-eye {
@@ -1773,12 +1777,11 @@ export component AppWindow inherits Window {
 
         Menu {
             title: "View";
-            // Ctrl+1 to Ctrl+5 are the view tabs in the order the row shows
-            // them: with the reference graph open its tab is the second,
-            // and the tabs after it move up one.
+            // The view tabs, in the row's order, each going to its tab; their
+            // shortcuts, Ctrl+1 to Ctrl+5, are the table's (`VIEW_TABS`).
             MenuItem {
                 title: "Tag Tree";
-                shortcut: @keys(Control + "1");
+                shortcut: root.view-tab-keys.tags;
                 enabled: !root.text-focused;
                 activated => {
                     root.show-tab(ViewTabId.tags);
@@ -1786,7 +1789,7 @@ export component AppWindow inherits Window {
             }
             MenuItem {
                 title: "Graphics";
-                shortcut: root.graph-open ? @keys(Control + "3") : @keys(Control + "2");
+                shortcut: root.view-tab-keys.graphics;
                 enabled: !root.text-focused;
                 activated => {
                     root.show-tab(ViewTabId.graphics);
@@ -1794,7 +1797,7 @@ export component AppWindow inherits Window {
             }
             MenuItem {
                 title: "Beam's-Eye View";
-                shortcut: root.graph-open ? @keys(Control + "4") : @keys(Control + "3");
+                shortcut: root.view-tab-keys.beams-eye;
                 enabled: root.beams-eye-available && !root.text-focused;
                 activated => {
                     root.show-tab(ViewTabId.beams-eye);
@@ -1802,10 +1805,18 @@ export component AppWindow inherits Window {
             }
             MenuItem {
                 title: "Compliance";
-                shortcut: root.graph-open ? @keys(Control + "5") : @keys(Control + "4");
+                shortcut: root.view-tab-keys.compliance;
                 enabled: !root.text-focused;
                 activated => {
                     root.show-tab(ViewTabId.compliance);
+                }
+            }
+            MenuItem {
+                title: "Reference Graph";
+                shortcut: root.view-tab-keys.graph;
+                enabled: root.has-files && !root.text-focused;
+                activated => {
+                    root.show-tab(ViewTabId.graph);
                 }
             }
             MenuSeparator { }
@@ -1855,16 +1866,6 @@ export component AppWindow inherits Window {
                 title: "Compare Files…";
                 activated => {
                     root.open-compare();
-                }
-            }
-            // Opens the graph's tab, which then is the second: its shortcut
-            // is the next free number while it is closed, Ctrl+2 once open.
-            MenuItem {
-                title: "Reference Graph";
-                shortcut: root.graph-open ? @keys(Control + "2") : @keys(Control + "5");
-                enabled: root.has-files && !root.text-focused;
-                activated => {
-                    root.open-reference-graph();
                 }
             }
             MenuSeparator { }
@@ -2092,7 +2093,7 @@ export component AppWindow inherits Window {
                 : root.main-view == MainView.beams-eye ? ViewTabId.beams-eye
                 : root.main-view == MainView.compliance ? ViewTabId.compliance
                 : ViewTabId.none;
-            graph-open: root.graph-open;
+            tabs: root.view-tabs;
             dark: root.dark-in-effect;
             search-enabled: root.tag-table-shown;
             edited(text) => {
@@ -2101,24 +2102,8 @@ export component AppWindow inherits Window {
             toggled => {
                 root.toggle-dark-theme();
             }
-            tags => {
-                root.show-tab(ViewTabId.tags);
-            }
-            graph => {
-                root.show-tab(ViewTabId.graph);
-            }
-            graphics => {
-                root.show-tab(ViewTabId.graphics);
-            }
-            beams-eye => {
-                root.show-tab(ViewTabId.beams-eye);
-            }
-            compliance => {
-                root.show-tab(ViewTabId.compliance);
-            }
-            close-graph => {
-                root.graph-open = false;
-                root.graph-active = false;
+            chosen(tab) => {
+                root.show-tab(tab);
             }
         }
 
@@ -2332,6 +2317,7 @@ export component AppWindow inherits Window {
                                 height: parent.height - 16px;
                                 count-text: root.graph-count;
                                 footer: root.graph-footer;
+                                sections: root.graph-sections;
                                 groups: root.graph-groups;
                                 nodes: root.graph-nodes;
                                 arrows: root.graph-arrows;

@@ -1055,6 +1055,117 @@ fn geometry_rtstruct(seed: u64, name: &str, planes: &[&PlacedSlice]) -> crate::C
     }
 }
 
+/// The layout of the T2 FLAIR series of bug 1057 (TCIA UPENN-GBM-00001,
+/// "t2_Flair_axial: Processed_CaPTk"): rows, columns, slices.
+pub const FLAIR_LAYOUT: (u16, u16, usize) = (256, 192, 60);
+
+/// Its pixel spacing, rows then columns, in mm.
+pub const FLAIR_SPACING: [f64; 2] = [0.9375, 0.9375];
+
+/// Its first slice's z, and the step between slices, in mm.
+pub const FLAIR_Z: (f64, f64) = (-67.675, 3.0);
+
+/// Its largest stored value: the series' values run from 0 to it.
+pub const FLAIR_MAX: u16 = 1945;
+
+/// Its Image Orientation (Patient): axial, turned 0.1° in plane.
+pub const FLAIR_ORIENTATION: [f64; 6] = [
+    0.999_998_48,
+    -0.001_745_33,
+    0.0,
+    0.001_745_33,
+    0.999_998_48,
+    0.0,
+];
+
+/// The stored value of the FLAIR layout's pixel at `column`, `row` of
+/// slice `slice`: a head, an ellipsoid of [`FLAIR_MAX`] in its core fading
+/// to 400 at its edge, in air of 0.
+pub fn flair_value(column: u16, row: u16, slice: usize) -> u16 {
+    let (rows, columns, slices) = FLAIR_LAYOUT;
+    let unit = |at: f64, count: f64| (at - (count - 1.0) / 2.0) / (count * 0.4);
+    let (x, y, z) = (
+        unit(f64::from(column), f64::from(columns)),
+        unit(f64::from(row), f64::from(rows)),
+        unit(slice as f64, slices as f64),
+    );
+    let r = x * x + y * y + z * z;
+    if r >= 1.0 {
+        0
+    } else {
+        let fade = ((r - 0.05) / 0.95).max(0.0);
+        (f64::from(FLAIR_MAX) - (f64::from(FLAIR_MAX) - 400.0) * fade).round() as u16
+    }
+}
+
+/// A synthetic series of the layout of the MR that drew nothing in the 3D
+/// view (bug 1057): MR Image Storage, Implicit VR Little Endian, one frame
+/// a file, [`FLAIR_LAYOUT`] (256 rows × 192 columns, not square), 16-bit
+/// unsigned MONOCHROME2 values from 0 to [`FLAIR_MAX`] ([`flair_value`]),
+/// slope 1 and intercept 0, a file window of C 30 W 78, [`FLAIR_SPACING`],
+/// [`FLAIR_ORIENTATION`] on every slice, and z from [`FLAIR_Z`] in 3 mm
+/// steps with no gap, x and y the same on every slice. Its Slice Thickness
+/// is 3 mm and its Spacing Between Slices 1 mm, which contradicts the
+/// positions' 3 mm steps, as the series' own does. Not in
+/// [`crate::generate`].
+pub fn flair_mr(seed: u64) -> Vec<crate::CorpusFile> {
+    let (mut rng, study, series) = geometry_ids(seed);
+    let kind = ObjectKind::Mr;
+    let (rows, columns, slices) = FLAIR_LAYOUT;
+    let [x, y] = [-90.0, -120.0].map(ds);
+    (0..slices)
+        .map(|index| {
+            let sop = rng.uid();
+            let mut elements = common(&study, kind, &series, 1, &sop);
+            elements.extend(frame_of_reference(&study.for_a));
+            let values: Vec<u16> = (0..usize::from(rows) * usize::from(columns))
+                .map(|at| {
+                    let column = (at % usize::from(columns)) as u16;
+                    let row = (at / usize::from(columns)) as u16;
+                    flair_value(column, row, index)
+                })
+                .collect();
+            let z = ds(FLAIR_Z.0 + FLAIR_Z.1 * index as f64);
+            elements.extend([
+                t(0x0008_0008, "CS", "DERIVED\\SECONDARY\\AXIAL"),
+                t(0x0008_103E, "LO", "t2_Flair_axial: synthetic"),
+                t(0x0018_0050, "DS", "3"),
+                t(0x0018_0088, "DS", "1"),
+                t(0x0020_0013, "IS", &(index + 1).to_string()),
+                t(0x0020_0032, "DS", &format!("{x}\\{y}\\{z}")),
+                // As the series writes it, to eight decimals.
+                t(
+                    0x0020_0037,
+                    "DS",
+                    "0.99999848\\-0.00174533\\0\\0.00174533\\0.99999848\\0",
+                ),
+                us(0x0028_0002, &[1]),
+                t(0x0028_0004, "CS", "MONOCHROME2"),
+                us(0x0028_0010, &[rows]),
+                us(0x0028_0011, &[columns]),
+                t(
+                    0x0028_0030,
+                    "DS",
+                    &format!("{}\\{}", ds(FLAIR_SPACING[0]), ds(FLAIR_SPACING[1])),
+                ),
+                us(0x0028_0100, &[16]),
+                us(0x0028_0101, &[16]),
+                us(0x0028_0102, &[15]),
+                us(0x0028_0103, &[0]),
+                t(0x0028_1050, "DS", "30"),
+                t(0x0028_1051, "DS", "78"),
+                t(0x0028_1052, "DS", "0"),
+                t(0x0028_1053, "DS", "1"),
+                native_pixels(values),
+            ]);
+            crate::CorpusFile {
+                name: format!("good/flair-{:02}.dcm", index + 1),
+                bytes: crate::encode::encode(&finish(elements), &IMPLICIT_LE),
+            }
+        })
+        .collect()
+}
+
 /// A series of two orientations (11.25): [`MIXED_COUNTS`] axial slices 2 mm
 /// apart from z = 0, and sagittal slices 1 mm apart across x, their tops
 /// at z = 60, all one series. Not in [`crate::generate`].

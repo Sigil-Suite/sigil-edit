@@ -365,6 +365,92 @@ mod tests {
         assert!(small.values.len() <= 30);
     }
 
+    /// Bug 1057's MR as its files give it: `test_corpus::flair_mr` read as
+    /// the app reads a series' headers, 256 rows × 192 columns, turned 0.1°
+    /// in plane, 60 slices 3 mm apart with Spacing Between Slices 1 mm; its
+    /// values are `test_corpus::flair_value`'s. With its missing-slice gaps.
+    fn flair() -> (Volume<Vec<f32>>, Vec<Gap>) {
+        use crate::graphics::series::SeriesInfo;
+        use crate::workspace::FileId;
+
+        let files: Vec<_> = test_corpus::flair_mr(test_corpus::DEFAULT_SEED)
+            .iter()
+            .map(|file| {
+                sigiledit_dicom::parse_bytes(&file.bytes, sigiledit_dicom::LoadMode::HeaderFirst)
+                    .unwrap()
+            })
+            .collect();
+        let ids: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (FileId(index as u64), file))
+            .collect();
+        let info = SeriesInfo::of_files(&ids);
+        let geometry = info.geometry();
+        let slices = info
+            .slices
+            .iter()
+            .map(|slice| {
+                let index = slice.file.0 as usize;
+                crate::graphics::volume::VolumeSlice {
+                    position: slice.position.unwrap(),
+                    values: (0..geometry.rows * geometry.columns)
+                        .map(|at| {
+                            let (column, row) = (at % geometry.columns, at / geometry.columns);
+                            f32::from(test_corpus::flair_value(column as u16, row as u16, index))
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let gaps = info.gaps();
+        (Volume { geometry, slices }, gaps)
+    }
+
+    // Bug 1057: the MR that drew an empty box in the web build's 3D view.
+    // Its grid is the series as it is, 192 columns (not square) by 256 rows
+    // by 60 planes, its third axis the positions' 3 mm step, not Spacing
+    // Between Slices' 1 mm, with no gap and so no blank plane, its in-plane
+    // axes turned 0.1° as the slices are; at a device limit of 256 too.
+    #[test]
+    fn the_flair_mr_is_taken_as_it_is_whatever_spacing_between_slices_says() {
+        let (volume, gaps) = flair();
+        assert_eq!(
+            (volume.geometry.columns, volume.geometry.rows),
+            (192, 256),
+            "columns × rows"
+        );
+        assert!(gaps.is_empty(), "no gap: {gaps:?}");
+        for limit in [TEXTURE_LIMIT, 256] {
+            let grid = volume_grid(&volume, &gaps, limit).unwrap();
+            assert_eq!(grid.size, [192, 256, 60], "at {limit}");
+            assert!(!grid.values.iter().any(|v| *v <= -1.0e38), "no blank");
+            let lit = grid.values.iter().filter(|v| **v > 0.0).count();
+            assert!(lit > grid.values.len() / 10, "a head in it: {lit}");
+            assert_eq!(
+                grid.values.iter().copied().fold(0.0, f32::max),
+                f32::from(test_corpus::FLAIR_MAX)
+            );
+            let [across, down, between] = grid.axes;
+            assert!(close(
+                across,
+                [0.9375 * 0.99999848, -0.9375 * 0.00174533, 0.0]
+            ));
+            assert!(close(down, [0.9375 * 0.00174533, 0.9375 * 0.99999848, 0.0]));
+            assert!(
+                (between[2] - 3.0).abs() < 1e-6 && between[0].abs() < 1e-9,
+                "{between:?}"
+            );
+            assert!(close(grid.origin, [-90.0, -120.0, -67.675]));
+            assert!(grid.inverse().is_some());
+            // The middle voxel is the head's brightest, where its slice has
+            // it.
+            let middle = volume.point(30, 95.5, 127.5).unwrap();
+            let voxel = grid.to_voxel(middle).unwrap();
+            assert!(close(voxel, [95.5, 127.5, 30.0]), "{voxel:?}");
+        }
+    }
+
     #[test]
     fn one_slice_is_one_plane_its_thickness_deep() {
         let volume = axial(&[(3.0, [1.0, 2.0, 3.0, 4.0])]);

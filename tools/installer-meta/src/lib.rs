@@ -351,4 +351,30 @@ mod tests {
         let script = repo_file(&["ci", "windows", "sigiledit.iss"]);
         assert!(script.contains("Name: \"{autoprograms}\\{#AppName}\""));
     }
+
+    // Bug 1055: the agent bridge is installed beside the app, which it
+    // starts headless from its own folder, in both install modes.
+    #[test]
+    fn the_script_installs_the_bridge_beside_the_app() {
+        let script = repo_file(&["ci", "windows", "sigiledit.iss"]);
+        assert!(script.contains("#ifndef BridgeFile"));
+        let files: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "[Files]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .collect();
+        assert!(
+            files.contains(
+                &"Source: \"{#BridgeFile}\"; DestDir: \"{app}\"; DestName: \"sigiledit-mcp.exe\"; Flags: ignoreversion"
+            ),
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|line| line.starts_with("Source: \"{#ExeFile}\"; DestDir: \"{app}\";"))
+        );
+    }
 }
